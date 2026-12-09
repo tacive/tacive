@@ -1,0 +1,15 @@
+slug = "resend"
+name = "Resend Email API"
+brand = "Resend"
+handler = "http"
+summary = "Resend transactional email REST API."
+origin = "https://api.resend.com"
+auth_method = "bearer_static"
+retry_max = 3
+
+[[fields]]
+name = "token"
+label = "Resend API key"
+kind = "secret"
+required = true
+placeholder = "re_..."

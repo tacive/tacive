@@ -1,0 +1,13 @@
+target/
+.git/
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.env
+.env.*
+tacive.toml
+.tacive-vault.json*
+.tacive-logs/
+*.pem
+*.key

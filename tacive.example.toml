@@ -1,0 +1,170 @@
+# tacive local runtime example config
+#
+# Validate:  cargo run -- check --config ./tacive.example.toml
+# Run:       cargo run -- serve --config ./tacive.example.toml
+# Health:    curl http://127.0.0.1:8080/healthz
+
+listen = "127.0.0.1:8080"
+connectors_dir = "./connectors"
+
+# Static admin token for local playground (`/__admin/*`). In production, prefer `admin_token_env = "TACIVE_ADMIN_TOKEN"`.
+admin_token = "dev-admin-token"
+
+# Optional persistent AES-256-GCM ciphertext vault (`tacive keygen --credentials-key`):
+# credentials_key_env = "TACIVE_CREDENTIALS_KEY"
+# vault_path = "./.tacive-vault.json"
+
+[resolver]
+mode = "path" # /<source>/<upstream-path> or mode = "subdomain", suffix = "tacive.cloud"
+
+[logs]
+# Optional persistent rotating JSONL log store (created with 0600 permissions):
+# file_path = "./.tacive-logs/access.jsonl"
+stdout = true
+max_file_bytes = 10485760
+max_files = 5
+
+# ---------------------------------------------------------------------------
+# 1. Runnable Playground Source: httpbin (anonymous, cached, AIMD + Mini-IAM)
+# ---------------------------------------------------------------------------
+[sources.httpbin]
+handler = "http"
+origin = "https://httpbin.org"
+allow_anonymous = true
+
+[sources.httpbin.limits]
+max_concurrent = 10
+max_queue_depth = 50
+queue_timeout_ms = 5000
+
+[sources.httpbin.limits.adaptive]
+min_concurrent = 2
+start_concurrent = 5
+decrease_factor = 0.7
+control_interval_ms = 1000
+increase_after = 10
+increase_step = 1
+headroom = 0.9
+probe_after = 50
+
+[sources.httpbin.cache]
+enabled = true
+max_ttl_secs = 60
+
+[sources.httpbin.policy]
+allow = ["GET HEAD /**", "POST /post"]
+deny = ["DELETE /**"]
+
+# ---------------------------------------------------------------------------
+# 2. Declarative HTTP Connector Example (./connectors/stripe.toml)
+# ---------------------------------------------------------------------------
+[sources.stripe-prod]
+connector = "stripe"
+api_keys_env = "STRIPE_CALLER_KEYS"
+
+[sources.stripe-prod.secret]
+token_env = "STRIPE_SECRET_KEY"
+
+[sources.stripe-prod.limits]
+max_concurrent = 20
+max_rpm = 1200
+
+# ---------------------------------------------------------------------------
+# 3. Official Rust Connector Example: Amazon Selling Partner API
+# ---------------------------------------------------------------------------
+[sources.spapi-eu]
+connector = "amazon-sp-api"
+api_keys_env = "SPAPI_CALLER_KEYS"
+
+[sources.spapi-eu.settings]
+account = "seller"
+store = "de"
+application_id = "amzn1.sp.solution.example"
+
+[sources.spapi-eu.oauth2]
+access_token_env = "SPAPI_ACCESS_TOKEN"
+# Or configure LWA automatic refresh instead of a static access token:
+# client_id_env = "SPAPI_CLIENT_ID"
+# client_secret_env = "SPAPI_CLIENT_SECRET"
+# refresh_token_env = "SPAPI_REFRESH_TOKEN"
+
+[sources.spapi-eu.limits]
+max_concurrent = 5
+rpm_mode = "header"
+max_rpm = 60
+
+# ---------------------------------------------------------------------------
+# 4. Commented Examples: Postgres, MySQL, MCP, Sidecars, Capacity Groups, Auth
+# ---------------------------------------------------------------------------
+
+# --- Postgres (pooled native tokio-postgres + OpenSSL + SQL AST policy) ---
+# [sources.pg-prod]
+# connector = "postgres"
+#
+# [sources.pg-prod.settings]
+# host = "127.0.0.1"
+# port = 5432
+# database = "app"
+# ssl_mode = "disable" # disable | prefer | require | verify-ca | verify-full
+# read_only = true
+# default_schema = "public"
+#
+# [sources.pg-prod.secret]
+# username_env = "PG_USER"
+# password_env = "PG_PASSWORD"
+#
+# [sources.pg-prod.policy]
+# allow = ["sql:select public.*"]
+# deny = ["sql:* public.users_pii"]
+
+# --- MCP (Streamable HTTP + SSE + schema rug-pull pinning + tool policy) ---
+# [sources.github-mcp]
+# connector = "mcp"
+#
+# [sources.github-mcp.settings]
+# url = "https://mcp.example.com/mcp"
+# pin_mode = "tofu"
+# tool_list_cache_ttl_secs = 60
+#
+# [sources.github-mcp.secret]
+# token_env = "GITHUB_TOKEN"
+#
+# [sources.github-mcp.policy]
+# allow = ["mcp:initialize", "mcp:tools/list", "mcp:tools/call tool:list_*"]
+# deny = ["mcp:tools/call tool:delete_*"]
+
+# --- Registered Sidecars (HTTP/Unix Socket across http, sql/JDBC, or mcp) ---
+# [sidecars.jdbc]
+# url = "http://127.0.0.1:18082"   # or socket = "/run/tacive/jdbc.sock"
+# mode = "sql"
+# sql_dialect = "postgres"
+# token_env = "JDBC_DIALER_TOKEN"
+#
+# [sources.warehouse-jdbc]
+# connector = "sidecar"
+#
+# [sources.warehouse-jdbc.settings]
+# sidecar = "jdbc"
+# read_only = true
+# config = { jdbcUrl = "jdbc:postgresql://db.internal:5432/analytics" }
+
+# --- Shared Capacity Group (guaranteed floors + shared FIFO float) ---
+# [capacity_groups.org-default]
+# max_concurrent = 50
+# max_queue_depth = 100
+# queue_timeout_ms = 30000
+#
+# [sources.httpbin.capacity]
+# group = "org-default"
+# floor = 2
+
+# --- Ed25519 Signed Tokens (`tacive keygen` & `tacive token mint`) ---
+# [[sources.httpbin.token_keys]]
+# kid = "k1"
+# public_key = "<paste public_key from tacive keygen>"
+#
+# --- Inbound OIDC / Cloudflare Access ---
+# [[sources.httpbin.auth_providers]]
+# provider = "cloudflare-access"
+# mode = "required"
+# settings = { team_domain = "myteam.cloudflareaccess.com", audience = "<aud>" }

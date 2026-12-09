@@ -1,0 +1,54 @@
+[package]
+name = "tacive-core"
+description = "Core runtime, Tower envelope, in-process Governor, auth, connectors, and built-in handlers for tacive."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+readme = "README.md"
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["postgres", "mysql", "mcp", "sidecar"]
+sql = ["dep:sqlparser"]
+postgres = ["sql", "dep:tokio-postgres", "dep:deadpool-postgres", "dep:postgres-openssl", "dep:openssl"]
+mysql = ["sql", "dep:mysql_async", "dep:openssl"]
+mcp = []
+sidecar = ["sql", "mcp"]
+full = ["postgres", "mysql", "mcp", "sidecar"]
+
+[dependencies]
+anyhow.workspace = true
+arc-swap.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+deadpool-postgres = { workspace = true, optional = true }
+ed25519-dalek.workspace = true
+futures-util.workspace = true
+http.workspace = true
+jsonwebtoken.workspace = true
+mysql_async = { workspace = true, optional = true }
+openssl = { workspace = true, optional = true }
+postgres-openssl = { workspace = true, optional = true }
+regex.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlparser = { workspace = true, optional = true }
+tacive-sdk.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres = { workspace = true, optional = true }
+toml.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio-tungstenite.workspace = true
+tower = { version = "0.5", features = ["util"] }

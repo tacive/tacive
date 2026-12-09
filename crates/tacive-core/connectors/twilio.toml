@@ -1,0 +1,21 @@
+slug = "twilio"
+name = "Twilio REST API"
+brand = "Twilio"
+handler = "http"
+summary = "Twilio Programmable Messaging and Voice APIs using HTTP Basic credentials."
+origin = "https://api.twilio.com"
+auth_method = "basic"
+retry_max = 3
+
+[[fields]]
+name = "username"
+label = "Account SID or API Key SID"
+kind = "secret"
+required = true
+placeholder = "AC..."
+
+[[fields]]
+name = "password"
+label = "Auth Token or API Key Secret"
+kind = "secret"
+required = true

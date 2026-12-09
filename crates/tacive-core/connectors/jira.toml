@@ -1,0 +1,28 @@
+slug = "jira"
+name = "Jira Cloud REST API"
+brand = "Atlassian"
+handler = "http"
+summary = "Atlassian Jira Cloud REST API using email + API token Basic auth."
+origin = "https://{domain}.atlassian.net"
+auth_method = "basic"
+retry_max = 3
+
+[[fields]]
+name = "domain"
+label = "Atlassian site subdomain (before .atlassian.net)"
+kind = "text"
+required = true
+placeholder = "acme"
+
+[[fields]]
+name = "username"
+label = "Atlassian account email"
+kind = "secret"
+required = true
+placeholder = "bot@acme.com"
+
+[[fields]]
+name = "password"
+label = "Atlassian API token"
+kind = "secret"
+required = true

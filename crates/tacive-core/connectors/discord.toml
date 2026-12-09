@@ -1,0 +1,19 @@
+slug = "discord"
+name = "Discord REST API"
+brand = "Discord"
+handler = "http"
+summary = "Discord REST API with Bot token authorization."
+origin = "https://discord.com"
+auth_method = "api_key"
+auth_header = "authorization"
+auth_prefix = "Bot "
+retry_max = 3
+
+[default_headers]
+user-agent = "DiscordBot (https://tacive.dev, 0.1)"
+
+[[fields]]
+name = "token"
+label = "Discord Bot token"
+kind = "secret"
+required = true

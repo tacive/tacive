@@ -1,0 +1,214 @@
+//! Shared outbound URL / host SSRF validation and bounded response readers.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use bytes::Bytes;
+use http::StatusCode;
+use reqwest::Url;
+use tacive_sdk::HandlerError;
+use tokio::time::{Instant, timeout_at};
+
+/// Validate an outbound `http`/`https` URL before registering an upstream origin or endpoint.
+pub(crate) fn validate_outbound_url(
+    raw: &str,
+    allow_query: bool,
+    block_private: bool,
+) -> Result<Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("URL cannot be empty".to_owned());
+    }
+    if trimmed.contains('\\') || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err("URL contains disallowed characters".to_owned());
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| format!("invalid URL `{trimmed}`: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("URL `{trimmed}` must use http or https"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!("URL `{trimmed}` must not contain userinfo"));
+    }
+    if parsed.fragment().is_some() {
+        return Err(format!("URL `{trimmed}` must not contain a fragment"));
+    }
+    if !allow_query && parsed.query().is_some() {
+        return Err(format!("URL `{trimmed}` must not contain a query string"));
+    }
+    validate_url_host(&parsed, block_private)?;
+    Ok(parsed)
+}
+
+/// Validate a parsed `Url`'s host against cloud-metadata / SSRF blocklists.
+pub(crate) fn validate_url_host(url: &Url, block_private: bool) -> Result<(), String> {
+    let host = url
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "URL must contain a host".to_owned())?;
+    validate_host_str(host, block_private)
+}
+
+/// Returns `true` when `url` points to a loopback or private/internal address or hostname.
+#[allow(dead_code)]
+pub(crate) fn is_loopback_or_private_url(url: &Url) -> bool {
+    validate_url_host(url, true).is_err()
+}
+
+/// Validate a bare hostname or IP literal (for origins, DB hosts, OAuth/JWKS endpoints).
+///
+/// Unconditionally blocks unspecified addresses (`0.0.0.0/8`, `::`), cloud metadata/link-local
+/// (`169.254.0.0/16`, `fe80::/10`, `100.100.100.200`, `fd00:ec2::254`, `metadata.google.internal`),
+/// and multicast/reserved ranges. When `block_private` is `true`, also blocks loopback,
+/// RFC 1918 private networks, CGNAT, and IPv6 ULA (`fc00::/7`).
+pub(crate) fn validate_host_str(host: &str, block_private: bool) -> Result<(), String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return Err("host cannot be empty".to_owned());
+    }
+    if trimmed.contains(['/', '\\', '?', '#', '@'])
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(format!("host `{trimmed}` contains disallowed characters"));
+    }
+
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return validate_ip_addr(ip, block_private);
+    }
+
+    let lower = unbracketed.trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "metadata"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "metadata.internal"
+            | "metadata.aws.internal"
+            | "instance-data"
+            | "instance-data.ec2.internal"
+    ) || lower.ends_with(".metadata")
+        || lower.ends_with(".metadata.google.internal")
+    {
+        return Err(format!(
+            "host `{trimmed}` targets a blocked metadata domain"
+        ));
+    }
+
+    if block_private
+        && (lower == "localhost"
+            || lower.ends_with(".localhost")
+            || lower.ends_with(".local")
+            || lower.ends_with(".internal"))
+    {
+        return Err(format!(
+            "host `{trimmed}` targets a private or loopback host"
+        ));
+    }
+
+    Ok(())
+}
+
+fn validate_ip_addr(ip: IpAddr, block_private: bool) -> Result<(), String> {
+    match ip {
+        IpAddr::V4(v4) => validate_ipv4(v4, block_private),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return validate_ipv4(mapped, block_private);
+            }
+            validate_ipv6(v6, block_private)
+        }
+    }
+}
+
+fn validate_ipv4(v4: Ipv4Addr, block_private: bool) -> Result<(), String> {
+    let o = v4.octets();
+    // Unconditional blocks: unspecified (0.0.0.0/8), link-local/IMDS (169.254.0.0/16),
+    // Alibaba metadata (100.100.100.200), multicast (224.0.0.0/4), reserved/broadcast (240.0.0.0/4).
+    if o[0] == 0
+        || v4.is_link_local()
+        || v4 == Ipv4Addr::new(100, 100, 100, 200)
+        || v4.is_multicast()
+        || o[0] >= 240
+    {
+        return Err(format!("IPv4 target `{v4}` is blocked"));
+    }
+    if block_private
+        && (v4.is_loopback()
+            || v4.is_private()
+            || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT 100.64.0.0/10
+            || (o[0] == 198 && matches!(o[1], 18 | 19)))
+    {
+        return Err(format!("private/loopback IPv4 target `{v4}` is blocked"));
+    }
+    Ok(())
+}
+
+fn validate_ipv6(v6: Ipv6Addr, block_private: bool) -> Result<(), String> {
+    let segs = v6.segments();
+    // Unconditional: ::, ff00::/8 multicast, fe80::/10 link-local, fec0::/10 site-local,
+    // AWS IPv6 IMDS (fd00:ec2::254).
+    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+    let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+    if v6.is_unspecified() || v6.is_multicast() || is_link_local || is_site_local || is_aws_imds_v6
+    {
+        return Err(format!("IPv6 target `{v6}` is blocked"));
+    }
+    if block_private && (v6.is_loopback() || (segs[0] & 0xfe00) == 0xfc00) {
+        return Err(format!("private/loopback IPv6 target `{v6}` is blocked"));
+    }
+    Ok(())
+}
+
+/// Stream a `reqwest::Response` up to `max_bytes` bounded by an absolute `deadline`.
+pub(crate) async fn read_reqwest_bytes_limited(
+    mut res: reqwest::Response,
+    max_bytes: usize,
+    deadline: Instant,
+    err_code: &'static str,
+) -> Result<Bytes, HandlerError> {
+    if let Some(len) = res.content_length()
+        && len as usize > max_bytes
+    {
+        return Err(HandlerError::new(
+            StatusCode::BAD_GATEWAY,
+            err_code,
+            format!("upstream response exceeds {max_bytes} byte limit"),
+        ));
+    }
+
+    let mut buf = Vec::new();
+    loop {
+        let next = timeout_at(deadline, res.chunk()).await.map_err(|_| {
+            HandlerError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                err_code,
+                "upstream response body timed out",
+            )
+        })?;
+        let chunk = next.map_err(|_| {
+            HandlerError::new(
+                StatusCode::BAD_GATEWAY,
+                err_code,
+                "failed reading upstream response body",
+            )
+        })?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(HandlerError::new(
+                StatusCode::BAD_GATEWAY,
+                err_code,
+                format!("upstream response exceeds {max_bytes} byte limit"),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(buf))
+}

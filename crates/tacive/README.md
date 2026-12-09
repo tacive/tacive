@@ -1,0 +1,94 @@
+<h1>
+  <img src="https://raw.githubusercontent.com/tacive/tacive/main/assets/brand/tacive-outlet-spark-light.svg?sanitize=true" alt="tacive" width="44" align="absmiddle" />
+  tacive
+</h1>
+
+**Connect AI agents securely and safely to databases, APIs, and internal tools.**
+
+[![crates.io](https://img.shields.io/crates/v/tacive.svg)](https://crates.io/crates/tacive)
+[![License](https://img.shields.io/crates/l/tacive.svg)](https://github.com/tacive/tacive/blob/main/LICENSE)
+
+`tacive` is the CLI and standalone runtime for the tacive governed source gateway. Put it in front of your Postgres/MySQL databases, REST/GraphQL APIs, and upstream MCP servers so agents never hold raw credentials or unrestricted network access.
+
+## Install
+
+```bash
+cargo install tacive
+```
+
+Requires Rust 1.95 or newer. Prebuilt binaries and a one-line installer are coming soon.
+
+## Quick start
+
+```bash
+# Generate .env secrets (0600), a validated tacive.toml, and .gitignore entries
+tacive init
+
+# Add a bundled connector (Stripe, OpenAI, GitHub, Postgres, MCP, ...)
+tacive add
+
+# Run the HTTP gateway with Streamable HTTP MCP at POST /mcp
+tacive serve
+
+# Or run as a local stdio MCP server for agent harnesses
+tacive mcp serve
+```
+
+Use it from any MCP client via `mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "tacive": { "command": "tacive", "args": ["mcp", "serve"] }
+  }
+}
+```
+
+## Commands
+
+| Command | Purpose |
+|---|---|
+| `tacive init` | Generate `.env` secrets, `tacive.toml`, and `.gitignore` entries |
+| `tacive add` | Add a source from the bundled connector catalog |
+| `tacive serve` | Run the governed HTTP gateway and `POST /mcp` |
+| `tacive mcp serve` | Run a stdio MCP server (attaches to a running `tacive serve` or runs in-process) |
+| `tacive top` | Live terminal UI for traffic, Governors, and logs |
+| `tacive check` | Validate a config file |
+| `tacive explain` | Explain why a policy allows or denies a request |
+| `tacive connect` | Run an OAuth2 connect flow and seal tokens in the Vault |
+| `tacive keygen` / `tacive token mint` | Generate signing keys and mint scoped `tc_at_` access tokens |
+| `tacive connectors` | List built-in and bundled connectors |
+
+## Cargo features
+
+| Feature | Default | Description |
+|---|---|---|
+| `tui` | yes | `tacive top` terminal UI |
+| `postgres` | yes | Native Postgres handler |
+| `mysql` | yes | Native MySQL handler |
+| `mcp` | yes | Upstream MCP handler |
+| `sidecar` | yes | HTTP / Unix-socket sidecar handler |
+
+Lean pure-Rust build (HTTP + `/mcp`, no OpenSSL):
+
+```bash
+cargo install tacive --no-default-features
+```
+
+## Documentation
+
+- [Configuration & CLI](https://github.com/tacive/tacive/blob/main/docs/configuration.md)
+- [Auth & Mini-IAM Policies](https://github.com/tacive/tacive/blob/main/docs/auth-and-policies.md)
+- [Protocol Handlers](https://github.com/tacive/tacive/blob/main/docs/protocols.md)
+- [Connectors & Sidecars](https://github.com/tacive/tacive/blob/main/docs/connectors-and-sidecars.md)
+- [Admin API, Logging & Telemetry](https://github.com/tacive/tacive/blob/main/docs/admin-and-observability.md)
+- [Deployment & Self-Hosting](https://github.com/tacive/tacive/blob/main/docs/deployment.md)
+
+## Related crates
+
+- [`tacive-core`](https://crates.io/crates/tacive-core): embeddable runtime, Governor, policy engine, and handlers
+- [`tacive-sdk`](https://crates.io/crates/tacive-sdk): plugin traits for custom handlers and connectors
+
+## License
+
+Apache-2.0. See [LICENSE](https://github.com/tacive/tacive/blob/main/LICENSE).

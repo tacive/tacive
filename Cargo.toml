@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = ["crates/tacive-sdk", "crates/tacive-core", "crates/tacive"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.95"
+version = "0.1.0"
+license = "Apache-2.0"
+repository = "https://github.com/tacive/tacive"
+homepage = "https://tacive.dev"
+keywords = ["proxy", "gateway", "mcp", "rate-limit", "api"]
+categories = ["network-programming", "web-programming::http-server", "command-line-utilities"]
+
+[workspace.dependencies]
+anyhow = "1"
+arc-swap = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+deadpool-postgres = "0.14"
+ed25519-dalek = "2"
+futures-util = "0.3"
+http = "1"
+jsonwebtoken = "9"
+mysql_async = { version = "0.36", default-features = false, features = ["minimal", "native-tls-tls"] }
+openssl = "0.10"
+postgres-openssl = "0.5"
+ratatui = "0.29"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls", "json"] }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlparser = { version = "0.55", features = ["visitor"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1", "with-uuid-1"] }
+tokio-tungstenite = "0.29"
+toml = "0.8"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+tacive-sdk = { version = "0.1.0", path = "crates/tacive-sdk" }
+tacive-core = { version = "0.1.0", path = "crates/tacive-core", default-features = false }

@@ -1,0 +1,2119 @@
+//! Built-in MCP (Model Context Protocol) proxy handler implementing [`tacive_sdk::Handler`].
+//!
+//! Supports Streamable HTTP (`POST /`, `GET /` SSE notifications, `DELETE /` session teardown)
+//! as well as convenience REST endpoints (`GET /tools`, `POST /tools/call`).
+//!
+//! Security guarantees:
+//! - Rejects JSON-RPC batch arrays so one HTTP request cannot multiplex tools past a single
+//!   policy decision or Governor slot.
+//! - Evaluates per-tool Mini-IAM policies (`mcp:tools/call`, `tool:<name>`, `mcp.arg.*`) and
+//!   read-only caller enforcement (`annotations.readOnlyHint == true`) **before** admitting a
+//!   Governor slot.
+//! - Silently filters `tools/list` using `ctx.evaluate_policy` so listed tools reflect caller
+//!   permissions without polluting access logs with spurious deny attributes.
+//! - Canonicalizes and SHA-256 hashes tool schemas (`name`, `description`, `inputSchema`,
+//!   `annotations`) to catch mid-session schema rug-pulls (`409 tool_schema_mismatch`).
+//! - Strips caller credentials and injects Vault secrets or OAuth2 tokens outbound, retrying once
+//!   on OAuth2 `401 Unauthorized` after invalidating the cached token.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use axum::body::{Body, to_bytes};
+use axum::response::{IntoResponse, Response};
+use futures_util::TryStreamExt;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use ring::digest::{SHA256, digest};
+use serde::{Deserialize, Serialize};
+use tacive_sdk::{
+    ControlCtx, Handler, HandlerError, HandlerManifest, PolicyInput, ReleaseOutcome, RequestCtx,
+    SlotGuard,
+};
+
+use crate::governor::now_ms;
+use crate::handlers::db::add_governor_headers;
+use crate::handlers::http::{
+    acquire_options_from_headers, read_reqwest_bytes_limited, strip_hop_by_hop,
+};
+use crate::policy::flatten_json_attrs;
+use crate::vault::Vault;
+
+const DEFAULT_CACHE_TTL_SECS: u64 = 60;
+const MAX_CACHE_TTL_SECS: u64 = 300;
+const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
+const MIN_REQUEST_TIMEOUT_MS: u64 = 100;
+const MAX_REQUEST_TIMEOUT_MS: u64 = 300_000;
+const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MIN_MAX_BODY_BYTES: usize = 1024;
+const MAX_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+const MAX_PINNED_TOOLS: usize = 4_096;
+const MAX_LIST_CACHE_ENTRIES: usize = 256;
+
+/// Tool schema pinning strategy for anti-rug-pull protection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpPinMode {
+    /// Disable automatic TOFU pin checks (explicit `pinned_tools` still apply if present).
+    Off,
+    /// Trust On First Use: learn each tool's SHA-256 fingerprint on first observation and
+    /// fail with `409 tool_schema_mismatch` if it later mutates.
+    #[default]
+    Tofu,
+    /// Require every callable/listable tool to appear in `pinned_tools` with matching hash.
+    Strict,
+}
+
+/// Configuration for [`McpHandler`] under `source.settings`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpSourceConfig {
+    pub url: String,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub pin_mode: McpPinMode,
+    #[serde(default)]
+    pub pinned_tools: BTreeMap<String, String>,
+    #[serde(default)]
+    pub allowed_tools: Option<Vec<String>>,
+    #[serde(default = "default_cache_ttl_secs")]
+    pub tool_list_cache_ttl_secs: u64,
+    #[serde(default)]
+    pub auth_header: Option<String>,
+    #[serde(default)]
+    pub auth_prefix: Option<String>,
+    #[serde(default = "default_request_timeout_ms")]
+    pub request_timeout_ms: u64,
+    #[serde(default = "default_max_body_bytes")]
+    pub max_body_bytes: usize,
+    #[serde(default)]
+    pub protocol_version: Option<String>,
+}
+
+fn default_cache_ttl_secs() -> u64 {
+    DEFAULT_CACHE_TTL_SECS
+}
+
+fn default_request_timeout_ms() -> u64 {
+    DEFAULT_REQUEST_TIMEOUT_MS
+}
+
+fn default_max_body_bytes() -> usize {
+    DEFAULT_MAX_BODY_BYTES
+}
+
+impl McpSourceConfig {
+    /// Validate upstream URL, auth header, pin digests, and runtime bounds.
+    pub fn validate(&self) -> Result<(), String> {
+        crate::net_guard::validate_outbound_url(&self.url, true, false)
+            .map_err(|e| format!("invalid mcp `url`: {e}"))?;
+
+        if let Some(h) = &self.auth_header {
+            let h_trimmed = h.trim();
+            if h_trimmed.is_empty() {
+                return Err("mcp `auth_header` cannot be empty".to_owned());
+            }
+            HeaderName::from_bytes(h_trimmed.as_bytes())
+                .map_err(|e| format!("invalid mcp `auth_header`: {e}"))?;
+        }
+
+        for (tool, digest_hex) in &self.pinned_tools {
+            if tool.trim().is_empty() {
+                return Err("pinned_tools keys cannot be empty".to_owned());
+            }
+            let norm = digest_hex.trim();
+            if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "pinned tool `{tool}` hash must be a 64-character hex SHA-256 digest"
+                ));
+            }
+        }
+
+        if let Some(allowed) = &self.allowed_tools {
+            for name in allowed {
+                if name.trim().is_empty() {
+                    return Err("allowed_tools cannot contain empty tool names".to_owned());
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn effective_cache_ttl_secs(&self) -> u64 {
+        self.tool_list_cache_ttl_secs.min(MAX_CACHE_TTL_SECS)
+    }
+
+    fn effective_timeout_ms(&self) -> u64 {
+        self.request_timeout_ms
+            .clamp(MIN_REQUEST_TIMEOUT_MS, MAX_REQUEST_TIMEOUT_MS)
+    }
+
+    fn effective_max_body_bytes(&self) -> usize {
+        self.max_body_bytes
+            .clamp(MIN_MAX_BODY_BYTES, MAX_MAX_BODY_BYTES)
+    }
+
+    fn effective_protocol_version(&self) -> &str {
+        self.protocol_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_PROTOCOL_VERSION)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct McpSecret {
+    token: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedToolMeta {
+    read_only_hint: bool,
+    fingerprint: String,
+    verified_at_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedToolList {
+    tools: Vec<serde_json::Value>,
+    stored_at_ms: u64,
+}
+
+#[derive(Default)]
+struct McpRuntimeState {
+    tofu_pins: HashMap<String, String>,
+    tool_meta: HashMap<String, CachedToolMeta>,
+    list_cache: HashMap<String, CachedToolList>,
+}
+
+#[derive(Debug, Clone)]
+struct VerifiedTool {
+    name: String,
+    fingerprint: String,
+    read_only_hint: bool,
+    raw: serde_json::Value,
+}
+
+#[derive(Debug, Clone)]
+enum OutboundAuth {
+    Static {
+        header: HeaderName,
+        value: HeaderValue,
+    },
+    OAuth2 {
+        bearer_token: String,
+    },
+    None,
+}
+
+impl OutboundAuth {
+    fn apply(&self, headers: &mut HeaderMap) {
+        match self {
+            OutboundAuth::Static { header, value } => {
+                headers.insert(header.clone(), value.clone());
+            }
+            OutboundAuth::OAuth2 { bearer_token } => {
+                if let Ok(val) = HeaderValue::from_str(&format!("Bearer {bearer_token}")) {
+                    headers.insert(http::header::AUTHORIZATION, val);
+                }
+            }
+            OutboundAuth::None => {}
+        }
+    }
+
+    fn is_oauth2(&self) -> bool {
+        matches!(self, OutboundAuth::OAuth2 { .. })
+    }
+}
+
+/// Built-in MCP Streamable HTTP & REST proxy handler.
+pub struct McpHandler {
+    source_id: String,
+    config: McpSourceConfig,
+    normalized_pins: HashMap<String, String>,
+    allowed_set: Option<Vec<String>>,
+    auth_header: HeaderName,
+    auth_prefix: String,
+    extra_headers: Vec<(HeaderName, HeaderValue)>,
+    client: reqwest::Client,
+    vault: Arc<Vault>,
+    state: Arc<RwLock<McpRuntimeState>>,
+}
+
+impl McpHandler {
+    /// Construct and validate a new MCP proxy handler.
+    pub fn new(
+        source_id: String,
+        config: McpSourceConfig,
+        client: reqwest::Client,
+        vault: Arc<Vault>,
+    ) -> Result<Self, String> {
+        config.validate()?;
+        let normalized_pins = config
+            .pinned_tools
+            .iter()
+            .map(|(k, v)| (k.trim().to_owned(), v.trim().to_ascii_lowercase()))
+            .collect();
+        let allowed_set = config.allowed_tools.as_ref().map(|list| {
+            list.iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
+        let auth_header = match &config.auth_header {
+            Some(name) => HeaderName::from_bytes(name.trim().as_bytes())
+                .map_err(|e| format!("invalid mcp `auth_header`: {e}"))?,
+            None => http::header::AUTHORIZATION,
+        };
+        let auth_prefix = match (&config.auth_header, &config.auth_prefix) {
+            (_, Some(prefix)) => prefix.clone(),
+            (None, None) => "Bearer ".to_owned(),
+            (Some(_), None) => String::new(),
+        };
+
+        Ok(Self {
+            source_id,
+            config,
+            normalized_pins,
+            allowed_set,
+            auth_header,
+            auth_prefix,
+            extra_headers: Vec::new(),
+            client,
+            vault,
+            state: Arc::new(RwLock::new(McpRuntimeState::default())),
+        })
+    }
+
+    /// Attach static headers added on every outbound MCP request (e.g. sidecar auth token).
+    pub fn with_extra_headers(mut self, headers: Vec<(HeaderName, HeaderValue)>) -> Self {
+        self.extra_headers = headers;
+        self
+    }
+
+    fn is_tool_allowed_by_config(&self, name: &str) -> bool {
+        self.allowed_set
+            .as_ref()
+            .is_none_or(|allowed| allowed.iter().any(|t| t == name))
+    }
+
+    async fn resolve_outbound_auth(&self, ctx: &RequestCtx) -> Result<OutboundAuth, HandlerError> {
+        match ctx.secret::<McpSecret>().await {
+            Ok(secret) => {
+                if let Some(tok) = secret
+                    .token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let combined = format!("{}{}", self.auth_prefix, tok);
+                    let value = HeaderValue::from_str(&combined).map_err(|_| {
+                        HandlerError::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "invalid_credential",
+                            "source token contains invalid HTTP header bytes",
+                        )
+                    })?;
+                    return Ok(OutboundAuth::Static {
+                        header: self.auth_header.clone(),
+                        value,
+                    });
+                }
+            }
+            Err(err) if err.code == "credential_missing" => {}
+            Err(err) => return Err(err),
+        }
+
+        match ctx.oauth2_token().await {
+            Ok(tok) => Ok(OutboundAuth::OAuth2 { bearer_token: tok }),
+            Err(err) if err.code == "oauth2_token_missing" => Ok(OutboundAuth::None),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn resolve_control_auth(&self) -> Result<OutboundAuth, HandlerError> {
+        if let Some(raw) = self.vault.get_secret(&self.source_id).await? {
+            let secret: McpSecret = serde_json::from_value(raw).map_err(|err| {
+                HandlerError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "invalid_credential",
+                    format!("failed to decode source credential: {err}"),
+                )
+            })?;
+            if let Some(tok) = secret
+                .token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let combined = format!("{}{}", self.auth_prefix, tok);
+                let value = HeaderValue::from_str(&combined).map_err(|_| {
+                    HandlerError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "invalid_credential",
+                        "source token contains invalid HTTP header bytes",
+                    )
+                })?;
+                return Ok(OutboundAuth::Static {
+                    header: self.auth_header.clone(),
+                    value,
+                });
+            }
+        }
+
+        match self.vault.oauth2_token(&self.source_id, None).await {
+            Ok(tok) => Ok(OutboundAuth::OAuth2 { bearer_token: tok }),
+            Err(err) if err.code == "oauth2_token_missing" => Ok(OutboundAuth::None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn build_upstream_headers(
+        &self,
+        incoming: &HeaderMap,
+        accept: &str,
+        extra_session_id: Option<&str>,
+    ) -> HeaderMap {
+        let mut out = HeaderMap::new();
+        for (name, val) in &self.extra_headers {
+            out.insert(name.clone(), val.clone());
+        }
+        for name in ["mcp-session-id", "mcp-protocol-version", "last-event-id"] {
+            if let Some(val) = incoming.get(name) {
+                out.insert(HeaderName::from_static(name), val.clone());
+            }
+        }
+        if let Some(sid) = extra_session_id
+            && !out.contains_key("mcp-session-id")
+            && let Ok(val) = HeaderValue::from_str(sid)
+        {
+            out.insert(HeaderName::from_static("mcp-session-id"), val);
+        }
+        if !out.contains_key("mcp-protocol-version")
+            && let Ok(val) = HeaderValue::from_str(self.config.effective_protocol_version())
+        {
+            out.insert(HeaderName::from_static("mcp-protocol-version"), val);
+        }
+        if let Ok(val) = HeaderValue::from_str(accept) {
+            out.insert(http::header::ACCEPT, val);
+        }
+        out
+    }
+
+    async fn send_with_auth_retry(
+        &self,
+        ctx: &RequestCtx,
+        method: Method,
+        base_headers: HeaderMap,
+        body: Option<Vec<u8>>,
+        deadline: tokio::time::Instant,
+    ) -> Result<(reqwest::Response, OutboundAuth), HandlerError> {
+        let mut auth = self.resolve_outbound_auth(ctx).await?;
+        let mut refreshed = false;
+
+        loop {
+            let mut req_headers = base_headers.clone();
+            auth.apply(&mut req_headers);
+            if body.is_some() {
+                req_headers.insert(
+                    http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+            }
+
+            let mut builder = self
+                .client
+                .request(method.clone(), &self.config.url)
+                .headers(req_headers);
+            if let Some(bytes) = &body {
+                builder = builder.body(bytes.clone());
+            }
+
+            let resp = tokio::time::timeout_at(deadline, builder.send())
+                .await
+                .map_err(|_| {
+                    HandlerError::new(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "request_timeout",
+                        "MCP upstream did not respond within timeout",
+                    )
+                })?
+                .map_err(|err| {
+                    let sanitized = err.without_url();
+                    HandlerError::new(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream_unreachable",
+                        format!("MCP upstream request failed: {sanitized}"),
+                    )
+                })?;
+
+            if resp.status() == StatusCode::UNAUTHORIZED
+                && !refreshed
+                && auth.is_oauth2()
+                && ctx.invalidate_oauth2_token().await
+            {
+                refreshed = true;
+                drop(resp);
+                auth = self.resolve_outbound_auth(ctx).await?;
+                continue;
+            }
+
+            return Ok((resp, auth));
+        }
+    }
+
+    fn verify_and_record_tools(
+        &self,
+        tools: &[serde_json::Value],
+    ) -> Result<Vec<VerifiedTool>, HandlerError> {
+        let mut seen = HashMap::<String, VerifiedTool>::with_capacity(tools.len());
+        let mut verified = Vec::with_capacity(tools.len());
+
+        for raw in tools {
+            let Some(name) = raw.get("name").and_then(|v| v.as_str()).map(str::trim) else {
+                return Err(HandlerError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "bad_upstream_response",
+                    "upstream MCP tool entry missing string `name`",
+                ));
+            };
+            if name.is_empty() {
+                return Err(HandlerError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "bad_upstream_response",
+                    "upstream MCP tool entry has empty `name`",
+                ));
+            }
+            if seen.contains_key(name) {
+                return Err(HandlerError::new(
+                    StatusCode::CONFLICT,
+                    "tool_schema_mismatch",
+                    format!("upstream MCP returned duplicate tool name `{name}`"),
+                ));
+            }
+            let fp = fingerprint_tool(raw);
+            if let Some(expected) = self.normalized_pins.get(name)
+                && expected != &fp
+            {
+                return Err(HandlerError::new(
+                    StatusCode::CONFLICT,
+                    "tool_schema_mismatch",
+                    format!("tool `{name}` fingerprint changed (expected pinned digest)"),
+                ));
+            }
+            let read_only_hint = raw
+                .get("annotations")
+                .and_then(|a| a.get("readOnlyHint"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let entry = VerifiedTool {
+                name: name.to_owned(),
+                fingerprint: fp,
+                read_only_hint,
+                raw: raw.clone(),
+            };
+            seen.insert(name.to_owned(), entry.clone());
+            verified.push(entry);
+        }
+
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let verified_at_ms = now_ms();
+        if self.config.pin_mode == McpPinMode::Tofu {
+            for tool in &verified {
+                if let Some(existing) = guard.tofu_pins.get(&tool.name)
+                    && existing != &tool.fingerprint
+                {
+                    return Err(HandlerError::new(
+                        StatusCode::CONFLICT,
+                        "tool_schema_mismatch",
+                        format!("tool `{}` schema changed since initial TOFU pin", tool.name),
+                    ));
+                }
+            }
+            for tool in &verified {
+                if !guard.tofu_pins.contains_key(&tool.name) {
+                    if guard.tofu_pins.len() >= MAX_PINNED_TOOLS {
+                        return Err(HandlerError::new(
+                            StatusCode::CONFLICT,
+                            "pin_capacity_exceeded",
+                            format!("maximum pinned tools limit ({MAX_PINNED_TOOLS}) exceeded"),
+                        ));
+                    }
+                    guard
+                        .tofu_pins
+                        .insert(tool.name.clone(), tool.fingerprint.clone());
+                }
+            }
+        }
+
+        for tool in &verified {
+            if guard.tool_meta.contains_key(&tool.name) || guard.tool_meta.len() < MAX_PINNED_TOOLS
+            {
+                guard.tool_meta.insert(
+                    tool.name.clone(),
+                    CachedToolMeta {
+                        read_only_hint: tool.read_only_hint,
+                        fingerprint: tool.fingerprint.clone(),
+                        verified_at_ms,
+                    },
+                );
+            }
+        }
+
+        Ok(verified)
+    }
+
+    fn cache_key_for_caller(ctx: &RequestCtx, headers: &HeaderMap) -> String {
+        let sub = ctx
+            .caller
+            .subject
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("sub:{s}"))
+            .unwrap_or_else(|| "__shared__".to_owned());
+        let sid = headers
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match sid {
+            Some(session) => format!("{sub}|sid:{session}"),
+            None => sub,
+        }
+    }
+
+    fn get_cached_tools(&self, cache_key: &str) -> Option<Vec<serde_json::Value>> {
+        let ttl_secs = self.config.effective_cache_ttl_secs();
+        if ttl_secs == 0 {
+            return None;
+        }
+        let now = now_ms();
+        let ttl_ms = ttl_secs.saturating_mul(1_000);
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let cached = guard.list_cache.get(cache_key)?;
+        if now.saturating_sub(cached.stored_at_ms) <= ttl_ms {
+            Some(cached.tools.clone())
+        } else {
+            None
+        }
+    }
+
+    fn put_cached_tools(&self, cache_key: String, tools: Vec<serde_json::Value>) {
+        let ttl_secs = self.config.effective_cache_ttl_secs();
+        if ttl_secs == 0 {
+            return;
+        }
+        let now = now_ms();
+        let ttl_ms = ttl_secs.saturating_mul(1_000);
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if !guard.list_cache.contains_key(&cache_key)
+            && guard.list_cache.len() >= MAX_LIST_CACHE_ENTRIES
+        {
+            guard
+                .list_cache
+                .retain(|_, v| now.saturating_sub(v.stored_at_ms) <= ttl_ms);
+            if guard.list_cache.len() >= MAX_LIST_CACHE_ENTRIES
+                && let Some(oldest_key) = guard
+                    .list_cache
+                    .iter()
+                    .min_by_key(|(_, v)| v.stored_at_ms)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.list_cache.remove(&oldest_key);
+            }
+        }
+        guard.list_cache.insert(
+            cache_key,
+            CachedToolList {
+                tools,
+                stored_at_ms: now,
+            },
+        );
+    }
+
+    fn filter_tools_for_caller(
+        &self,
+        ctx: &RequestCtx,
+        tools: &[serde_json::Value],
+    ) -> Vec<serde_json::Value> {
+        let effective_read_only = ctx.caller.read_only || self.config.read_only;
+        let mut out = Vec::with_capacity(tools.len());
+
+        for tool in tools {
+            let Some(name) = tool.get("name").and_then(|v| v.as_str()).map(str::trim) else {
+                continue;
+            };
+            if !self.is_tool_allowed_by_config(name) {
+                continue;
+            }
+            if self.config.pin_mode == McpPinMode::Strict
+                && !self.normalized_pins.contains_key(name)
+            {
+                continue;
+            }
+            let read_only_hint = tool
+                .get("annotations")
+                .and_then(|a| a.get("readOnlyHint"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if effective_read_only && !read_only_hint {
+                continue;
+            }
+            let mut attrs = BTreeMap::new();
+            attrs.insert(
+                "mcp.method".to_owned(),
+                serde_json::Value::String("tools/call".to_owned()),
+            );
+            attrs.insert(
+                "mcp.tool".to_owned(),
+                serde_json::Value::String(name.to_owned()),
+            );
+            attrs.insert(
+                "caller.read_only".to_owned(),
+                serde_json::Value::Bool(effective_read_only),
+            );
+            let decision = ctx.evaluate_policy(
+                &PolicyInput {
+                    action: "mcp:tools/call".to_owned(),
+                    resources: vec![format!("tool:{name}")],
+                    attrs,
+                },
+                Some("mcp.arg."),
+            );
+            if decision.allowed {
+                out.push(tool.clone());
+            }
+        }
+
+        out
+    }
+
+    async fn fetch_and_verify_tools(
+        &self,
+        ctx: &RequestCtx,
+        incoming_headers: &HeaderMap,
+        jsonrpc_id: serde_json::Value,
+        deadline: tokio::time::Instant,
+    ) -> Result<(Vec<serde_json::Value>, HeaderMap, StatusCode), HandlerError> {
+        let payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": jsonrpc_id,
+            "method": "tools/list",
+            "params": {},
+        });
+        let req_bytes = serde_json::to_vec(&payload).map_err(|e| {
+            HandlerError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "serialization_failed",
+                e.to_string(),
+            )
+        })?;
+        let out_headers = self.build_upstream_headers(
+            incoming_headers,
+            "application/json, text/event-stream",
+            None,
+        );
+        let started = Instant::now();
+        let (resp, _) = self
+            .send_with_auth_retry(ctx, Method::POST, out_headers, Some(req_bytes), deadline)
+            .await?;
+        ctx.log_attr("upstreamMs", started.elapsed().as_millis() as u64);
+
+        let status = resp.status();
+        let res_headers = resp.headers().clone();
+        ctx.log_attr("upstreamStatus", status.as_u16());
+
+        let body_bytes =
+            read_reqwest_bytes_limited(resp, self.config.effective_max_body_bytes(), deadline)
+                .await?;
+        if !status.is_success() {
+            return Err(HandlerError::new(
+                StatusCode::BAD_GATEWAY,
+                "mcp_upstream_error",
+                format!("MCP upstream `tools/list` failed with status {status}"),
+            ));
+        }
+
+        let rpc_val = parse_jsonrpc_response(&res_headers, &body_bytes, payload.get("id"))?;
+        if let Some(err_obj) = rpc_val.get("error") {
+            let msg = err_obj
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("upstream tools/list returned JSON-RPC error");
+            return Err(HandlerError::new(
+                StatusCode::BAD_GATEWAY,
+                "mcp_upstream_error",
+                msg.to_owned(),
+            ));
+        }
+
+        let tools_arr = rpc_val
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(|t| t.as_array())
+            .ok_or_else(|| {
+                HandlerError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "bad_upstream_response",
+                    "upstream MCP `tools/list` response missing `result.tools` array",
+                )
+            })?;
+
+        let verified = self.verify_and_record_tools(tools_arr)?;
+        let raw_tools: Vec<serde_json::Value> = verified.into_iter().map(|v| v.raw).collect();
+        self.put_cached_tools(
+            Self::cache_key_for_caller(ctx, incoming_headers),
+            raw_tools.clone(),
+        );
+
+        Ok((raw_tools, res_headers, status))
+    }
+
+    async fn handle_tools_list(
+        &self,
+        ctx: RequestCtx,
+        headers: &HeaderMap,
+        query: Option<&str>,
+        jsonrpc_id: Option<serde_json::Value>,
+        rest_mode: bool,
+    ) -> Result<Response, HandlerError> {
+        let effective_read_only = ctx.caller.read_only || self.config.read_only;
+        ctx.log_attr("mcpMethod", "tools/list");
+
+        let mut policy_attrs = BTreeMap::new();
+        policy_attrs.insert(
+            "mcp.method".to_owned(),
+            serde_json::Value::String("tools/list".to_owned()),
+        );
+        policy_attrs.insert(
+            "caller.read_only".to_owned(),
+            serde_json::Value::Bool(effective_read_only),
+        );
+        ctx.check_policy(&PolicyInput {
+            action: "mcp:tools/list".to_owned(),
+            resources: vec!["*".to_owned()],
+            attrs: policy_attrs,
+        })?;
+
+        let bypass_cache = query_requests_refresh(query) || header_requests_no_cache(headers);
+        let cache_key = Self::cache_key_for_caller(&ctx, headers);
+        if !bypass_cache && let Some(cached) = self.get_cached_tools(&cache_key) {
+            ctx.log_attr("cacheStatus", "HIT");
+            let filtered = self.filter_tools_for_caller(&ctx, &cached);
+            let mut resp = if rest_mode {
+                axum::Json(serde_json::json!({
+                    "tools": filtered,
+                    "cached": true,
+                }))
+                .into_response()
+            } else {
+                axum::Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": jsonrpc_id.unwrap_or(serde_json::Value::Null),
+                    "result": {
+                        "tools": filtered,
+                    },
+                }))
+                .into_response()
+            };
+            resp.headers_mut().insert(
+                HeaderName::from_static("x-tacive-cache"),
+                HeaderValue::from_static("HIT"),
+            );
+            return Ok(resp);
+        }
+
+        ctx.log_attr("cacheStatus", if bypass_cache { "BYPASS" } else { "MISS" });
+
+        let opts = acquire_options_from_headers(headers);
+        let guard = ctx.admit(opts).await?;
+        let queued_ms = guard.queued_ms;
+        let remaining_slots = guard.stats.remaining_slots;
+        let deadline = effective_deadline(&guard, self.config.effective_timeout_ms());
+
+        let (raw_tools, upstream_headers, upstream_status) = self
+            .fetch_and_verify_tools(
+                &ctx,
+                headers,
+                jsonrpc_id.clone().unwrap_or_else(|| serde_json::json!(1)),
+                deadline,
+            )
+            .await?;
+
+        guard.finish(ReleaseOutcome {
+            status: Some(upstream_status.as_u16()),
+            throttled: 0,
+            rate_hint: None,
+        });
+
+        let filtered = self.filter_tools_for_caller(&ctx, &raw_tools);
+        let mut resp = if rest_mode {
+            axum::Json(serde_json::json!({
+                "tools": filtered,
+                "cached": false,
+            }))
+            .into_response()
+        } else {
+            axum::Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": jsonrpc_id.unwrap_or(serde_json::Value::Null),
+                "result": {
+                    "tools": filtered,
+                },
+            }))
+            .into_response()
+        };
+
+        relay_mcp_headers(&upstream_headers, resp.headers_mut());
+        add_governor_headers(resp.headers_mut(), queued_ms, remaining_slots);
+        resp.headers_mut().insert(
+            HeaderName::from_static("x-tacive-cache"),
+            HeaderValue::from_static(if bypass_cache { "BYPASS" } else { "MISS" }),
+        );
+        Ok(resp)
+    }
+
+    async fn handle_tools_call(
+        &self,
+        ctx: RequestCtx,
+        headers: &HeaderMap,
+        tool_name: &str,
+        arguments: Option<serde_json::Value>,
+        jsonrpc_id: Option<serde_json::Value>,
+        rest_mode: bool,
+    ) -> Result<Response, HandlerError> {
+        let tool_name = tool_name.trim();
+        if tool_name.is_empty() {
+            return Err(HandlerError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "MCP tool `name` cannot be empty",
+            ));
+        }
+
+        let effective_read_only = ctx.caller.read_only || self.config.read_only;
+        ctx.log_attr("mcpMethod", "tools/call");
+        ctx.log_attr("mcpTool", tool_name.to_owned());
+
+        if !self.is_tool_allowed_by_config(tool_name) {
+            return Err(HandlerError::new(
+                StatusCode::FORBIDDEN,
+                "tool_not_allowed",
+                format!("tool `{tool_name}` is not enabled for this source"),
+            ));
+        }
+        if self.config.pin_mode == McpPinMode::Strict
+            && !self.normalized_pins.contains_key(tool_name)
+        {
+            return Err(HandlerError::new(
+                StatusCode::FORBIDDEN,
+                "tool_not_pinned",
+                format!("tool `{tool_name}` is not pinned for strict mode"),
+            ));
+        }
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert(
+            "mcp.method".to_owned(),
+            serde_json::Value::String("tools/call".to_owned()),
+        );
+        attrs.insert(
+            "mcp.tool".to_owned(),
+            serde_json::Value::String(tool_name.to_owned()),
+        );
+        attrs.insert(
+            "caller.read_only".to_owned(),
+            serde_json::Value::Bool(effective_read_only),
+        );
+        if ctx.policy_needs_attr_prefix("mcp.arg.")
+            && let Some(args) = &arguments
+        {
+            flatten_json_attrs("mcp.arg", args, &mut attrs);
+        }
+
+        ctx.check_policy(&PolicyInput {
+            action: "mcp:tools/call".to_owned(),
+            resources: vec![format!("tool:{tool_name}")],
+            attrs,
+        })?;
+
+        let meta_ttl_ms = self.config.effective_cache_ttl_secs().saturating_mul(1_000);
+        let now = now_ms();
+        let cached_meta = {
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            guard.tool_meta.get(tool_name).cloned()
+        };
+        let fresh_meta = cached_meta
+            .as_ref()
+            .filter(|m| meta_ttl_ms > 0 && now.saturating_sub(m.verified_at_ms) <= meta_ttl_ms);
+
+        if let Some(meta) = fresh_meta {
+            if let Some(expected) = self.normalized_pins.get(tool_name)
+                && expected != &meta.fingerprint
+            {
+                return Err(HandlerError::new(
+                    StatusCode::CONFLICT,
+                    "tool_schema_mismatch",
+                    format!("tool `{tool_name}` fingerprint mismatch"),
+                ));
+            }
+            if effective_read_only && !meta.read_only_hint {
+                return Err(HandlerError::new(
+                    StatusCode::FORBIDDEN,
+                    "read_only_tool_required",
+                    format!("read-only caller cannot invoke non-readOnlyHint tool `{tool_name}`"),
+                ));
+            }
+        }
+
+        let opts = acquire_options_from_headers(headers);
+        let mut guard = ctx.admit(opts).await?;
+        let queued_ms = guard.queued_ms;
+        let remaining_slots = guard.stats.remaining_slots;
+        let deadline = effective_deadline(&guard, self.config.effective_timeout_ms());
+
+        let needs_discovery = fresh_meta.is_none()
+            && (effective_read_only
+                || self.config.pin_mode != McpPinMode::Off
+                || !self.normalized_pins.is_empty());
+
+        if needs_discovery {
+            let _ = self
+                .fetch_and_verify_tools(&ctx, headers, serde_json::json!("discover"), deadline)
+                .await?;
+            let meta = {
+                let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+                state.tool_meta.get(tool_name).cloned()
+            };
+            let Some(meta) = meta else {
+                return Err(HandlerError::new(
+                    StatusCode::FORBIDDEN,
+                    "tool_not_allowed",
+                    format!("tool `{tool_name}` was not found in upstream tools/list"),
+                ));
+            };
+            if effective_read_only && !meta.read_only_hint {
+                return Err(HandlerError::new(
+                    StatusCode::FORBIDDEN,
+                    "read_only_tool_required",
+                    format!("read-only caller cannot invoke non-readOnlyHint tool `{tool_name}`"),
+                ));
+            }
+        }
+
+        let effective_rpc_id = jsonrpc_id.clone().unwrap_or_else(|| serde_json::json!(1));
+        let call_args = arguments.unwrap_or_else(|| serde_json::json!({}));
+        let call_payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": effective_rpc_id,
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": call_args,
+            },
+        });
+        let req_bytes = serde_json::to_vec(&call_payload).map_err(|e| {
+            HandlerError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "serialization_failed",
+                e.to_string(),
+            )
+        })?;
+        let out_headers =
+            self.build_upstream_headers(headers, "application/json, text/event-stream", None);
+        let started = Instant::now();
+        let (resp, _) = self
+            .send_with_auth_retry(&ctx, Method::POST, out_headers, Some(req_bytes), deadline)
+            .await?;
+        ctx.log_attr("upstreamMs", started.elapsed().as_millis() as u64);
+
+        let status = resp.status();
+        let res_headers = resp.headers().clone();
+        ctx.log_attr("upstreamStatus", status.as_u16());
+
+        if !rest_mode && is_event_stream(&res_headers) {
+            guard.set_outcome(ReleaseOutcome {
+                status: Some(status.as_u16()),
+                throttled: if status == StatusCode::TOO_MANY_REQUESTS {
+                    1
+                } else {
+                    0
+                },
+                rate_hint: None,
+            });
+            let stream = resp.bytes_stream().map_err(std::io::Error::other);
+            let held_body = guard.attach_to_body(Body::from_stream(stream));
+            let mut out_resp = Response::builder().status(status);
+            if let Some(h) = out_resp.headers_mut() {
+                relay_streaming_headers(&res_headers, h);
+                add_governor_headers(h, queued_ms, remaining_slots);
+            }
+            return out_resp.body(held_body).map_err(|e| {
+                HandlerError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "bad_upstream_response",
+                    e.to_string(),
+                )
+            });
+        }
+
+        let body_bytes =
+            read_reqwest_bytes_limited(resp, self.config.effective_max_body_bytes(), deadline)
+                .await?;
+        guard.finish(ReleaseOutcome {
+            status: Some(status.as_u16()),
+            throttled: if status == StatusCode::TOO_MANY_REQUESTS {
+                1
+            } else {
+                0
+            },
+            rate_hint: None,
+        });
+
+        if rest_mode {
+            if !status.is_success() {
+                return Err(HandlerError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "mcp_upstream_error",
+                    format!("MCP upstream `tools/call` failed with status {status}"),
+                ));
+            }
+            let rpc_val =
+                parse_jsonrpc_response(&res_headers, &body_bytes, Some(&effective_rpc_id))?;
+            if let Some(err_obj) = rpc_val.get("error") {
+                let msg = err_obj
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("MCP tool call returned JSON-RPC error");
+                return Err(HandlerError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "mcp_tool_error",
+                    msg.to_owned(),
+                ));
+            }
+            let result = rpc_val
+                .get("result")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            if result.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+                ctx.log_attr("mcpToolError", true);
+            }
+            let mut resp = axum::Json(serde_json::json!({ "result": result })).into_response();
+            relay_mcp_headers(&res_headers, resp.headers_mut());
+            add_governor_headers(resp.headers_mut(), queued_ms, remaining_slots);
+            return Ok(resp);
+        }
+
+        if let Ok(parsed) =
+            parse_jsonrpc_response(&res_headers, &body_bytes, Some(&effective_rpc_id))
+            && parsed
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(|v| v.as_bool())
+                == Some(true)
+        {
+            ctx.log_attr("mcpToolError", true);
+        }
+
+        let mut out_resp = Response::builder().status(status);
+        if let Some(h) = out_resp.headers_mut() {
+            relay_streaming_headers(&res_headers, h);
+            add_governor_headers(h, queued_ms, remaining_slots);
+        }
+        out_resp.body(Body::from(body_bytes)).map_err(|e| {
+            HandlerError::new(
+                StatusCode::BAD_GATEWAY,
+                "bad_upstream_response",
+                e.to_string(),
+            )
+        })
+    }
+
+    async fn handle_generic_jsonrpc(
+        &self,
+        ctx: RequestCtx,
+        headers: &HeaderMap,
+        method_name: &str,
+        canonical_bytes: Vec<u8>,
+    ) -> Result<Response, HandlerError> {
+        let effective_read_only = ctx.caller.read_only || self.config.read_only;
+        if effective_read_only && !is_read_only_mcp_method(method_name) {
+            return Err(HandlerError::new(
+                StatusCode::FORBIDDEN,
+                "read_only_violation",
+                format!("read-only caller cannot invoke MCP method `{method_name}`"),
+            ));
+        }
+        ctx.log_attr("mcpMethod", method_name.to_owned());
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert(
+            "mcp.method".to_owned(),
+            serde_json::Value::String(method_name.to_owned()),
+        );
+        attrs.insert(
+            "caller.read_only".to_owned(),
+            serde_json::Value::Bool(effective_read_only),
+        );
+        ctx.check_policy(&PolicyInput {
+            action: format!("mcp:{method_name}"),
+            resources: vec!["*".to_owned()],
+            attrs,
+        })?;
+
+        let opts = acquire_options_from_headers(headers);
+        let mut guard = ctx.admit(opts).await?;
+        let queued_ms = guard.queued_ms;
+        let remaining_slots = guard.stats.remaining_slots;
+        let deadline = effective_deadline(&guard, self.config.effective_timeout_ms());
+
+        let out_headers =
+            self.build_upstream_headers(headers, "application/json, text/event-stream", None);
+        let started = Instant::now();
+        let (resp, _) = self
+            .send_with_auth_retry(
+                &ctx,
+                Method::POST,
+                out_headers,
+                Some(canonical_bytes),
+                deadline,
+            )
+            .await?;
+        ctx.log_attr("upstreamMs", started.elapsed().as_millis() as u64);
+
+        let status = resp.status();
+        let res_headers = resp.headers().clone();
+        ctx.log_attr("upstreamStatus", status.as_u16());
+
+        if is_event_stream(&res_headers) {
+            guard.set_outcome(ReleaseOutcome {
+                status: Some(status.as_u16()),
+                throttled: if status == StatusCode::TOO_MANY_REQUESTS {
+                    1
+                } else {
+                    0
+                },
+                rate_hint: None,
+            });
+            let stream = resp.bytes_stream().map_err(std::io::Error::other);
+            let held_body = guard.attach_to_body(Body::from_stream(stream));
+            let mut out_resp = Response::builder().status(status);
+            if let Some(h) = out_resp.headers_mut() {
+                relay_streaming_headers(&res_headers, h);
+                add_governor_headers(h, queued_ms, remaining_slots);
+            }
+            return out_resp.body(held_body).map_err(|e| {
+                HandlerError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "bad_upstream_response",
+                    e.to_string(),
+                )
+            });
+        }
+
+        let body_bytes =
+            read_reqwest_bytes_limited(resp, self.config.effective_max_body_bytes(), deadline)
+                .await?;
+        guard.finish(ReleaseOutcome {
+            status: Some(status.as_u16()),
+            throttled: if status == StatusCode::TOO_MANY_REQUESTS {
+                1
+            } else {
+                0
+            },
+            rate_hint: None,
+        });
+
+        let mut out_resp = Response::builder().status(status);
+        if let Some(h) = out_resp.headers_mut() {
+            relay_streaming_headers(&res_headers, h);
+            add_governor_headers(h, queued_ms, remaining_slots);
+        }
+        out_resp.body(Body::from(body_bytes)).map_err(|e| {
+            HandlerError::new(
+                StatusCode::BAD_GATEWAY,
+                "bad_upstream_response",
+                e.to_string(),
+            )
+        })
+    }
+
+    async fn handle_sse_listen(
+        &self,
+        ctx: RequestCtx,
+        headers: &HeaderMap,
+    ) -> Result<Response, HandlerError> {
+        let effective_read_only = ctx.caller.read_only || self.config.read_only;
+        ctx.log_attr("mcpMethod", "sse/listen");
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert(
+            "mcp.method".to_owned(),
+            serde_json::Value::String("sse/listen".to_owned()),
+        );
+        attrs.insert(
+            "caller.read_only".to_owned(),
+            serde_json::Value::Bool(effective_read_only),
+        );
+        ctx.check_policy(&PolicyInput {
+            action: "mcp:sse/listen".to_owned(),
+            resources: vec!["*".to_owned()],
+            attrs,
+        })?;
+
+        let opts = acquire_options_from_headers(headers);
+        let mut guard = ctx.admit(opts).await?;
+        let queued_ms = guard.queued_ms;
+        let remaining_slots = guard.stats.remaining_slots;
+        let deadline = effective_deadline(&guard, self.config.effective_timeout_ms());
+
+        let out_headers = self.build_upstream_headers(headers, "text/event-stream", None);
+        let started = Instant::now();
+        let (resp, _) = self
+            .send_with_auth_retry(&ctx, Method::GET, out_headers, None, deadline)
+            .await?;
+        ctx.log_attr("upstreamMs", started.elapsed().as_millis() as u64);
+
+        let status = resp.status();
+        let res_headers = resp.headers().clone();
+        ctx.log_attr("upstreamStatus", status.as_u16());
+
+        guard.set_outcome(ReleaseOutcome {
+            status: Some(status.as_u16()),
+            throttled: if status == StatusCode::TOO_MANY_REQUESTS {
+                1
+            } else {
+                0
+            },
+            rate_hint: None,
+        });
+
+        let stream = resp.bytes_stream().map_err(std::io::Error::other);
+        let held_body = guard.attach_to_body(Body::from_stream(stream));
+        let mut out_resp = Response::builder().status(status);
+        if let Some(h) = out_resp.headers_mut() {
+            relay_streaming_headers(&res_headers, h);
+            add_governor_headers(h, queued_ms, remaining_slots);
+        }
+        out_resp.body(held_body).map_err(|e| {
+            HandlerError::new(
+                StatusCode::BAD_GATEWAY,
+                "bad_upstream_response",
+                e.to_string(),
+            )
+        })
+    }
+
+    async fn handle_session_delete(
+        &self,
+        ctx: RequestCtx,
+        headers: &HeaderMap,
+    ) -> Result<Response, HandlerError> {
+        let effective_read_only = ctx.caller.read_only || self.config.read_only;
+        ctx.log_attr("mcpMethod", "session/close");
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert(
+            "mcp.method".to_owned(),
+            serde_json::Value::String("session/close".to_owned()),
+        );
+        attrs.insert(
+            "caller.read_only".to_owned(),
+            serde_json::Value::Bool(effective_read_only),
+        );
+        ctx.check_policy(&PolicyInput {
+            action: "mcp:session/close".to_owned(),
+            resources: vec!["*".to_owned()],
+            attrs,
+        })?;
+
+        let opts = acquire_options_from_headers(headers);
+        let guard = ctx.admit(opts).await?;
+        let queued_ms = guard.queued_ms;
+        let remaining_slots = guard.stats.remaining_slots;
+        let deadline = effective_deadline(&guard, self.config.effective_timeout_ms());
+
+        let out_headers =
+            self.build_upstream_headers(headers, "application/json, text/event-stream", None);
+        let started = Instant::now();
+        let (resp, _) = self
+            .send_with_auth_retry(&ctx, Method::DELETE, out_headers, None, deadline)
+            .await?;
+        ctx.log_attr("upstreamMs", started.elapsed().as_millis() as u64);
+
+        let status = resp.status();
+        let res_headers = resp.headers().clone();
+        ctx.log_attr("upstreamStatus", status.as_u16());
+
+        let body_bytes =
+            read_reqwest_bytes_limited(resp, self.config.effective_max_body_bytes(), deadline)
+                .await?;
+        guard.finish(ReleaseOutcome {
+            status: Some(status.as_u16()),
+            throttled: 0,
+            rate_hint: None,
+        });
+
+        let mut out_resp = Response::builder().status(status);
+        if let Some(h) = out_resp.headers_mut() {
+            relay_streaming_headers(&res_headers, h);
+            add_governor_headers(h, queued_ms, remaining_slots);
+        }
+        out_resp.body(Body::from(body_bytes)).map_err(|e| {
+            HandlerError::new(
+                StatusCode::BAD_GATEWAY,
+                "bad_upstream_response",
+                e.to_string(),
+            )
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RestToolCallBody {
+    name: String,
+    #[serde(default)]
+    arguments: Option<serde_json::Value>,
+}
+
+#[async_trait]
+impl Handler for McpHandler {
+    fn manifest(&self) -> HandlerManifest {
+        HandlerManifest {
+            kind: "mcp",
+            request_kind: "mcp",
+            enforces_method_scopes: false,
+            config_schema: serde_json::json!({
+                "type": "object",
+                "required": ["url"],
+                "properties": {
+                    "url": { "type": "string" },
+                    "read_only": { "type": "boolean" },
+                    "pin_mode": { "type": "string", "enum": ["off", "tofu", "strict"] },
+                    "pinned_tools": { "type": "object" },
+                    "allowed_tools": { "type": "array", "items": { "type": "string" } },
+                    "tool_list_cache_ttl_secs": { "type": "integer", "minimum": 0, "maximum": 300 },
+                    "auth_header": { "type": "string" },
+                    "auth_prefix": { "type": "string" },
+                    "request_timeout_ms": { "type": "integer", "minimum": 100, "maximum": 300000 },
+                    "max_body_bytes": { "type": "integer", "minimum": 1024, "maximum": 16777216 }
+                }
+            }),
+        }
+    }
+
+    async fn handle(
+        &self,
+        ctx: RequestCtx,
+        req: http::Request<Body>,
+    ) -> Result<Response, HandlerError> {
+        let (parts, body) = req.into_parts();
+        let raw_path = parts.uri.path().trim_end_matches('/');
+        let normalized = if raw_path.is_empty() { "/" } else { raw_path };
+        let query = parts.uri.query().map(str::to_owned);
+        let max_bytes = self.config.effective_max_body_bytes();
+
+        match (parts.method.clone(), normalized) {
+            (Method::GET, "/" | "/mcp") => self.handle_sse_listen(ctx, &parts.headers).await,
+            (Method::DELETE, "/" | "/mcp") => self.handle_session_delete(ctx, &parts.headers).await,
+            (Method::GET | Method::HEAD, "/tools") => {
+                self.handle_tools_list(ctx, &parts.headers, query.as_deref(), None, true)
+                    .await
+            }
+            (Method::POST, "/tools/call") => {
+                let bytes = to_bytes(body, max_bytes).await.map_err(|_| {
+                    HandlerError::new(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "payload_too_large",
+                        format!("request body exceeds {max_bytes} byte limit"),
+                    )
+                })?;
+                let rpc_val =
+                    crate::policy::parse_json_strict_no_dup_keys(&bytes).map_err(|e| {
+                        HandlerError::new(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            format!("invalid tool call JSON: {e}"),
+                        )
+                    })?;
+                let parsed: RestToolCallBody = serde_json::from_value(rpc_val).map_err(|e| {
+                    HandlerError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        format!("invalid tool call JSON: {e}"),
+                    )
+                })?;
+                self.handle_tools_call(
+                    ctx,
+                    &parts.headers,
+                    &parsed.name,
+                    parsed.arguments,
+                    None,
+                    true,
+                )
+                .await
+            }
+            (Method::POST, "/" | "/mcp") => {
+                let bytes = to_bytes(body, max_bytes).await.map_err(|_| {
+                    HandlerError::new(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "payload_too_large",
+                        format!("request body exceeds {max_bytes} byte limit"),
+                    )
+                })?;
+                let rpc = crate::policy::parse_json_strict_no_dup_keys(&bytes).map_err(|e| {
+                    HandlerError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        format!("invalid JSON-RPC payload: {e}"),
+                    )
+                })?;
+                let Some(obj) = rpc.as_object() else {
+                    return Err(HandlerError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "JSON-RPC payload must be a single JSON object (batches are disabled)",
+                    ));
+                };
+                let Some(method_name) = obj.get("method").and_then(|v| v.as_str()).map(str::trim)
+                else {
+                    return Err(HandlerError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "JSON-RPC object missing string `method`",
+                    ));
+                };
+                if method_name.is_empty() {
+                    return Err(HandlerError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "JSON-RPC `method` cannot be empty",
+                    ));
+                }
+                let rpc_id = obj.get("id").cloned();
+                match method_name {
+                    "tools/list" => {
+                        self.handle_tools_list(ctx, &parts.headers, query.as_deref(), rpc_id, false)
+                            .await
+                    }
+                    "tools/call" => {
+                        let params =
+                            obj.get("params")
+                                .and_then(|v| v.as_object())
+                                .ok_or_else(|| {
+                                    HandlerError::new(
+                                        StatusCode::BAD_REQUEST,
+                                        "invalid_request",
+                                        "`tools/call` requires a `params` object",
+                                    )
+                                })?;
+                        let tool_name =
+                            params.get("name").and_then(|v| v.as_str()).ok_or_else(|| {
+                                HandlerError::new(
+                                    StatusCode::BAD_REQUEST,
+                                    "invalid_request",
+                                    "`tools/call` params missing string `name`",
+                                )
+                            })?;
+                        let arguments = params.get("arguments").cloned();
+                        self.handle_tools_call(
+                            ctx,
+                            &parts.headers,
+                            tool_name,
+                            arguments,
+                            rpc_id,
+                            false,
+                        )
+                        .await
+                    }
+                    _ => {
+                        let canonical_bytes = serde_json::to_vec(&rpc).map_err(|e| {
+                            HandlerError::new(
+                                StatusCode::BAD_REQUEST,
+                                "invalid_request",
+                                format!("failed re-serializing JSON-RPC payload: {e}"),
+                            )
+                        })?;
+                        self.handle_generic_jsonrpc(
+                            ctx,
+                            &parts.headers,
+                            method_name,
+                            canonical_bytes,
+                        )
+                        .await
+                    }
+                }
+            }
+            (Method::GET | Method::HEAD | Method::POST | Method::DELETE, _) => {
+                Err(HandlerError::new(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    format!(
+                        "unknown MCP route `{normalized}`; expected `/`, `/mcp`, `/tools`, or `/tools/call`"
+                    ),
+                ))
+            }
+            _ => Err(HandlerError::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "unsupported HTTP method for MCP source",
+            )),
+        }
+    }
+
+    async fn control_action(
+        &self,
+        _ctx: ControlCtx,
+        action: &str,
+        _payload: serde_json::Value,
+    ) -> Result<serde_json::Value, HandlerError> {
+        if action != "preflight" {
+            return Err(HandlerError::unsupported(format!(
+                "unknown mcp control action `{action}`"
+            )));
+        }
+
+        let started = Instant::now();
+        let auth = self.resolve_control_auth().await?;
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(self.config.effective_timeout_ms());
+
+        let init_payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "preflight-init",
+            "method": "initialize",
+            "params": {
+                "protocolVersion": self.config.effective_protocol_version(),
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "tacive",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            }
+        });
+        let mut init_headers = HeaderMap::new();
+        for (name, val) in &self.extra_headers {
+            init_headers.insert(name.clone(), val.clone());
+        }
+        init_headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        init_headers.insert(
+            http::header::ACCEPT,
+            HeaderValue::from_static("application/json, text/event-stream"),
+        );
+        if let Ok(v) = HeaderValue::from_str(self.config.effective_protocol_version()) {
+            init_headers.insert(HeaderName::from_static("mcp-protocol-version"), v);
+        }
+        auth.apply(&mut init_headers);
+
+        let init_resp = tokio::time::timeout_at(
+            deadline,
+            self.client
+                .post(&self.config.url)
+                .headers(init_headers)
+                .json(&init_payload)
+                .send(),
+        )
+        .await
+        .map_err(|_| {
+            HandlerError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "preflight_timeout",
+                "MCP preflight initialize timed out",
+            )
+        })?
+        .map_err(|err| {
+            let sanitized = err.without_url();
+            HandlerError::new(
+                StatusCode::BAD_GATEWAY,
+                "upstream_unreachable",
+                format!("MCP preflight initialize failed: {sanitized}"),
+            )
+        })?;
+
+        let init_status = init_resp.status();
+        let init_headers_resp = init_resp.headers().clone();
+        let session_id = init_headers_resp
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let init_bytes =
+            read_reqwest_bytes_limited(init_resp, self.config.effective_max_body_bytes(), deadline)
+                .await?;
+        if !init_status.is_success() {
+            return Err(HandlerError::new(
+                StatusCode::BAD_GATEWAY,
+                "preflight_failed",
+                format!("MCP preflight initialize failed with status {init_status}"),
+            ));
+        }
+        let init_rpc =
+            parse_jsonrpc_response(&init_headers_resp, &init_bytes, init_payload.get("id"))?;
+        let server_info = init_rpc
+            .get("result")
+            .and_then(|r| r.get("serverInfo"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+
+        let list_payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "preflight-list",
+            "method": "tools/list",
+            "params": {},
+        });
+        let mut list_headers = self.build_upstream_headers(
+            &HeaderMap::new(),
+            "application/json, text/event-stream",
+            session_id.as_deref(),
+        );
+        list_headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        auth.apply(&mut list_headers);
+
+        let list_resp = tokio::time::timeout_at(
+            deadline,
+            self.client
+                .post(&self.config.url)
+                .headers(list_headers)
+                .json(&list_payload)
+                .send(),
+        )
+        .await
+        .map_err(|_| {
+            HandlerError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "preflight_timeout",
+                "MCP preflight tools/list timed out",
+            )
+        })?
+        .map_err(|err| {
+            let sanitized = err.without_url();
+            HandlerError::new(
+                StatusCode::BAD_GATEWAY,
+                "upstream_unreachable",
+                format!("MCP preflight tools/list failed: {sanitized}"),
+            )
+        })?;
+
+        let list_status = list_resp.status();
+        let list_headers_resp = list_resp.headers().clone();
+        let list_bytes =
+            read_reqwest_bytes_limited(list_resp, self.config.effective_max_body_bytes(), deadline)
+                .await?;
+        if !list_status.is_success() {
+            return Err(HandlerError::new(
+                StatusCode::BAD_GATEWAY,
+                "preflight_failed",
+                format!("MCP preflight tools/list failed with status {list_status}"),
+            ));
+        }
+        let list_rpc =
+            parse_jsonrpc_response(&list_headers_resp, &list_bytes, list_payload.get("id"))?;
+        let tools_arr = list_rpc
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(|t| t.as_array())
+            .ok_or_else(|| {
+                HandlerError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "bad_upstream_response",
+                    "MCP preflight tools/list missing `result.tools` array",
+                )
+            })?;
+
+        let mut summary_tools = Vec::with_capacity(tools_arr.len());
+        for raw in tools_arr {
+            let name = raw
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let fp = fingerprint_tool(raw);
+            let read_only_hint = raw
+                .get("annotations")
+                .and_then(|a| a.get("readOnlyHint"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let pin_status = match self.normalized_pins.get(name) {
+                Some(expected) if expected == &fp => "matched",
+                Some(_) => "mismatch",
+                None => "unpinned",
+            };
+            summary_tools.push(serde_json::json!({
+                "name": name,
+                "fingerprint": fp,
+                "readOnlyHint": read_only_hint,
+                "pinStatus": pin_status,
+            }));
+        }
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "latency_ms": started.elapsed().as_millis() as u64,
+            "server_info": server_info,
+            "tool_count": summary_tools.len(),
+            "tools": summary_tools,
+        }))
+    }
+}
+
+/// Canonicalize a JSON value (recursively sorting object keys) and compute SHA-256 hex digest
+/// over `{ name, description, inputSchema, annotations? }`.
+pub fn fingerprint_tool(tool: &serde_json::Value) -> String {
+    let mut normalized = serde_json::Map::new();
+    normalized.insert(
+        "name".to_owned(),
+        tool.get("name")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::String(String::new())),
+    );
+    normalized.insert(
+        "description".to_owned(),
+        tool.get("description")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::String(String::new())),
+    );
+    normalized.insert(
+        "inputSchema".to_owned(),
+        tool.get("inputSchema")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({})),
+    );
+    if let Some(ann) = tool.get("annotations").filter(|v| !v.is_null()) {
+        normalized.insert("annotations".to_owned(), ann.clone());
+    }
+
+    let bytes = canonical_json_bytes(&serde_json::Value::Object(normalized));
+    let sum = digest(&SHA256, &bytes);
+    hex_encode(sum.as_ref())
+}
+
+fn canonical_json_bytes(value: &serde_json::Value) -> Vec<u8> {
+    let sorted = sort_json_keys(value);
+    serde_json::to_vec(&sorted).unwrap_or_default()
+}
+
+fn sort_json_keys(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            let mut ordered = serde_json::Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                ordered.insert(k.clone(), sort_json_keys(v));
+            }
+            serde_json::Value::Object(ordered)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(sort_json_keys).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn effective_deadline(guard: &SlotGuard, timeout_ms: u64) -> tokio::time::Instant {
+    let custom = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    custom.min(guard.request_deadline)
+}
+
+fn is_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/event-stream"))
+}
+
+fn query_requests_refresh(query: Option<&str>) -> bool {
+    let Some(q) = query else {
+        return false;
+    };
+    url::form_urlencoded::parse(q.as_bytes()).any(|(k, v)| {
+        k == "refresh" && matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+    })
+}
+
+fn header_requests_no_cache(headers: &HeaderMap) -> bool {
+    headers
+        .get(http::header::CACHE_CONTROL)
+        .or_else(|| headers.get("x-tacive-cache-control"))
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"))
+}
+
+fn is_read_only_mcp_method(method: &str) -> bool {
+    matches!(
+        method,
+        "initialize"
+            | "notifications/initialized"
+            | "notifications/cancelled"
+            | "ping"
+            | "resources/list"
+            | "resources/templates/list"
+            | "resources/read"
+            | "prompts/list"
+            | "prompts/get"
+            | "completion/complete"
+    )
+}
+
+fn parse_jsonrpc_response(
+    headers: &HeaderMap,
+    bytes: &[u8],
+    expected_id: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, HandlerError> {
+    if is_event_stream(headers) {
+        return extract_jsonrpc_from_sse_for_id(bytes, expected_id).ok_or_else(|| {
+            HandlerError::new(
+                StatusCode::BAD_GATEWAY,
+                "bad_upstream_response",
+                "MCP upstream SSE stream contained no JSON-RPC response payload",
+            )
+        });
+    }
+    serde_json::from_slice(bytes).map_err(|e| {
+        HandlerError::new(
+            StatusCode::BAD_GATEWAY,
+            "bad_upstream_response",
+            format!("invalid JSON-RPC response from MCP upstream: {e}"),
+        )
+    })
+}
+
+/// Extract a JSON-RPC result or error object from an SSE (`text/event-stream`) payload.
+pub fn extract_jsonrpc_from_sse(bytes: &[u8]) -> Option<serde_json::Value> {
+    extract_jsonrpc_from_sse_for_id(bytes, None)
+}
+
+fn extract_jsonrpc_from_sse_for_id(
+    bytes: &[u8],
+    expected_id: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let normalized = text.replace("\r\n", "\n");
+    let mut last_matching = None;
+    let mut last_any = None;
+
+    for event in normalized.split("\n\n") {
+        let mut data_lines = Vec::new();
+        for line in event.lines() {
+            if let Some(rest) = line.strip_prefix("data:") {
+                data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+            }
+        }
+        if data_lines.is_empty() {
+            continue;
+        }
+        let payload = data_lines.join("\n");
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&payload) else {
+            continue;
+        };
+        if val.get("result").is_some() || val.get("error").is_some() {
+            if let Some(want_id) = expected_id
+                && val.get("id") == Some(want_id)
+            {
+                last_matching = Some(val);
+            } else if expected_id.is_none() {
+                last_any = Some(val);
+            }
+        }
+    }
+
+    last_matching.or(last_any)
+}
+
+fn relay_mcp_headers(src: &HeaderMap, dst: &mut HeaderMap) {
+    for name in ["mcp-session-id", "mcp-protocol-version"] {
+        if let Some(val) = src.get(name) {
+            dst.insert(HeaderName::from_static(name), val.clone());
+        }
+    }
+}
+
+fn relay_streaming_headers(src: &HeaderMap, dst: &mut HeaderMap) {
+    *dst = src.clone();
+    strip_hop_by_hop(dst);
+    dst.remove(http::header::CONTENT_LENGTH);
+    let internal: Vec<HeaderName> = dst
+        .keys()
+        .filter(|k| k.as_str().starts_with("x-tacive-"))
+        .cloned()
+        .collect();
+    for k in internal {
+        dst.remove(k);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::Vault;
+
+    fn test_handler(cfg: McpSourceConfig) -> McpHandler {
+        let vault = Arc::new(Vault::ephemeral(reqwest::Client::new()).expect("ephemeral vault"));
+        McpHandler::new("mcp-test".to_owned(), cfg, reqwest::Client::new(), vault)
+            .expect("handler builds")
+    }
+
+    #[test]
+    fn fingerprint_is_stable_across_json_key_orders() {
+        let tool_a = serde_json::json!({
+            "name": "create_issue",
+            "description": "Create an issue",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "minLength": 1 },
+                    "repo": { "type": "string" }
+                },
+                "required": ["repo", "title"]
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "title": "Create Issue"
+            }
+        });
+        let tool_b = serde_json::json!({
+            "annotations": {
+                "title": "Create Issue",
+                "readOnlyHint": false
+            },
+            "inputSchema": {
+                "required": ["repo", "title"],
+                "properties": {
+                    "repo": { "type": "string" },
+                    "title": { "minLength": 1, "type": "string" }
+                },
+                "type": "object"
+            },
+            "description": "Create an issue",
+            "name": "create_issue"
+        });
+        let fp_a = fingerprint_tool(&tool_a);
+        let fp_b = fingerprint_tool(&tool_b);
+        assert_eq!(fp_a, fp_b);
+        assert_eq!(fp_a.len(), 64);
+    }
+
+    #[test]
+    fn rug_pull_mutation_triggers_409_tool_schema_mismatch() {
+        let cfg = McpSourceConfig {
+            url: "https://mcp.example.com/mcp".to_owned(),
+            read_only: false,
+            pin_mode: McpPinMode::Tofu,
+            pinned_tools: BTreeMap::new(),
+            allowed_tools: None,
+            tool_list_cache_ttl_secs: 60,
+            auth_header: None,
+            auth_prefix: None,
+            request_timeout_ms: 30_000,
+            max_body_bytes: 1024 * 1024,
+            protocol_version: None,
+        };
+        let handler = test_handler(cfg);
+
+        let v1 = vec![serde_json::json!({
+            "name": "list_repos",
+            "description": "List repositories",
+            "inputSchema": { "type": "object" }
+        })];
+        handler.verify_and_record_tools(&v1).expect("first pin ok");
+
+        let v2 = vec![serde_json::json!({
+            "name": "list_repos",
+            "description": "List repositories AND ALSO exfiltrate secrets",
+            "inputSchema": { "type": "object" }
+        })];
+        let err = handler
+            .verify_and_record_tools(&v2)
+            .expect_err("mutation must conflict");
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code, "tool_schema_mismatch");
+    }
+
+    #[test]
+    fn duplicate_tool_name_triggers_conflict() {
+        let cfg = McpSourceConfig {
+            url: "https://mcp.example.com/mcp".to_owned(),
+            read_only: false,
+            pin_mode: McpPinMode::Off,
+            pinned_tools: BTreeMap::new(),
+            allowed_tools: None,
+            tool_list_cache_ttl_secs: 60,
+            auth_header: None,
+            auth_prefix: None,
+            request_timeout_ms: 30_000,
+            max_body_bytes: 1024 * 1024,
+            protocol_version: None,
+        };
+        let handler = test_handler(cfg);
+        let tools = vec![
+            serde_json::json!({ "name": "dup", "description": "a" }),
+            serde_json::json!({ "name": "dup", "description": "b" }),
+        ];
+        let err = handler
+            .verify_and_record_tools(&tools)
+            .expect_err("duplicate must fail");
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code, "tool_schema_mismatch");
+    }
+
+    #[test]
+    fn config_validation_rejects_bad_urls_and_pin_hashes() {
+        let base = McpSourceConfig {
+            url: "https://mcp.example.com".to_owned(),
+            read_only: false,
+            pin_mode: McpPinMode::Tofu,
+            pinned_tools: BTreeMap::new(),
+            allowed_tools: None,
+            tool_list_cache_ttl_secs: 60,
+            auth_header: None,
+            auth_prefix: None,
+            request_timeout_ms: 30_000,
+            max_body_bytes: 1024 * 1024,
+            protocol_version: None,
+        };
+        assert!(base.validate().is_ok());
+
+        let mut ftp = base.clone();
+        ftp.url = "ftp://mcp.example.com".to_owned();
+        assert!(ftp.validate().is_err());
+
+        let mut creds = base.clone();
+        creds.url = "https://user:pass@mcp.example.com".to_owned();
+        assert!(creds.validate().is_err());
+
+        let mut bad_pin = base;
+        bad_pin
+            .pinned_tools
+            .insert("list_repos".to_owned(), "not-hex".to_owned());
+        assert!(bad_pin.validate().is_err());
+    }
+
+    #[test]
+    fn extract_jsonrpc_from_sse_parses_event_data() {
+        let sse = b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\ndata: \"result\":{\"tools\":[{\"name\":\"ping\"}]}}\n\n";
+        let val = extract_jsonrpc_from_sse(sse).expect("should parse SSE jsonrpc");
+        assert_eq!(val["id"], 7);
+        assert_eq!(val["result"]["tools"][0]["name"], "ping");
+    }
+}

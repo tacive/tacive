@@ -1,0 +1,18 @@
+slug = "notion"
+name = "Notion API"
+brand = "Notion"
+handler = "http"
+summary = "Notion REST API for pages, databases, and search with Notion-Version header."
+origin = "https://api.notion.com"
+auth_method = "bearer_static"
+retry_max = 3
+
+[default_headers]
+notion-version = "2022-06-28"
+
+[[fields]]
+name = "token"
+label = "Notion internal integration secret"
+kind = "secret"
+required = true
+placeholder = "ntn_..."

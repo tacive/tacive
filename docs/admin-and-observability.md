@@ -1,0 +1,95 @@
+# Admin API, Access Logging, & Live Telemetry
+
+---
+
+## 1. HTTP Health & Admin Endpoints
+
+- `GET /healthz` is always public (unauthenticated) for load-balancer liveness probes.
+- `/__admin/*` routes require `Authorization: Bearer <admin_token>` when `admin_token` / `admin_token_env` is configured (or return `404` when disabled).
+
+| Method & Path | Purpose |
+|---|---|
+| `GET /healthz` | Returns minimal `200 { "ok": true }` (omits version info). |
+| `GET /__admin/health` | Authenticated readiness summary (`version`, `resolver`, `sources`, `sidecars`, `capacityGroups`, `logPersistence`, `mcp`). |
+| `GET /__admin/logs/recent` | Query recent access logs (`?source=...&status=4xx&method=GET&error=...&q=...&limit=100`); reads rotating JSONL history when configured. |
+| `GET /__admin/connectors` | List manifests of all registered Rust and declarative `.toml` connectors. |
+| `GET /__admin/auth-providers` | List manifests of registered inbound auth providers (`oidc-jwks`, `cloudflare-access`, plugins). |
+| `GET /__admin/sidecars` | List secret-redacted summaries of operator-registered sidecars. |
+| `GET /__admin/sidecars/{name}/manifest` | Fetch `GET /_tacive/manifest` from a registered sidecar without passing source secrets. |
+| `GET /__admin/capacity-groups` | List live capacity group snapshots (`maxConcurrent`, `activeFloor`, `activeFloat`, `queued`). |
+| `GET / PUT / DELETE /__admin/capacity-groups/{id}` | Inspect, create/update (`422` if `sum(floors) > max_concurrent`), or delete (`409` if active requests exist) capacity groups. |
+| `GET /__admin/sources` | List configured source IDs. |
+| `GET /__admin/sources/{id}` | Live Governor snapshot (`effectiveLimit`, `remainingSlots`, `queueDepth`, `effectiveRpm`, `remainingRpm`). |
+| `PUT /__admin/sources/{id}` | Validate, seal secrets in Vault, and hot-swap source config/policies **without restarting its Governor**. Invalidates response cache on update. |
+| `DELETE /__admin/sources/{id}` | Remove source, unregister capacity membership, purge response cache, and wipe Vault credentials. |
+| `POST /__admin/sources/{id}/tokens/revoke` | Revoke an Ed25519 access token `{ "jti": "...", "exp": <unix_sec> }` immediately in memory. |
+| `POST /__admin/sources/{id}/connect/start` | Start an OAuth Connect PKCE flow and return `{ authorizeUrl, state }`. |
+| `POST /__admin/sources/{id}/policy/explain` | Dry-run Mini-IAM evaluation returning `{ allowed, effect, matchedStatementId, reason }`. |
+| `POST /__admin/sources/{id}/actions/{action}` | Invoke a handler/sidecar control action (e.g. `preflight`) with secrets redacted in output. |
+| `DELETE /__admin/sources/{id}/cache` | Purge all cached `ResponseCache` entries for this source. |
+| `GET /__admin/sources/{id}/live` | Upgrade to WebSocket streaming live Governor snapshots and access logs (64-subscriber cap checked pre-upgrade). |
+
+---
+
+## 2. How Access Logging Works
+
+Every caller request entering `tacive` emits **one guaranteed `AccessLogEntry`** from Layer 1 (`handle_envelope`) — across auth failures, revoked tokens, Mini-IAM denials, queue rejections (`429`), cache hits, handler errors, or normal/streaming upstream responses.
+
+```text
+Caller Request
+  └─▶ handle_envelope (allocates shared log_attrs Mutex)
+        ├─ AuthZ fail / token_revoked ──▶ emit immediately (status 401/403)
+        └─ source.handler.handle(ctx, req) completes (returns Response or Err)
+              └─ emit_access_log() ──▶ AccessLogSink::log()
+                                              │
+                 ┌────────────────────────────┴──────────────────────────┐
+                 ▼                                                       ▼
+   LiveMetricsHub (WS, if subscribers > 0)              BatchingLogSink (try_send)
+                                                              │ (size=100 or 1000ms)
+                                                              ▼
+                                                  LogBatchExporter::export_batch()
+                                                    (default: StdoutJsonlExporter)
+```
+
+For streaming responses (like SSE), the access log emits once response headers return from the handler while `SlotGuard` stays attached to the response stream to hold the concurrency slot until EOF or client disconnect.
+
+### Non-Blocking Backpressure & Shutdown Flush
+- Request handlers never await log disk/network I/O: [`BatchingLogSink`](../crates/tacive-core/src/logs.rs) uses a bounded `tokio::sync::mpsc` channel (`channel_capacity = 8192`) with non-blocking `try_send`. If an external log backend stalls, new records are dropped and counted in `BatchingLogStats::dropped` so caller traffic never blocks.
+- When `max_batch_size` (`100`) entries accumulate or `flush_interval_ms` (`1000`) elapses, the background worker invokes `LogBatchExporter::export_batch`.
+- The default exporter streams JSON Lines to stdout (`StdoutJsonlExporter`) when `[logs].file_path` is unset. When `[logs].file_path` is set (generated by default in `tacive init` as `./.tacive-logs/access.jsonl`), [`RotatingFileJsonlExporter`](../crates/tacive-core/src/logs.rs) writes `0600` rotating JSONL files (`max_file_bytes = 10 MiB`, `max_files = 5` by default) and optionally mirrors to `stdout`. On restart, startup seeds the `256`-entry memory ring from disk and `/__admin/logs/recent` + MCP `search_source_logs` query up to `500` matching entries across rotated files. Implement `tacive_sdk::LogBatchExporter` to ship batches to Postgres, ClickHouse, S3, or OTLP.
+- On `SIGINT` / `SIGTERM`, `tacive serve` waits for `state.flush_logs().await` before exiting so buffered tail logs aren't lost.
+
+### `AccessLogEntry` JSON Schema
+
+```json
+{
+  "tsMs": 1796706288123,
+  "sourceId": "mcp-prod",
+  "requestKind": "mcp",
+  "method": "POST",
+  "path": "/tools/call",
+  "status": 200,
+  "subject": "agent:dev",
+  "tokenId": "jti_mcp_rw",
+  "totalMs": 14,
+  "attrs": {
+    "policyEffect": "allow",
+    "policyStatement": "allow_safe_tools",
+    "mcpMethod": "tools/call",
+    "mcpTool": "list_repos",
+    "upstreamMs": 11,
+    "upstreamStatus": 200
+  }
+}
+```
+
+Common protocol `attrs` include `cacheStatus`, `policyEffect`, `policyStatement`, `capacityGroup`, `capacitySeat` (`floor` | `float`), `dbSqlOp`, `dbReadOnly`, `queryId`, `mcpMethod`, `mcpTool`, `mcpToolError`, `sidecarAttrs`, `upstreamMs`, and `upstreamStatus`.
+
+---
+
+## 3. Live WebSocket Telemetry (`GET /__admin/sources/{id}/live`)
+
+Authorized dashboards (and the built-in `tacive top` TUI) can connect over WebSocket (up to `MAX_LIVE_SUBSCRIBERS = 64` concurrent subscribers checked before upgrading). Messages are JSON frames tagged by `type`:
+- `snapshot`: `{ "type": "snapshot", "sourceId": "...", "snapshot": { ... } }` (emitted on connect).
+- `access_log`: `{ "type": "access_log", "entry": { ... } }` (filtered to `sourceId`).
+- `lagged`: `{ "type": "lagged", "skipped": N }` (sent if the subscriber falls behind the bounded `1024`-event broadcast ring).

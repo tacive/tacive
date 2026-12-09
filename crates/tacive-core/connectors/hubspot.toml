@@ -1,0 +1,15 @@
+slug = "hubspot"
+name = "HubSpot CRM API"
+brand = "HubSpot"
+handler = "http"
+summary = "HubSpot CRM REST API authenticated with a private app bearer token."
+origin = "https://api.hubapi.com"
+auth_method = "bearer_static"
+retry_max = 3
+
+[[fields]]
+name = "token"
+label = "HubSpot private app access token"
+kind = "secret"
+required = true
+placeholder = "pat-na1-..."

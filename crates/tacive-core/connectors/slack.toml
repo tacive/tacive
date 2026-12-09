@@ -1,0 +1,15 @@
+slug = "slack"
+name = "Slack Web API"
+brand = "Slack"
+handler = "http"
+summary = "Slack Web API using a bot or user OAuth bearer token."
+origin = "https://slack.com/api"
+auth_method = "bearer_static"
+retry_max = 3
+
+[[fields]]
+name = "token"
+label = "Slack Bot or User OAuth token"
+kind = "secret"
+required = true
+placeholder = "xoxb-..."

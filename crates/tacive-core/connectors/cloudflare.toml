@@ -1,0 +1,14 @@
+slug = "cloudflare"
+name = "Cloudflare API"
+brand = "Cloudflare"
+handler = "http"
+summary = "Cloudflare v4 REST API authenticated with an API token."
+origin = "https://api.cloudflare.com"
+auth_method = "bearer_static"
+retry_max = 3
+
+[[fields]]
+name = "token"
+label = "Cloudflare API token"
+kind = "secret"
+required = true

@@ -1,0 +1,19 @@
+slug = "anthropic"
+name = "Anthropic Claude API"
+brand = "Anthropic"
+handler = "http"
+summary = "Anthropic's Messages and Batches API with x-api-key authentication."
+origin = "https://api.anthropic.com"
+auth_method = "api_key"
+auth_header = "x-api-key"
+retry_max = 3
+
+[default_headers]
+anthropic-version = "2023-06-01"
+
+[[fields]]
+name = "token"
+label = "Anthropic API key"
+kind = "secret"
+required = true
+placeholder = "sk-ant-..."

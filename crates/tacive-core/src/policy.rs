@@ -1,0 +1,1911 @@
+//! Unified Mini-IAM `SourcePolicy` compiler & evaluator across all protocols.
+//!
+//! Evaluation semantics mirror AWS IAM (simplified):
+//! `Explicit Deny > Explicit Allow > Default Deny`.
+//! - Order of statements inside a policy never matters.
+//! - Multi-resource operations (e.g. SQL `JOIN`s) must have **every** resource
+//!   explicitly allowed and **zero** resources matching a `Deny`.
+//! - `pri` (`group:*`, `user:*`) adds grant sets to the baseline policy;
+//!   `via` (`token:*`, `connector:*`) and inline token `allow` narrow it.
+
+use std::collections::{BTreeMap, HashSet};
+use std::net::IpAddr;
+
+use regex::{Regex, RegexBuilder};
+use tacive_sdk::{
+    CallerIdentity, ConditionOp, GrantEntry, LegacyPolicyRule, PolicyDecision, PolicyEffect,
+    PolicyInput, PolicyStatement, SourcePolicy,
+};
+
+use crate::auth::{ip_in_cidr, parse_single_cidr};
+
+pub const POLICY_MAX_STATEMENTS: usize = 64;
+pub const POLICY_MAX_GRANTS: usize = 200;
+pub const POLICY_MAX_PRINCIPALS: usize = 64;
+pub const POLICY_MAX_ACTIONS: usize = 16;
+pub const POLICY_MAX_RESOURCES: usize = 32;
+pub const POLICY_MAX_CONDITIONS: usize = 16;
+pub const POLICY_MAX_RESOURCE_LEN: usize = 200;
+pub const POLICY_REGEX_SIZE_LIMIT: usize = 64 * 1024;
+const JSON_FLATTEN_MAX_DEPTH: usize = 8;
+const JSON_FLATTEN_MAX_KEYS: usize = 256;
+pub(crate) const JSON_ATTR_AMBIGUOUS_KEY: &str = "__json_ambiguous";
+pub(crate) const JSON_ATTR_TRUNCATED_KEY: &str = "__json_truncated";
+const POLICY_MAX_JSON_PARSE_DEPTH: usize = 64;
+
+/// Strictly parse JSON bytes while rejecting duplicate object keys (`serde_json`
+/// defaults to last-key-wins, which enables policy-vs-upstream JSON smuggling).
+pub(crate) fn parse_json_strict_no_dup_keys(bytes: &[u8]) -> Result<serde_json::Value, String> {
+    struct StrictValue(usize);
+
+    impl<'de> serde::de::DeserializeSeed<'de> for StrictValue {
+        type Value = serde_json::Value;
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            if self.0 > POLICY_MAX_JSON_PARSE_DEPTH {
+                return Err(serde::de::Error::custom("JSON nesting depth exceeds limit"));
+            }
+            deserializer.deserialize_any(StrictVisitor(self.0))
+        }
+    }
+
+    struct StrictVisitor(usize);
+
+    impl<'de> serde::de::Visitor<'de> for StrictVisitor {
+        type Value = serde_json::Value;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("any valid JSON value without duplicate object keys")
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(serde_json::Value::Bool(v))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(serde_json::Value::Number(v.into()))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(serde_json::Value::Number(v.into()))
+        }
+
+        fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            serde_json::Number::from_f64(v)
+                .map(serde_json::Value::Number)
+                .ok_or_else(|| serde::de::Error::custom("non-finite float in JSON"))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(serde_json::Value::String(v.to_owned()))
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(serde_json::Value::String(v))
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(serde_json::Value::Null)
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(serde_json::Value::Null)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            serde::de::DeserializeSeed::deserialize(StrictValue(self.0 + 1), deserializer)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut vec = Vec::new();
+            while let Some(elem) = seq.next_element_seed(StrictValue(self.0 + 1))? {
+                vec.push(elem);
+            }
+            Ok(serde_json::Value::Array(vec))
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut out = serde_json::Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if out.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate JSON object key `{key}` is not allowed"
+                    )));
+                }
+                let val = map.next_value_seed(StrictValue(self.0 + 1))?;
+                out.insert(key, val);
+            }
+            Ok(serde_json::Value::Object(out))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let value = serde::de::DeserializeSeed::deserialize(StrictValue(0), &mut de)
+        .map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(value)
+}
+
+/// Compiled, validated policy ready for zero-regex-compile hot-path evaluation.
+#[derive(Debug, Clone)]
+pub struct CompiledPolicy {
+    raw: SourcePolicy,
+    baseline: Vec<CompiledStatement>,
+    grants: BTreeMap<String, Vec<CompiledStatement>>,
+    referenced_attrs: HashSet<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledStatement {
+    id: Option<String>,
+    description: Option<String>,
+    effect: PolicyEffect,
+    actions: Vec<CompiledAction>,
+    resources: Vec<CompiledResource>,
+    when: Vec<(String, CompiledCondition)>,
+}
+
+#[derive(Debug, Clone)]
+enum CompiledAction {
+    Any,
+    ProtocolAny(String),
+    Exact(String),
+}
+
+#[derive(Debug, Clone)]
+enum CompiledResource {
+    Any,
+    HttpPath { segments: Vec<String>, rest: bool },
+    Glob(String),
+}
+
+#[derive(Debug, Clone)]
+enum CompiledCondition {
+    Eq(serde_json::Value),
+    Neq(serde_json::Value),
+    In(Vec<serde_json::Value>),
+    Prefix(String),
+    Glob(String),
+    Regex(Regex),
+    Lt(f64),
+    Lte(f64),
+    Gt(f64),
+    Gte(f64),
+    Cidr(IpAddr, u8),
+    Exists(bool),
+}
+
+impl CompiledPolicy {
+    pub fn compile(policy: &SourcePolicy) -> Result<Self, String> {
+        let mut raw_statements = policy.statements.clone();
+        for line in &policy.allow {
+            raw_statements.push(parse_shorthand_statement(PolicyEffect::Allow, line)?);
+        }
+        for line in &policy.deny {
+            raw_statements.push(parse_shorthand_statement(PolicyEffect::Deny, line)?);
+        }
+        for rule in &policy.rules {
+            raw_statements.push(statement_from_legacy(rule)?);
+        }
+
+        if raw_statements.len() > POLICY_MAX_STATEMENTS {
+            return Err(format!(
+                "policy exceeds max {POLICY_MAX_STATEMENTS} baseline statements"
+            ));
+        }
+        if policy.grants.len() > POLICY_MAX_GRANTS {
+            return Err(format!("policy exceeds max {POLICY_MAX_GRANTS} grants"));
+        }
+
+        let mut referenced_attrs = HashSet::new();
+        let baseline = compile_statement_list(&raw_statements, &mut referenced_attrs)?;
+
+        let mut grants = BTreeMap::new();
+        for (key, entry) in &policy.grants {
+            if !valid_grant_key(key) {
+                return Err(format!(
+                    "policy grant key `{key}` must match `(group|user|token|connector):<id>`"
+                ));
+            }
+            let raw_grant = match entry {
+                GrantEntry::Statements(list) => list.clone(),
+                GrantEntry::LegacyRules(rules) => rules
+                    .iter()
+                    .map(statement_from_legacy)
+                    .collect::<Result<Vec<_>, _>>()?,
+                GrantEntry::Shorthands(lines) => lines
+                    .iter()
+                    .map(|l| parse_shorthand_statement(PolicyEffect::Allow, l))
+                    .collect::<Result<Vec<_>, _>>()?,
+            };
+            if raw_grant.len() > POLICY_MAX_STATEMENTS {
+                return Err(format!(
+                    "policy grant `{key}` exceeds max {POLICY_MAX_STATEMENTS} statements"
+                ));
+            }
+            let compiled = compile_statement_list(&raw_grant, &mut referenced_attrs)?;
+            grants.insert(key.clone(), compiled);
+        }
+
+        Ok(Self {
+            raw: policy.clone(),
+            baseline,
+            grants,
+            referenced_attrs,
+        })
+    }
+
+    /// Return the original parsed [`SourcePolicy`] document for policy inspection tools.
+    pub fn raw(&self) -> &SourcePolicy {
+        &self.raw
+    }
+
+    /// Return `true` when any statement references an attribute starting with `prefix`.
+    pub fn needs_attr_prefix(&self, prefix: &str) -> bool {
+        self.referenced_attrs.iter().any(|k| k.starts_with(prefix))
+    }
+
+    /// Evaluate the request against baseline + `pri` grants, `via` grants, and inline token `allow`.
+    pub fn evaluate(&self, caller: &CallerIdentity, input: &PolicyInput) -> PolicyDecision {
+        self.evaluate_with_deferred(caller, input, None)
+    }
+
+    /// Evaluate the request while optionally deferring `when` conditions whose keys start
+    /// with `deferred_attr_prefix` (used during discovery such as `mcp tools/list`).
+    pub fn evaluate_with_deferred(
+        &self,
+        caller: &CallerIdentity,
+        input: &PolicyInput,
+        deferred_attr_prefix: Option<&str>,
+    ) -> PolicyDecision {
+        if caller.principals.len() > POLICY_MAX_PRINCIPALS
+            || caller.via.len() > POLICY_MAX_PRINCIPALS
+            || caller.token_allow.len() > POLICY_MAX_STATEMENTS
+        {
+            return PolicyDecision {
+                allowed: false,
+                effect: "deny".to_owned(),
+                matched_statement_id: None,
+                matched_description: None,
+                reason: "caller principals, via, or token_allow exceeds maximum limit".to_owned(),
+            };
+        }
+
+        let norm_action = normalize_action(&input.action);
+        if norm_action.starts_with("http:")
+            && input
+                .resources
+                .iter()
+                .any(|r| !r.starts_with('/') || is_ambiguous_http_path(r))
+        {
+            return PolicyDecision {
+                allowed: false,
+                effect: "deny".to_owned(),
+                matched_statement_id: None,
+                matched_description: None,
+                reason: "ambiguous HTTP request path blocked".to_owned(),
+            };
+        }
+
+        let attrs = enriched_attrs(caller, &input.attrs);
+        if deferred_attr_prefix.is_none()
+            && (attrs.contains_key(JSON_ATTR_AMBIGUOUS_KEY)
+                || attrs.contains_key(JSON_ATTR_TRUNCATED_KEY))
+            && (self.needs_attr_prefix("http.json.") || self.needs_attr_prefix("mcp.arg."))
+        {
+            return PolicyDecision {
+                allowed: false,
+                effect: "deny".to_owned(),
+                matched_statement_id: None,
+                matched_description: None,
+                reason: "ambiguous or oversized JSON attributes blocked by policy".to_owned(),
+            };
+        }
+
+        // Stage 1: Baseline + additive `pri` (`group:*` / `user:*`)
+        let mut stage1: Vec<&CompiledStatement> = self.baseline.iter().collect();
+        for principal in caller.principals.iter().take(POLICY_MAX_PRINCIPALS) {
+            if is_adding_principal(principal)
+                && let Some(extra) = self.grants.get(principal)
+            {
+                stage1.extend(extra.iter());
+            }
+        }
+
+        let d1 = evaluate_set(
+            &stage1,
+            &input.action,
+            &input.resources,
+            &attrs,
+            "source",
+            deferred_attr_prefix,
+        );
+        if !d1.allowed {
+            return d1;
+        }
+
+        // Stage 2: Limiting `via` grants (`token:*` / `connector:*`)
+        for via in caller.via.iter().take(POLICY_MAX_PRINCIPALS) {
+            if is_limiting_principal(via)
+                && let Some(limit_set) = self.grants.get(via)
+            {
+                let refs: Vec<&CompiledStatement> = limit_set.iter().collect();
+                let dv = evaluate_set(
+                    &refs,
+                    &input.action,
+                    &input.resources,
+                    &attrs,
+                    via,
+                    deferred_attr_prefix,
+                );
+                if !dv.allowed {
+                    return dv;
+                }
+            }
+        }
+
+        // Stage 3: Inline `token_allow` rules embedded in token claims
+        if !caller.token_allow.is_empty() {
+            let dt = evaluate_inline_token_allow(&caller.token_allow, input, &attrs);
+            if !dt.allowed {
+                return dt;
+            }
+        }
+
+        d1
+    }
+}
+
+/// Evaluate inline `allow` rules when a source has no explicit `SourcePolicy`.
+pub fn evaluate_token_allow_only(caller: &CallerIdentity, input: &PolicyInput) -> PolicyDecision {
+    if caller.token_allow.is_empty() {
+        return PolicyDecision {
+            allowed: true,
+            effect: "no_policy".to_owned(),
+            matched_statement_id: None,
+            matched_description: None,
+            reason: "no source policy configured".to_owned(),
+        };
+    }
+    if caller.token_allow.len() > POLICY_MAX_STATEMENTS {
+        return PolicyDecision {
+            allowed: false,
+            effect: "deny".to_owned(),
+            matched_statement_id: None,
+            matched_description: None,
+            reason: "caller token_allow exceeds maximum limit".to_owned(),
+        };
+    }
+    let attrs = enriched_attrs(caller, &input.attrs);
+    evaluate_inline_token_allow(&caller.token_allow, input, &attrs)
+}
+
+fn evaluate_inline_token_allow(
+    lines: &[String],
+    input: &PolicyInput,
+    attrs: &BTreeMap<String, serde_json::Value>,
+) -> PolicyDecision {
+    let mut parsed = Vec::with_capacity(lines.len());
+    for line in lines {
+        match parse_shorthand_statement(PolicyEffect::Allow, line) {
+            Ok(stmt) => parsed.push(stmt),
+            Err(err) => {
+                return PolicyDecision {
+                    allowed: false,
+                    effect: "deny".to_owned(),
+                    matched_statement_id: None,
+                    matched_description: None,
+                    reason: format!("invalid token allow rule: {err}"),
+                };
+            }
+        }
+    }
+    let mut dummy_attrs = HashSet::new();
+    match compile_statement_list(&parsed, &mut dummy_attrs) {
+        Ok(compiled) => {
+            let refs: Vec<&CompiledStatement> = compiled.iter().collect();
+            evaluate_set(
+                &refs,
+                &input.action,
+                &input.resources,
+                attrs,
+                "token_allow",
+                None,
+            )
+        }
+        Err(err) => PolicyDecision {
+            allowed: false,
+            effect: "deny".to_owned(),
+            matched_statement_id: None,
+            matched_description: None,
+            reason: format!("invalid token allow rule: {err}"),
+        },
+    }
+}
+
+fn evaluate_set(
+    statements: &[&CompiledStatement],
+    action: &str,
+    resources: &[String],
+    attrs: &BTreeMap<String, serde_json::Value>,
+    scope_label: &str,
+    deferred_attr_prefix: Option<&str>,
+) -> PolicyDecision {
+    let normalized_action = normalize_action(action);
+    let targets: Vec<String> = if resources.is_empty() {
+        vec!["*".to_owned()]
+    } else {
+        resources.to_vec()
+    };
+
+    // 1. Explicit Deny across EVERY resource beats any Allow
+    for res in &targets {
+        for stmt in statements.iter().filter(|s| s.effect == PolicyEffect::Deny) {
+            if statement_matches(stmt, &normalized_action, res, attrs, deferred_attr_prefix) {
+                let desc = stmt.description.as_deref().unwrap_or("explicit deny rule");
+                return PolicyDecision {
+                    allowed: false,
+                    effect: "deny".to_owned(),
+                    matched_statement_id: stmt.id.clone(),
+                    matched_description: stmt.description.clone(),
+                    reason: format!("blocked by {scope_label} deny rule on `{res}` ({desc})"),
+                };
+            }
+        }
+    }
+
+    // 2. Every target resource must match at least one Allow statement
+    let mut first_allow: Option<&CompiledStatement> = None;
+    for res in &targets {
+        let matched = statements
+            .iter()
+            .filter(|s| s.effect == PolicyEffect::Allow)
+            .find(|s| statement_matches(s, &normalized_action, res, attrs, deferred_attr_prefix))
+            .copied();
+        match matched {
+            Some(stmt) => {
+                if first_allow.is_none() {
+                    first_allow = Some(stmt);
+                }
+            }
+            None => {
+                return PolicyDecision {
+                    allowed: false,
+                    effect: "default_deny".to_owned(),
+                    matched_statement_id: None,
+                    matched_description: None,
+                    reason: format!(
+                        "no {scope_label} allow rule permitted `{normalized_action}` on `{res}`"
+                    ),
+                };
+            }
+        }
+    }
+
+    let matched = first_allow.expect("targets non-empty");
+    PolicyDecision {
+        allowed: true,
+        effect: "allow".to_owned(),
+        matched_statement_id: matched.id.clone(),
+        matched_description: matched.description.clone(),
+        reason: matched
+            .description
+            .clone()
+            .unwrap_or_else(|| format!("allowed `{normalized_action}` by {scope_label} policy")),
+    }
+}
+
+fn statement_matches(
+    stmt: &CompiledStatement,
+    normalized_action: &str,
+    resource: &str,
+    attrs: &BTreeMap<String, serde_json::Value>,
+    deferred_attr_prefix: Option<&str>,
+) -> bool {
+    if !stmt
+        .actions
+        .iter()
+        .any(|a| action_matches(a, normalized_action))
+    {
+        return false;
+    }
+
+    let case_insensitive_glob = normalized_action == "*" || normalized_action.starts_with("sql:");
+    let resource_ok = if stmt.effect == PolicyEffect::Deny && is_ambiguous_http_path(resource) {
+        // Fail closed: any matching-action HTTP Deny blocks ambiguous paths too so
+        // `/admin%2fusers` or `/x/..;1/admin` can never sidestep a deny statement.
+        stmt.resources
+            .iter()
+            .any(|r| matches!(r, CompiledResource::Any | CompiledResource::HttpPath { .. }))
+    } else {
+        stmt.resources
+            .iter()
+            .any(|r| resource_matches(r, resource, case_insensitive_glob))
+    };
+
+    if !resource_ok {
+        return false;
+    }
+
+    stmt.when.iter().all(|(key, cond)| {
+        if let Some(prefix) = deferred_attr_prefix
+            && key.starts_with(prefix)
+        {
+            // During discovery (e.g. MCP tools/list), unknown runtime argument
+            // conditions do not trigger conditional Deny rules prematurely, while
+            // Allow rules remain potentially satisfiable until call-time enforcement.
+            return stmt.effect == PolicyEffect::Allow;
+        }
+        let multi_value_http = key.starts_with("http.query.") || key.starts_with("http.header.");
+        condition_matches_for_effect(cond, attrs.get(key), stmt.effect, multi_value_http)
+    })
+}
+
+fn compile_statement_list(
+    raw: &[PolicyStatement],
+    referenced_attrs: &mut HashSet<String>,
+) -> Result<Vec<CompiledStatement>, String> {
+    raw.iter()
+        .map(|stmt| compile_statement(stmt, referenced_attrs))
+        .collect()
+}
+
+fn compile_statement(
+    stmt: &PolicyStatement,
+    referenced_attrs: &mut HashSet<String>,
+) -> Result<CompiledStatement, String> {
+    if stmt.actions.is_empty() {
+        return Err("policy statement needs at least one action".to_owned());
+    }
+    if stmt.actions.len() > POLICY_MAX_ACTIONS {
+        return Err(format!(
+            "policy statement exceeds max {POLICY_MAX_ACTIONS} actions"
+        ));
+    }
+    if stmt.resources.is_empty() {
+        return Err("policy statement needs at least one resource".to_owned());
+    }
+    if stmt.resources.len() > POLICY_MAX_RESOURCES {
+        return Err(format!(
+            "policy statement exceeds max {POLICY_MAX_RESOURCES} resources"
+        ));
+    }
+    if stmt.when.len() > POLICY_MAX_CONDITIONS {
+        return Err(format!(
+            "policy statement exceeds max {POLICY_MAX_CONDITIONS} conditions"
+        ));
+    }
+
+    let actions = stmt
+        .actions
+        .iter()
+        .map(|a| compile_action(a))
+        .collect::<Result<Vec<_>, _>>()?;
+    let resources = stmt
+        .resources
+        .iter()
+        .map(|r| compile_resource(r))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut when = Vec::with_capacity(stmt.when.len());
+    for (k, op) in &stmt.when {
+        if k.trim().is_empty() {
+            return Err("condition attribute name cannot be empty".to_owned());
+        }
+        referenced_attrs.insert(k.clone());
+        when.push((k.clone(), compile_condition(op)?));
+    }
+
+    Ok(CompiledStatement {
+        id: stmt.id.clone(),
+        description: stmt.description.clone(),
+        effect: stmt.effect,
+        actions,
+        resources,
+        when,
+    })
+}
+
+fn compile_action(raw: &str) -> Result<CompiledAction, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("policy action cannot be empty".to_owned());
+    }
+    if s.contains(',') || s.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err(format!("invalid policy action `{raw}`"));
+    }
+    if s == "*" || s == "*:*" {
+        return Ok(CompiledAction::Any);
+    }
+    if let Some((proto_raw, verb_raw)) = s.split_once(':') {
+        let proto = proto_raw.trim().to_ascii_lowercase();
+        let verb = verb_raw.trim();
+        if proto.is_empty()
+            || !proto
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err(format!("invalid policy action namespace `{raw}`"));
+        }
+        if verb == "*" {
+            return Ok(CompiledAction::ProtocolAny(proto));
+        }
+        if verb.is_empty()
+            || verb.contains('*')
+            || !verb
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/' | b'.'))
+        {
+            return Err(format!("invalid policy action `{raw}`"));
+        }
+        return Ok(CompiledAction::Exact(normalize_action(s)));
+    }
+    if s.contains('/')
+        || s.contains('*')
+        || !s.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
+    {
+        return Err(format!("invalid HTTP policy action `{raw}`"));
+    }
+    Ok(CompiledAction::Exact(normalize_action(s)))
+}
+
+fn normalize_action(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((proto, verb)) = trimmed.split_once(':') {
+        let p = proto.trim().to_ascii_lowercase();
+        let v = verb.trim();
+        let v_norm = if p == "http" {
+            v.to_ascii_uppercase()
+        } else {
+            v.to_ascii_lowercase()
+        };
+        format!("{p}:{v_norm}")
+    } else if trimmed == "*" {
+        "*".to_owned()
+    } else {
+        // Bare verb (e.g. legacy "GET") defaults to HTTP
+        format!("http:{}", trimmed.to_ascii_uppercase())
+    }
+}
+
+fn action_matches(pattern: &CompiledAction, actual: &str) -> bool {
+    match pattern {
+        CompiledAction::Any => true,
+        CompiledAction::ProtocolAny(proto) => {
+            actual.split_once(':').is_some_and(|(p, _)| p == proto)
+        }
+        CompiledAction::Exact(want) => want == actual,
+    }
+}
+
+fn compile_resource(raw: &str) -> Result<CompiledResource, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("policy resource cannot be empty".to_owned());
+    }
+    if s.len() > POLICY_MAX_RESOURCE_LEN {
+        return Err(format!(
+            "policy resource exceeds max {POLICY_MAX_RESOURCE_LEN} chars"
+        ));
+    }
+    if s == "*" {
+        return Ok(CompiledResource::Any);
+    }
+    if s.starts_with('/') {
+        validate_http_path_pattern(s)?;
+        let segments = pattern_segments(s);
+        let rest = segments.last().is_some_and(|seg| seg == "**");
+        let segments = if rest {
+            segments[..segments.len() - 1].to_vec()
+        } else {
+            segments
+        };
+        return Ok(CompiledResource::HttpPath { segments, rest });
+    }
+    Ok(CompiledResource::Glob(s.to_owned()))
+}
+
+fn validate_http_path_pattern(path: &str) -> Result<(), String> {
+    if !path.starts_with('/') {
+        return Err("HTTP path rule must start with `/`".to_owned());
+    }
+    if path.contains(['?', '#', '\\', ','])
+        || !path.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'-' | b'.'
+                        | b'_'
+                        | b'~'
+                        | b'!'
+                        | b'$'
+                        | b'&'
+                        | b'\''
+                        | b'('
+                        | b')'
+                        | b'*'
+                        | b'+'
+                        | b';'
+                        | b'='
+                        | b':'
+                        | b'@'
+                        | b'%'
+                        | b'/'
+                        | b'|'
+                        | b'['
+                        | b']'
+                )
+        })
+    {
+        return Err(format!(
+            "HTTP path `{path}` contains disallowed characters or query/fragment delimiters"
+        ));
+    }
+    let segments = pattern_segments(path);
+    for (idx, seg) in segments.iter().enumerate() {
+        if seg.is_empty() {
+            return Err(format!(
+                "HTTP path `{path}` cannot contain empty segments `//`"
+            ));
+        }
+        if seg == "**" {
+            if idx + 1 != segments.len() {
+                return Err("`**` is only allowed at the end of an HTTP path".to_owned());
+            }
+        } else if seg != "*" && seg.contains('*') {
+            return Err("`*` must stand for an entire HTTP path segment".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn pattern_segments(path: &str) -> Vec<String> {
+    let trimmed = if path.len() > 1 && path.ends_with('/') {
+        &path[..path.len() - 1]
+    } else {
+        path
+    };
+    if trimmed == "/" {
+        Vec::new()
+    } else {
+        trimmed[1..].split('/').map(str::to_owned).collect()
+    }
+}
+
+fn is_ambiguous_http_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+        || path.contains('\\')
+    {
+        return true;
+    }
+    let trimmed = if path.len() > 1 && path.ends_with('/') {
+        &path[..path.len() - 1]
+    } else {
+        path
+    };
+    if trimmed.contains("//") || (trimmed.len() > 1 && trimmed.ends_with('/')) {
+        return true;
+    }
+    trimmed.split('/').any(segment_is_ambiguous)
+}
+
+fn segment_is_ambiguous(seg: &str) -> bool {
+    if seg.contains(';') {
+        return true;
+    }
+    if matches!(seg, "." | "..") {
+        return true;
+    }
+    if !seg.contains('%') {
+        return false;
+    }
+    let bytes = seg.as_bytes();
+    let mut i = 0;
+    let mut decoded_ascii_or_ctl = false;
+    let mut decoded_buf = Vec::with_capacity(bytes.len());
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return true;
+            }
+            let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) else {
+                return true;
+            };
+            let Ok(b) = u8::from_str_radix(hex, 16) else {
+                return true;
+            };
+            // Reject percent-encoded delimiters, control chars, or unreserved RFC 3986 chars
+            // (which could mask `/admin` as `/%61dmin` or `..` as `%2e%2e`).
+            if b <= 0x1F
+                || b == 0x7F
+                || matches!(b, b'/' | b'\\' | b';')
+                || b.is_ascii_alphanumeric()
+                || matches!(b, b'-' | b'.' | b'_' | b'~')
+            {
+                decoded_ascii_or_ctl = true;
+            }
+            decoded_buf.push(b);
+            i += 3;
+        } else {
+            decoded_buf.push(bytes[i]);
+            i += 1;
+        }
+    }
+    decoded_ascii_or_ctl || matches!(decoded_buf.as_slice(), b"." | b"..")
+}
+
+fn resource_matches(pattern: &CompiledResource, actual: &str, case_insensitive_glob: bool) -> bool {
+    match pattern {
+        CompiledResource::Any => true,
+        CompiledResource::HttpPath { segments, rest } => {
+            if !actual.starts_with('/') {
+                return false;
+            }
+            if is_ambiguous_http_path(actual) {
+                return *rest && segments.is_empty();
+            }
+            let actual_segs = pattern_segments(actual);
+            if *rest {
+                if actual_segs.len() < segments.len() {
+                    return false;
+                }
+            } else if actual_segs.len() != segments.len() {
+                return false;
+            }
+            segments
+                .iter()
+                .zip(actual_segs.iter())
+                .all(|(want, got)| want == "*" || want == got)
+        }
+        CompiledResource::Glob(pat) => {
+            if case_insensitive_glob {
+                dotted_glob_matches(&pat.to_ascii_lowercase(), &actual.to_ascii_lowercase())
+            } else {
+                dotted_glob_matches(pat, actual)
+            }
+        }
+    }
+}
+
+/// Non-backtracking O(|P|*|T|) wildcard matcher where `**` crosses separators and `*` stops
+/// at `.` or `/`. Used for table/tool names like `public.*` or `tool:list_*`.
+fn dotted_glob_matches(pattern: &str, text: &str) -> bool {
+    let pat = pattern.as_bytes();
+    let txt = text.as_bytes();
+    let mut tokens = Vec::with_capacity(pat.len());
+    let mut i = 0;
+    while i < pat.len() {
+        if i + 1 < pat.len() && pat[i] == b'*' && pat[i + 1] == b'*' {
+            if !matches!(tokens.last(), Some(GlobTok::DoubleStar)) {
+                tokens.push(GlobTok::DoubleStar);
+            }
+            i += 2;
+        } else if pat[i] == b'*' {
+            if !matches!(
+                tokens.last(),
+                Some(GlobTok::SingleStar | GlobTok::DoubleStar)
+            ) {
+                tokens.push(GlobTok::SingleStar);
+            }
+            i += 1;
+        } else {
+            tokens.push(GlobTok::Byte(pat[i]));
+            i += 1;
+        }
+    }
+
+    let n = txt.len();
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+
+    for tok in tokens {
+        let mut next = vec![false; n + 1];
+        match tok {
+            GlobTok::Byte(b) => {
+                for j in 0..n {
+                    if dp[j] && txt[j] == b {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            GlobTok::DoubleStar => {
+                let mut seen_true = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        seen_true = true;
+                    }
+                    next[j] = seen_true;
+                }
+            }
+            GlobTok::SingleStar => {
+                let mut active = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        active = true;
+                    }
+                    if active {
+                        next[j] = true;
+                    }
+                    if j < n && matches!(txt[j], b'.' | b'/') {
+                        active = false;
+                    }
+                }
+            }
+        }
+        dp = next;
+    }
+
+    dp[n]
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GlobTok {
+    Byte(u8),
+    SingleStar,
+    DoubleStar,
+}
+
+/// General wildcard matcher (`*` matches any sequence including `.` / `/`) for `ConditionOp::Glob`.
+fn simple_glob_matches(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut match_ti) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            pi += 1;
+            match_ti = ti;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn compile_condition(op: &ConditionOp) -> Result<CompiledCondition, String> {
+    match op {
+        ConditionOp::Eq(v) => Ok(CompiledCondition::Eq(v.clone())),
+        ConditionOp::Neq(v) => Ok(CompiledCondition::Neq(v.clone())),
+        ConditionOp::In(list) => Ok(CompiledCondition::In(list.clone())),
+        ConditionOp::Prefix(s) => Ok(CompiledCondition::Prefix(s.clone())),
+        ConditionOp::Glob(g) => Ok(CompiledCondition::Glob(g.clone())),
+        ConditionOp::Regex(pat) => {
+            let re = RegexBuilder::new(pat)
+                .size_limit(POLICY_REGEX_SIZE_LIMIT)
+                .dfa_size_limit(POLICY_REGEX_SIZE_LIMIT)
+                .build()
+                .map_err(|e| format!("invalid regex condition `{pat}`: {e}"))?;
+            Ok(CompiledCondition::Regex(re))
+        }
+        ConditionOp::Lt(n) if n.is_finite() => Ok(CompiledCondition::Lt(*n)),
+        ConditionOp::Lte(n) if n.is_finite() => Ok(CompiledCondition::Lte(*n)),
+        ConditionOp::Gt(n) if n.is_finite() => Ok(CompiledCondition::Gt(*n)),
+        ConditionOp::Gte(n) if n.is_finite() => Ok(CompiledCondition::Gte(*n)),
+        ConditionOp::Lt(_) | ConditionOp::Lte(_) | ConditionOp::Gt(_) | ConditionOp::Gte(_) => {
+            Err("numeric condition value must be finite".to_owned())
+        }
+        ConditionOp::Cidr(raw) => {
+            let (net, bits) = parse_single_cidr(raw).map_err(|e| e.to_string())?;
+            Ok(CompiledCondition::Cidr(net, bits))
+        }
+        ConditionOp::Exists(flag) => Ok(CompiledCondition::Exists(*flag)),
+    }
+}
+
+fn condition_matches_for_effect(
+    cond: &CompiledCondition,
+    val: Option<&serde_json::Value>,
+    effect: PolicyEffect,
+    multi_value_http: bool,
+) -> bool {
+    if multi_value_http && let Some(serde_json::Value::Array(items)) = val {
+        if matches!(cond, CompiledCondition::Exists(_)) {
+            return condition_matches(cond, val);
+        }
+        if !items.is_empty() {
+            return match effect {
+                PolicyEffect::Deny => items.iter().any(|item| condition_matches(cond, Some(item))),
+                PolicyEffect::Allow => items.iter().all(|item| condition_matches(cond, Some(item))),
+            };
+        }
+    }
+    condition_matches(cond, val)
+}
+
+fn condition_matches(cond: &CompiledCondition, val: Option<&serde_json::Value>) -> bool {
+    match cond {
+        CompiledCondition::Exists(want) => val.is_some() == *want,
+        _ => {
+            let Some(actual) = val else {
+                return false;
+            };
+            match cond {
+                CompiledCondition::Eq(expected) => json_eq(actual, expected),
+                CompiledCondition::Neq(expected) => !json_eq(actual, expected),
+                CompiledCondition::In(list) => list.iter().any(|item| json_eq(actual, item)),
+                CompiledCondition::Prefix(pref) => {
+                    actual.as_str().is_some_and(|s| s.starts_with(pref))
+                }
+                CompiledCondition::Glob(pat) => {
+                    actual.as_str().is_some_and(|s| simple_glob_matches(pat, s))
+                }
+                CompiledCondition::Regex(re) => actual.as_str().is_some_and(|s| re.is_match(s)),
+                CompiledCondition::Lt(n) => actual.as_f64().is_some_and(|v| v < *n),
+                CompiledCondition::Lte(n) => actual.as_f64().is_some_and(|v| v <= *n),
+                CompiledCondition::Gt(n) => actual.as_f64().is_some_and(|v| v > *n),
+                CompiledCondition::Gte(n) => actual.as_f64().is_some_and(|v| v >= *n),
+                CompiledCondition::Cidr(net, bits) => actual
+                    .as_str()
+                    .and_then(|s| s.parse::<IpAddr>().ok())
+                    .is_some_and(|ip| ip_in_cidr(ip, *net, *bits)),
+                CompiledCondition::Exists(_) => unreachable!(),
+            }
+        }
+    }
+}
+
+fn json_eq(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Some(ia), Some(ib)) = (a.as_i64(), b.as_i64()) {
+        return ia == ib;
+    }
+    if let (Some(ua), Some(ub)) = (a.as_u64(), b.as_u64()) {
+        return ua == ub;
+    }
+    if (a.is_i64() || a.is_u64()) && (b.is_i64() || b.is_u64()) {
+        return false;
+    }
+    const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0; // 2^53
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) if x.abs() <= MAX_EXACT_F64_INT && y.abs() <= MAX_EXACT_F64_INT => {
+            (x - y).abs() == 0.0
+        }
+        _ => false,
+    }
+}
+
+pub fn parse_shorthand_statement(
+    effect: PolicyEffect,
+    line: &str,
+) -> Result<PolicyStatement, String> {
+    if line.contains(',') {
+        return Err(format!(
+            "shorthand rule `{line}` cannot contain commas `,` (list each rule as its own entry)"
+        ));
+    }
+    let words: Vec<&str> = line.split_whitespace().filter(|w| !w.is_empty()).collect();
+    if words.len() < 2 {
+        return Err(format!(
+            "shorthand rule `{line}` needs one or more actions followed by a resource"
+        ));
+    }
+    let resource = words[words.len() - 1].to_owned();
+    let actions = words[..words.len() - 1]
+        .iter()
+        .map(|w| {
+            if w.contains(':') {
+                (*w).to_owned()
+            } else if *w == "*" && !resource.starts_with('/') {
+                "*".to_owned()
+            } else if *w == "*" {
+                "http:*".to_owned()
+            } else {
+                format!("http:{}", w.to_ascii_uppercase())
+            }
+        })
+        .collect();
+    Ok(PolicyStatement {
+        id: None,
+        description: Some(line.trim().to_owned()),
+        effect,
+        actions,
+        resources: vec![resource],
+        when: BTreeMap::new(),
+    })
+}
+
+fn statement_from_legacy(rule: &LegacyPolicyRule) -> Result<PolicyStatement, String> {
+    if rule.methods.is_empty() {
+        return Err("legacy policy rule needs at least one method".to_owned());
+    }
+    let actions = rule
+        .methods
+        .iter()
+        .map(|m| {
+            let m = m.trim();
+            if m == "*" {
+                "http:*".to_owned()
+            } else {
+                format!("http:{}", m.to_ascii_uppercase())
+            }
+        })
+        .collect();
+    Ok(PolicyStatement {
+        id: None,
+        description: Some(format!("{} {}", rule.methods.join(" "), rule.path)),
+        effect: PolicyEffect::Allow,
+        actions,
+        resources: vec![rule.path.clone()],
+        when: BTreeMap::new(),
+    })
+}
+
+fn valid_grant_key(key: &str) -> bool {
+    let Some((prefix, id)) = key.split_once(':') else {
+        return false;
+    };
+    matches!(prefix, "group" | "user" | "token" | "connector")
+        && !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_adding_principal(key: &str) -> bool {
+    key.starts_with("group:") || key.starts_with("user:")
+}
+
+fn is_limiting_principal(key: &str) -> bool {
+    key.starts_with("token:") || key.starts_with("connector:")
+}
+
+fn enriched_attrs(
+    caller: &CallerIdentity,
+    base: &BTreeMap<String, serde_json::Value>,
+) -> BTreeMap<String, serde_json::Value> {
+    let mut attrs = base.clone();
+    for (k, v) in &caller.claims {
+        let lower = k.to_ascii_lowercase();
+        if lower.starts_with("caller.")
+            || lower.starts_with("http.")
+            || lower.starts_with("sql.")
+            || lower.starts_with("mcp.")
+            || lower.starts_with("request.")
+            || lower.starts_with("__json_")
+        {
+            continue;
+        }
+        attrs.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    if let Some(sub) = &caller.subject {
+        attrs.insert(
+            "caller.subject".to_owned(),
+            serde_json::Value::String(sub.clone()),
+        );
+    } else {
+        attrs.remove("caller.subject");
+    }
+    if let Some(lbl) = &caller.key_label {
+        attrs.insert(
+            "caller.key_label".to_owned(),
+            serde_json::Value::String(lbl.clone()),
+        );
+    } else {
+        attrs.remove("caller.key_label");
+    }
+    if let Some(ip) = &caller.peer_ip {
+        attrs.insert(
+            "caller.ip".to_owned(),
+            serde_json::Value::String(ip.clone()),
+        );
+    } else {
+        attrs.remove("caller.ip");
+    }
+    attrs.insert(
+        "caller.read_only".to_owned(),
+        serde_json::Value::Bool(caller.read_only),
+    );
+    attrs
+}
+
+/// Flatten bounded JSON values into `prefix.<dot.path>` keys for `when` conditions.
+pub fn flatten_json_attrs(
+    prefix: &str,
+    value: &serde_json::Value,
+    out: &mut BTreeMap<String, serde_json::Value>,
+) {
+    flatten_inner(prefix, value, out, 0);
+}
+
+fn flatten_inner(
+    prefix: &str,
+    value: &serde_json::Value,
+    out: &mut BTreeMap<String, serde_json::Value>,
+    depth: usize,
+) {
+    if depth >= JSON_FLATTEN_MAX_DEPTH || out.len() >= JSON_FLATTEN_MAX_KEYS {
+        out.insert(
+            JSON_ATTR_TRUNCATED_KEY.to_owned(),
+            serde_json::Value::Bool(true),
+        );
+        return;
+    }
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if out.len() >= JSON_FLATTEN_MAX_KEYS {
+                    out.insert(
+                        JSON_ATTR_TRUNCATED_KEY.to_owned(),
+                        serde_json::Value::Bool(true),
+                    );
+                    break;
+                }
+                if k.contains('.') {
+                    out.insert(
+                        JSON_ATTR_AMBIGUOUS_KEY.to_owned(),
+                        serde_json::Value::Bool(true),
+                    );
+                    continue;
+                }
+                let next_key = format!("{prefix}.{k}");
+                if matches!(v, serde_json::Value::Object(_)) {
+                    flatten_inner(&next_key, v, out, depth + 1);
+                } else {
+                    if out.contains_key(&next_key) {
+                        out.insert(
+                            JSON_ATTR_AMBIGUOUS_KEY.to_owned(),
+                            serde_json::Value::Bool(true),
+                        );
+                    }
+                    out.insert(next_key, v.clone());
+                }
+            }
+        }
+        other => {
+            if out.contains_key(prefix) {
+                out.insert(
+                    JSON_ATTR_AMBIGUOUS_KEY.to_owned(),
+                    serde_json::Value::Bool(true),
+                );
+            }
+            out.insert(prefix.to_owned(), other.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caller_anon() -> CallerIdentity {
+        CallerIdentity::default()
+    }
+
+    #[test]
+    fn explicit_deny_beats_allow_and_hardens_ambiguous_paths() {
+        let policy = CompiledPolicy::compile(&SourcePolicy {
+            allow: vec!["GET HEAD /v1/**".into()],
+            deny: vec!["* /v1/payouts/**".into()],
+            ..Default::default()
+        })
+        .unwrap();
+
+        let ok = policy.evaluate(
+            &caller_anon(),
+            &PolicyInput {
+                action: "http:GET".into(),
+                resources: vec!["/v1/orders/123".into()],
+                attrs: BTreeMap::new(),
+            },
+        );
+        assert!(ok.allowed);
+
+        // Exact deny
+        let blocked = policy.evaluate(
+            &caller_anon(),
+            &PolicyInput {
+                action: "http:GET".into(),
+                resources: vec!["/v1/payouts/po_1".into()],
+                attrs: BTreeMap::new(),
+            },
+        );
+        assert!(!blocked.allowed);
+        assert_eq!(blocked.effect, "deny");
+
+        // Ambiguous path smuggling attempt must also be denied!
+        for bad_path in [
+            "/v1/payouts%2fpo_1",
+            "/v1//payouts/po_1",
+            "/v1/..;x/payouts",
+        ] {
+            let smuggled = policy.evaluate(
+                &caller_anon(),
+                &PolicyInput {
+                    action: "http:GET".into(),
+                    resources: vec![bad_path.into()],
+                    attrs: BTreeMap::new(),
+                },
+            );
+            assert!(!smuggled.allowed, "expected deny for {bad_path}");
+        }
+    }
+
+    #[test]
+    fn narrower_http_allow_blocks_ambiguous_paths_and_enforces_segments() {
+        let policy = CompiledPolicy::compile(&SourcePolicy {
+            rules: vec![LegacyPolicyRule {
+                methods: vec!["POST".into()],
+                path: "/query/*".into(),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert!(
+            policy
+                .evaluate(
+                    &caller_anon(),
+                    &PolicyInput {
+                        action: "http:POST".into(),
+                        resources: vec!["/query/orders/".into()],
+                        attrs: BTreeMap::new(),
+                    },
+                )
+                .allowed
+        );
+        assert!(
+            !policy
+                .evaluate(
+                    &caller_anon(),
+                    &PolicyInput {
+                        action: "http:POST".into(),
+                        resources: vec!["/query/orders/extra".into()],
+                        attrs: BTreeMap::new(),
+                    },
+                )
+                .allowed
+        );
+        assert!(
+            !policy
+                .evaluate(
+                    &caller_anon(),
+                    &PolicyInput {
+                        action: "http:POST".into(),
+                        resources: vec!["/query/a%2fb".into()],
+                        attrs: BTreeMap::new(),
+                    },
+                )
+                .allowed
+        );
+    }
+
+    #[test]
+    fn evaluates_sql_multi_resource_mcp_and_flexible_comparators() {
+        let mut when_refund = BTreeMap::new();
+        when_refund.insert("http.json.amount".into(), ConditionOp::Lte(5000.0));
+        when_refund.insert(
+            "http.json.currency".into(),
+            ConditionOp::In(vec!["usd".into(), "eur".into()]),
+        );
+        when_refund.insert("caller.ip".into(), ConditionOp::Cidr("10.0.0.0/8".into()));
+
+        let mut when_mcp = BTreeMap::new();
+        when_mcp.insert(
+            "mcp.arg.repo".into(),
+            ConditionOp::Regex("^tacive/[a-z0-9-]+$".into()),
+        );
+
+        let policy = CompiledPolicy::compile(&SourcePolicy {
+            statements: vec![
+                PolicyStatement {
+                    id: Some("sql_read".into()),
+                    description: Some("Allow public schema selects".into()),
+                    effect: PolicyEffect::Allow,
+                    actions: vec!["sql:select".into()],
+                    resources: vec!["public.*".into()],
+                    when: BTreeMap::new(),
+                },
+                PolicyStatement {
+                    id: Some("sql_no_pii".into()),
+                    description: Some("Block PII tables".into()),
+                    effect: PolicyEffect::Deny,
+                    actions: vec!["sql:*".into()],
+                    resources: vec!["public.users_pii".into()],
+                    when: BTreeMap::new(),
+                },
+                PolicyStatement {
+                    id: Some("refund_cap".into()),
+                    description: Some("Cap USD/EUR refunds from internal network".into()),
+                    effect: PolicyEffect::Allow,
+                    actions: vec!["http:POST".into()],
+                    resources: vec!["/v1/refunds".into()],
+                    when: when_refund,
+                },
+                PolicyStatement {
+                    id: Some("mcp_issues".into()),
+                    description: None,
+                    effect: PolicyEffect::Allow,
+                    actions: vec!["mcp:tools/call".into()],
+                    resources: vec!["tool:create_*".into()],
+                    when: when_mcp,
+                },
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert!(policy.needs_attr_prefix("http.json."));
+        assert!(!policy.needs_attr_prefix("http.header."));
+
+        // SQL JOIN touching safe tables passes; touching users_pii fails
+        assert!(
+            policy
+                .evaluate(
+                    &caller_anon(),
+                    &PolicyInput {
+                        action: "sql:select".into(),
+                        resources: vec!["public.orders".into(), "public.items".into()],
+                        attrs: BTreeMap::new(),
+                    },
+                )
+                .allowed
+        );
+        let pii = policy.evaluate(
+            &caller_anon(),
+            &PolicyInput {
+                action: "sql:select".into(),
+                resources: vec!["public.orders".into(), "public.users_pii".into()],
+                attrs: BTreeMap::new(),
+            },
+        );
+        assert!(!pii.allowed);
+        assert_eq!(pii.matched_statement_id.as_deref(), Some("sql_no_pii"));
+
+        // JSON + CIDR condition check
+        let mut attrs = BTreeMap::new();
+        flatten_json_attrs(
+            "http.json",
+            &serde_json::json!({ "amount": 4200, "currency": "usd" }),
+            &mut attrs,
+        );
+        let mut caller = caller_anon();
+        caller.peer_ip = Some("10.1.2.3".into());
+        assert!(
+            policy
+                .evaluate(
+                    &caller,
+                    &PolicyInput {
+                        action: "http:POST".into(),
+                        resources: vec!["/v1/refunds".into()],
+                        attrs: attrs.clone(),
+                    },
+                )
+                .allowed
+        );
+
+        // Exceeding lte cap fails
+        attrs.insert("http.json.amount".into(), serde_json::json!(9000));
+        assert!(
+            !policy
+                .evaluate(
+                    &caller,
+                    &PolicyInput {
+                        action: "http:POST".into(),
+                        resources: vec!["/v1/refunds".into()],
+                        attrs,
+                    },
+                )
+                .allowed
+        );
+
+        // MCP regex guard
+        let mut mcp_attrs = BTreeMap::new();
+        mcp_attrs.insert("mcp.arg.repo".into(), serde_json::json!("tacive/core"));
+        assert!(
+            policy
+                .evaluate(
+                    &caller_anon(),
+                    &PolicyInput {
+                        action: "mcp:tools/call".into(),
+                        resources: vec!["tool:create_issue".into()],
+                        attrs: mcp_attrs,
+                    },
+                )
+                .allowed
+        );
+    }
+
+    #[test]
+    fn validates_bad_rules_and_bounds() {
+        assert!(
+            CompiledPolicy::compile(&SourcePolicy {
+                allow: vec!["GET /v1/**/bad".into()],
+                ..Default::default()
+            })
+            .is_err()
+        );
+
+        let mut bad_when = BTreeMap::new();
+        bad_when.insert("x".into(), ConditionOp::Regex("[unclosed".into()));
+        assert!(
+            CompiledPolicy::compile(&SourcePolicy {
+                statements: vec![PolicyStatement {
+                    id: None,
+                    description: None,
+                    effect: PolicyEffect::Allow,
+                    actions: vec!["*".into()],
+                    resources: vec!["*".into()],
+                    when: bad_when,
+                }],
+                ..Default::default()
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn deferred_attr_evaluation_preserves_arg_guarded_allow_and_conditional_deny_during_discovery()
+    {
+        let mut allow_when = BTreeMap::new();
+        allow_when.insert(
+            "mcp.arg.repo".into(),
+            ConditionOp::Eq(serde_json::json!("org/public")),
+        );
+
+        let mut conditional_deny_when = BTreeMap::new();
+        conditional_deny_when.insert(
+            "mcp.arg.repo".into(),
+            ConditionOp::Eq(serde_json::json!("org/secret")),
+        );
+
+        let policy = CompiledPolicy::compile(&SourcePolicy {
+            statements: vec![
+                PolicyStatement {
+                    id: Some("allow_create".into()),
+                    description: None,
+                    effect: PolicyEffect::Allow,
+                    actions: vec!["mcp:tools/call".into()],
+                    resources: vec!["tool:create_issue".into()],
+                    when: allow_when,
+                },
+                PolicyStatement {
+                    id: Some("deny_create_secret_repo".into()),
+                    description: None,
+                    effect: PolicyEffect::Deny,
+                    actions: vec!["mcp:tools/call".into()],
+                    resources: vec!["tool:create_issue".into()],
+                    when: conditional_deny_when,
+                },
+                PolicyStatement {
+                    id: Some("deny_delete".into()),
+                    description: None,
+                    effect: PolicyEffect::Deny,
+                    actions: vec!["mcp:tools/call".into()],
+                    resources: vec!["tool:delete_repo".into()],
+                    when: BTreeMap::new(),
+                },
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut list_attrs = BTreeMap::new();
+        list_attrs.insert("mcp.tool".into(), serde_json::json!("create_issue"));
+        let list_create = policy.evaluate_with_deferred(
+            &caller_anon(),
+            &PolicyInput {
+                action: "mcp:tools/call".into(),
+                resources: vec!["tool:create_issue".into()],
+                attrs: list_attrs,
+            },
+            Some("mcp.arg."),
+        );
+        assert!(
+            list_create.allowed,
+            "create_issue should remain visible in tools/list"
+        );
+
+        let list_delete = policy.evaluate_with_deferred(
+            &caller_anon(),
+            &PolicyInput {
+                action: "mcp:tools/call".into(),
+                resources: vec!["tool:delete_repo".into()],
+                attrs: BTreeMap::new(),
+            },
+            Some("mcp.arg."),
+        );
+        assert!(
+            !list_delete.allowed,
+            "unconditional deny must still hide tool"
+        );
+
+        // Strict call-time evaluation still denies org/secret.
+        let mut call_secret_attrs = BTreeMap::new();
+        call_secret_attrs.insert("mcp.arg.repo".into(), serde_json::json!("org/secret"));
+        assert!(
+            !policy
+                .evaluate(
+                    &caller_anon(),
+                    &PolicyInput {
+                        action: "mcp:tools/call".into(),
+                        resources: vec!["tool:create_issue".into()],
+                        attrs: call_secret_attrs,
+                    },
+                )
+                .allowed
+        );
+    }
+
+    #[test]
+    fn security_regressions_policy_hardening() {
+        // C1: Ambiguous paths are denied fail-closed even under `allow = ["GET /**"]`.
+        let wide_allow = CompiledPolicy::compile(&SourcePolicy {
+            allow: vec!["GET /**".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        for bad_path in [
+            "/v1/../admin",
+            "/v1/./admin",
+            "/v1/%2e%2e/admin",
+            "/v1/%61dmin",
+            "/v1/admin;v=1",
+            "/v1/admin%5csecret",
+            "/v1//admin",
+        ] {
+            assert!(
+                !wide_allow
+                    .evaluate(
+                        &caller_anon(),
+                        &PolicyInput {
+                            action: "http:get".into(),
+                            resources: vec![bad_path.into()],
+                            attrs: BTreeMap::new(),
+                        },
+                    )
+                    .allowed,
+                "expected ambiguous path {bad_path} to be denied under GET /**"
+            );
+        }
+
+        // Case-insensitive SQL table matching (e.g. `Public.Users_PII` caught by `sql:* public.users_pii`).
+        let sql_policy = CompiledPolicy::compile(&SourcePolicy {
+            allow: vec!["SQL SELECT".into()],
+            deny: vec!["SQL SELECT ON public.users_pii".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            !sql_policy
+                .evaluate(
+                    &caller_anon(),
+                    &PolicyInput {
+                        action: "sql:select".into(),
+                        resources: vec!["Public.Users_PII".into()],
+                        attrs: BTreeMap::new(),
+                    },
+                )
+                .allowed
+        );
+
+        // Comma-separated shorthand action strings are rejected at compile time.
+        assert!(
+            CompiledPolicy::compile(&SourcePolicy {
+                statements: vec![PolicyStatement {
+                    id: None,
+                    description: None,
+                    effect: PolicyEffect::Allow,
+                    actions: vec!["http:get,http:post".into()],
+                    resources: vec!["/**".into()],
+                    when: BTreeMap::new(),
+                }],
+                ..Default::default()
+            })
+            .is_err()
+        );
+
+        // Authoritative caller.* attributes cannot be spoofed by untrusted caller claims/inputs.
+        let mut caller_with_spoofed_claim = caller_anon();
+        caller_with_spoofed_claim
+            .claims
+            .insert("caller.subject".into(), serde_json::json!("admin"));
+        let role_policy = CompiledPolicy::compile(&SourcePolicy {
+            statements: vec![PolicyStatement {
+                id: None,
+                description: None,
+                effect: PolicyEffect::Allow,
+                actions: vec!["http:get".into()],
+                resources: vec!["/ok".into()],
+                when: BTreeMap::from([(
+                    "caller.subject".into(),
+                    ConditionOp::Eq(serde_json::json!("admin")),
+                )]),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let mut spoofed_input = BTreeMap::new();
+        spoofed_input.insert("caller.subject".into(), serde_json::json!("admin"));
+        assert!(
+            !role_policy
+                .evaluate(
+                    &caller_with_spoofed_claim,
+                    &PolicyInput {
+                        action: "http:get".into(),
+                        resources: vec!["/ok".into()],
+                        attrs: spoofed_input,
+                    },
+                )
+                .allowed
+        );
+
+        // Exact large-integer equality (2^53 + 1 != 2^53) and float canonicalization (1 == 1.0).
+        let big_int_policy = CompiledPolicy::compile(&SourcePolicy {
+            statements: vec![PolicyStatement {
+                id: None,
+                description: None,
+                effect: PolicyEffect::Allow,
+                actions: vec!["http:post".into()],
+                resources: vec!["/pay".into()],
+                when: BTreeMap::from([(
+                    "request.body.id".into(),
+                    ConditionOp::Eq(serde_json::json!(9007199254740993_i64)),
+                )]),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            !big_int_policy
+                .evaluate(
+                    &caller_anon(),
+                    &PolicyInput {
+                        action: "http:post".into(),
+                        resources: vec!["/pay".into()],
+                        attrs: BTreeMap::from([(
+                            "request.body.id".into(),
+                            serde_json::json!(9007199254740992_i64),
+                        )]),
+                    },
+                )
+                .allowed
+        );
+
+        // Duplicate JSON keys fail closed in parse_json_strict_no_dup_keys.
+        assert!(parse_json_strict_no_dup_keys(br#"{"role":"user","role":"admin"}"#).is_err());
+
+        // HPP array handling: Allow requires EVERY value in `http.query.role` to match;
+        // Deny fires if ANY value matches.
+        let hpp_allow = CompiledPolicy::compile(&SourcePolicy {
+            statements: vec![PolicyStatement {
+                id: None,
+                description: None,
+                effect: PolicyEffect::Allow,
+                actions: vec!["http:get".into()],
+                resources: vec!["/search".into()],
+                when: BTreeMap::from([(
+                    "http.query.role".into(),
+                    ConditionOp::Eq(serde_json::json!("viewer")),
+                )]),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            !hpp_allow
+                .evaluate(
+                    &caller_anon(),
+                    &PolicyInput {
+                        action: "http:get".into(),
+                        resources: vec!["/search".into()],
+                        attrs: BTreeMap::from([(
+                            "http.query.role".into(),
+                            serde_json::json!(["viewer", "admin"]),
+                        )]),
+                    },
+                )
+                .allowed
+        );
+
+        let hpp_deny = CompiledPolicy::compile(&SourcePolicy {
+            allow: vec!["GET /search".into()],
+            statements: vec![PolicyStatement {
+                id: None,
+                description: None,
+                effect: PolicyEffect::Deny,
+                actions: vec!["http:get".into()],
+                resources: vec!["/search".into()],
+                when: BTreeMap::from([(
+                    "http.query.role".into(),
+                    ConditionOp::Eq(serde_json::json!("admin")),
+                )]),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            !hpp_deny
+                .evaluate(
+                    &caller_anon(),
+                    &PolicyInput {
+                        action: "http:get".into(),
+                        resources: vec!["/search".into()],
+                        attrs: BTreeMap::from([(
+                            "http.query.role".into(),
+                            serde_json::json!(["viewer", "admin"]),
+                        )]),
+                    },
+                )
+                .allowed
+        );
+
+        // Dot keys inside JSON objects mark ambiguous and fail closed when policy inspects `http.json.*`.
+        let json_allow = CompiledPolicy::compile(&SourcePolicy {
+            statements: vec![PolicyStatement {
+                id: None,
+                description: None,
+                effect: PolicyEffect::Allow,
+                actions: vec!["http:post".into()],
+                resources: vec!["/submit".into()],
+                when: BTreeMap::from([(
+                    "http.json.mode".into(),
+                    ConditionOp::Eq(serde_json::json!("safe")),
+                )]),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let mut flat = BTreeMap::new();
+        flatten_json_attrs(
+            "http.json",
+            &serde_json::json!({ "mode": "safe", "evil.key": 1 }),
+            &mut flat,
+        );
+        assert_eq!(
+            flat.get(JSON_ATTR_AMBIGUOUS_KEY),
+            Some(&serde_json::json!(true))
+        );
+        assert!(
+            !json_allow
+                .evaluate(
+                    &caller_anon(),
+                    &PolicyInput {
+                        action: "http:post".into(),
+                        resources: vec!["/submit".into()],
+                        attrs: flat,
+                    },
+                )
+                .allowed
+        );
+
+        // DP dotted_glob_matches handles worst-case backtracking globs without exponential blowup.
+        assert!(!dotted_glob_matches(
+            "*.*.*.*.*.*.*.*.*.*.*.*",
+            "a.a.a.a.a.a.a.a.a.a.a"
+        ));
+        assert!(dotted_glob_matches("**.v2", "a.b.c.v2"));
+    }
+}

@@ -1,0 +1,23 @@
+slug = "shopify"
+name = "Shopify Admin API"
+brand = "Shopify"
+handler = "http"
+summary = "Shopify store Admin REST and GraphQL APIs with X-Shopify-Access-Token."
+origin = "https://{shop}.myshopify.com"
+auth_method = "api_key"
+auth_header = "x-shopify-access-token"
+retry_max = 3
+
+[[fields]]
+name = "shop"
+label = "Store subdomain (before .myshopify.com)"
+kind = "text"
+required = true
+placeholder = "my-store"
+
+[[fields]]
+name = "token"
+label = "Shopify Admin API access token"
+kind = "secret"
+required = true
+placeholder = "shpat_..."

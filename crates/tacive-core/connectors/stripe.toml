@@ -1,0 +1,15 @@
+slug = "stripe"
+name = "Stripe API"
+brand = "Stripe"
+handler = "http"
+summary = "Stripe's REST API with a secret or restricted key."
+origin = "https://api.stripe.com"
+auth_method = "bearer_static"
+retry_max = 3
+
+[[fields]]
+name = "token"
+label = "Secret or restricted key"
+kind = "secret"
+required = true
+placeholder = "sk_live_..."

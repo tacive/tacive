@@ -1,0 +1,28 @@
+# Rust / Cargo build & profiling artifacts
+/target/
+**/*.rs.bk
+*.pdb
+*.profraw
+*.profdata
+
+# Local tacive runtime configs, secrets, vault, and logs
+.env
+.env.*
+!.env.example
+tacive.toml
+.tacive-vault.json*
+.tacive-logs/
+*.pem
+*.key
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Internal build plan
+docs/BUILD_PLAN.md

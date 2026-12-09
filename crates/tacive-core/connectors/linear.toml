@@ -1,0 +1,16 @@
+slug = "linear"
+name = "Linear GraphQL API"
+brand = "Linear"
+handler = "http"
+summary = "Linear's GraphQL API authenticated with a personal or OAuth API key."
+origin = "https://api.linear.app"
+auth_method = "api_key"
+auth_header = "authorization"
+retry_max = 3
+
+[[fields]]
+name = "token"
+label = "Linear API key"
+kind = "secret"
+required = true
+placeholder = "lin_api_..."

@@ -1,0 +1,15 @@
+slug = "openai"
+name = "OpenAI API"
+brand = "OpenAI"
+handler = "http"
+summary = "OpenAI's REST API for chat, embeddings, audio, and batch endpoints."
+origin = "https://api.openai.com"
+auth_method = "bearer_static"
+retry_max = 3
+
+[[fields]]
+name = "token"
+label = "OpenAI API key"
+kind = "secret"
+required = true
+placeholder = "sk-..."

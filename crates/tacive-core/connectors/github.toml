@@ -1,0 +1,19 @@
+slug = "github"
+name = "GitHub REST API"
+brand = "GitHub"
+handler = "http"
+summary = "GitHub's REST and GraphQL APIs with a fine-grained personal access token."
+origin = "https://api.github.com"
+auth_method = "bearer_static"
+retry_max = 3
+
+[default_headers]
+user-agent = "tacive"
+accept = "application/vnd.github+json"
+
+[[fields]]
+name = "token"
+label = "Fine-grained personal access token"
+kind = "secret"
+required = true
+placeholder = "github_pat_..."
