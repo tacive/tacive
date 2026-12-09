@@ -19,7 +19,17 @@ use crate::prompt::LinePrompter;
 use crate::prompt::{Prompter, SelectOption};
 use crate::term::TermStyle;
 
+const ADD_AFTER_LONG_HELP: &str = "\
+Note for agents / automation:
+  `tacive add` is an interactive wizard for humans. For non-interactive setup:
+  1. Run `tacive connectors --json` to inspect connector slugs and required fields
+  2. Edit `tacive.toml` directly (keep secrets in `.env` via `*_env` fields)
+  3. Validate with `tacive check --json`
+
+Docs: https://github.com/tacive/tacive/blob/main/docs/agents.md";
+
 #[derive(Args, Debug, Clone)]
+#[command(after_long_help = ADD_AFTER_LONG_HELP)]
 pub struct AddArgs {
     /// Target tacive TOML config file (created if missing unless --print-only is set).
     #[arg(short, long, default_value = "tacive.toml")]

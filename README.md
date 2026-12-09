@@ -18,7 +18,7 @@
 
 - `crates/tacive-sdk`: Public plugin traits (`Handler`, `RequestCtx`, `SlotGuard`, `Connector`, `HttpHooks`, `AuthVerifier`, `ResponseCache`, `CapacityCoordinator`, `LogBatchExporter`).
 - `crates/tacive-core`: Non-bypassable Axum envelope (`Resolve` -> `AuthZ` -> `AccessLog`), Tokio `Governor` + AIMD adaptive concurrency, Mini-IAM policy engine, OIDC/Cloudflare Access auth providers, response cache, capacity groups, AES-256-GCM Vault + OAuth2 PKCE Connect, Live WebSocket metrics, and built-in `http`, `postgres`, `mysql`, `mcp`, and `sidecar` handlers.
-- `crates/tacive`: CLI binary (`tacive init`, `tacive serve`, `tacive mcp serve`, `tacive top`, `tacive add`, `tacive connect`, `tacive explain`, `tacive mcp pin`, `tacive check`, `tacive keygen`, `tacive token`, `tacive connectors`).
+- `crates/tacive`: CLI binary (`tacive init`, `tacive serve`, `tacive mcp serve`, `tacive top`, `tacive add`, `tacive connect`, `tacive explain`, `tacive mcp pin`, `tacive agents`, `tacive check`, `tacive keygen`, `tacive token`, `tacive connectors`).
 
 ## Fast Start (Single Command)
 
@@ -92,6 +92,7 @@ curl -H "Authorization: Bearer dev-admin-token" http://127.0.0.1:8080/__admin/co
 ```
 
 - **Auto-detect (default):** `tacive mcp serve` probes `TACIVE_URL/healthz` (`250ms` timeout). If `tacive serve` is running (locally or via `TACIVE_URL`), it bridges over HTTP using `TACIVE_MCP_TOKEN`/`TACIVE_ADMIN_TOKEN`; otherwise it runs in-process straight from `tacive.toml` (`StderrAccessLogSink` keeps `stdout` pure JSON-RPC). Pass `--url` to require HTTP or `--standalone` to force in-process.
+- **Workspace agent instructions:** Run `tacive agents --write` (or `tacive agents --target all`) to generate or update a secret-safe `tacive` instruction block in `AGENTS.md`, `CLAUDE.md`, or `.github/copilot-instructions.md`, and `tacive agents --check` to verify it stays in sync with `tacive.toml`.
 
 ## Generating Keys & Minting `tc_at_` Tokens
 
@@ -122,6 +123,7 @@ cargo build -p tacive --no-default-features
 
 | Guide | Covers |
 |---|---|
+| [Agent Setup & Configuration](docs/agents.md) | Non-interactive CLI setup (`tacive init --yes`, `connectors --json`, `check --json`, `explain`), `tacive.toml` recipes, and MCP wiring for AI coding agents |
 | [Configuration & CLI](docs/configuration.md) | `tacive.toml` options, routing modes, Governor/AIMD, capacity groups, Vault secrets, and CLI (`serve`, `check`, `keygen`, `token mint`, `connectors`) |
 | [Auth & Mini-IAM Policies](docs/auth-and-policies.md) | Inbound auth (`tc_at_`, OIDC JWKS, Cloudflare Access), outbound HTTP auth (`basic`, `oauth2`, `aws_sigv4`, `api_key`), and policy evaluation |
 | [Protocol Handlers](docs/protocols.md) | `http` (response cache, retries, SSE slot hold), `postgres` / `mysql` (SQL AST + read-only), and `mcp` (`tools/list` filtering + anti-rug-pull pinning) |

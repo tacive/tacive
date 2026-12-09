@@ -27,7 +27,21 @@ pub enum McpCommand {
     Pin(McpPinArgs),
 }
 
+const MCP_SERVE_AFTER_LONG_HELP: &str = "\
+Agent harness `mcp.json`:
+  {
+    \"mcpServers\": {
+      \"tacive\": { \"command\": \"tacive\", \"args\": [\"mcp\", \"serve\"] }
+    }
+  }
+
+Behavior:
+  Probes `TACIVE_URL/healthz` (default http://127.0.0.1:8080) and bridges over
+  `POST /mcp` when `tacive serve` is running, or runs in-process from `--config`
+  with access logs sent to stderr (pass `--standalone` to skip probing).";
+
 #[derive(Args, Debug, Clone)]
+#[command(after_long_help = MCP_SERVE_AFTER_LONG_HELP)]
 pub struct McpServeArgs {
     /// Explicit tacive gateway URL to bridge over HTTP (`POST <url>/mcp`). Omit to auto-detect `TACIVE_URL` / `http://127.0.0.1:8080` and fall back to `--config`.
     #[arg(long)]

@@ -55,6 +55,7 @@ Use it from any MCP client via `mcp.json`:
 | `tacive top` | Live terminal UI for traffic, Governors, and logs |
 | `tacive check` | Validate a config file |
 | `tacive explain` | Explain why a policy allows or denies a request |
+| `tacive agents` | Generate, sync, or check `AGENTS.md`, `CLAUDE.md`, and Copilot instructions |
 | `tacive connect` | Run an OAuth2 connect flow and seal tokens in the Vault |
 | `tacive keygen` / `tacive token mint` | Generate signing keys and mint scoped `tc_at_` access tokens |
 | `tacive connectors` | List built-in and bundled connectors |
@@ -77,6 +78,7 @@ cargo install tacive --no-default-features
 
 ## Documentation
 
+- [Agent Setup & Configuration](https://github.com/tacive/tacive/blob/main/docs/agents.md)
 - [Configuration & CLI](https://github.com/tacive/tacive/blob/main/docs/configuration.md)
 - [Auth & Mini-IAM Policies](https://github.com/tacive/tacive/blob/main/docs/auth-and-policies.md)
 - [Protocol Handlers](https://github.com/tacive/tacive/blob/main/docs/protocols.md)

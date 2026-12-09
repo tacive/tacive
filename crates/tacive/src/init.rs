@@ -13,7 +13,17 @@ use tacive_core::TaciveConfig;
 
 use crate::term::TermStyle;
 
+const INIT_AFTER_LONG_HELP: &str = "\
+Examples:
+  tacive init --yes                  Non-interactive setup with starter httpbin source
+  tacive init --yes --no-playground  Non-interactive setup with an empty sources map
+
+Note for agents:
+  Never read or print the generated `.env` file. Reference secrets in `tacive.toml`
+  via `*_env` fields and run `tacive agents --write` to sync workspace instructions.";
+
 #[derive(Args, Debug, Clone)]
+#[command(after_long_help = INIT_AFTER_LONG_HELP)]
 pub struct InitArgs {
     /// Target directory to initialize (defaults to the current directory).
     #[arg(short, long, default_value = ".")]
@@ -150,6 +160,12 @@ pub fn run_init(mut args: InitArgs) -> anyhow::Result<()> {
         s.arrow(),
         s.cyan("tacive mcp serve"),
         s.dim("stdio MCP for your agent")
+    );
+    println!(
+        "    {} {}    {}",
+        s.arrow(),
+        s.cyan("tacive agents"),
+        s.dim("generate AGENTS.md / CLAUDE.md instructions")
     );
     println!(
         "    {} {}        {}",

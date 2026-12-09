@@ -2,10 +2,12 @@
 //! runtime (`tacive serve`), launch the live terminal monitor (`tacive top`),
 //! interactively configure sources (`tacive add`), connect OAuth flows (`tacive connect`),
 //! explain Mini-IAM policies (`tacive explain`), pin MCP tools (`tacive mcp pin`),
+//! generate workspace agent instructions (`tacive agents`),
 //! validate configs (`tacive check`), generate keys (`tacive keygen`), mint `tc_at_`
 //! tokens (`tacive token`), or inspect connectors (`tacive connectors`).
 
 mod admin_client;
+mod agents;
 mod connect;
 mod explain;
 mod init;
@@ -30,6 +32,7 @@ use tacive_core::governor::now_ms;
 use tacive_core::{ConnectorRegistry, ResolverMode, TaciveConfig, build_router};
 use uuid::Uuid;
 
+use agents::{AgentsArgs, run_agents};
 use connect::{ConnectArgs, run_connect};
 use explain::{ExplainArgs, run_explain};
 use init::{InitArgs, load_dotenv_if_present, run_init};
@@ -42,8 +45,29 @@ use prompt::SelectOption;
 use top::{TopArgs, run_top};
 use wizard::{AddArgs, generate_ed25519_pair, run_add, run_add_preselected};
 
+const CLI_AFTER_LONG_HELP: &str = "\
+Non-Interactive / Agent Setup:
+  1. tacive init --yes                                        Create .env (0600), tacive.toml, and .gitignore
+  2. tacive connectors --json                                 Inspect connector slugs, settings, and secret fields
+  3. Edit tacive.toml using *_env for secrets, then validate: tacive check --json
+  4. tacive explain -s <id> -a <act> -r <res> --json          Dry-run Mini-IAM policy checks (exits 2 on deny)
+  5. tacive agents --write                                    Sync AGENTS.md / CLAUDE.md / Copilot instructions
+  6. tacive serve  (HTTP + POST /mcp)  or  tacive mcp serve   (stdio MCP for agent harnesses)
+
+Docs:
+  Agent setup:  https://github.com/tacive/tacive/blob/main/docs/agents.md
+  Config & CLI: https://github.com/tacive/tacive/blob/main/docs/configuration.md
+  Auth & IAM:   https://github.com/tacive/tacive/blob/main/docs/auth-and-policies.md
+  Protocols:    https://github.com/tacive/tacive/blob/main/docs/protocols.md
+  Connectors:   https://github.com/tacive/tacive/blob/main/docs/connectors-and-sidecars.md";
+
 #[derive(Parser)]
-#[command(name = "tacive", version, about = "tacive source runtime and CLI")]
+#[command(
+    name = "tacive",
+    version,
+    about = "tacive source runtime and CLI",
+    after_long_help = CLI_AFTER_LONG_HELP
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -77,7 +101,7 @@ enum Command {
     Connect(ConnectArgs),
     /// Dry-run Mini-IAM policy evaluation offline (TOML) or live (`--url`).
     Explain(ExplainArgs),
-    /// MCP operational utilities (`tacive mcp pin <source>`).
+    /// Run the stdio MCP server (`tacive mcp serve`) or pin upstream MCP tool schemas (`tacive mcp pin`).
     Mcp {
         #[command(subcommand)]
         action: McpCommand,
@@ -91,6 +115,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Generate, sync, or verify workspace agent instructions (AGENTS.md, CLAUDE.md, Copilot).
+    Agents(AgentsArgs),
     /// Generate Ed25519 token signing keys or an AES-256-GCM Vault master key.
     Keygen {
         /// Generate a 32-byte AES-256-GCM master key (for `TACIVE_CREDENTIALS_KEY`) instead of an Ed25519 pair.
@@ -245,6 +271,7 @@ fn resolve_env_dir(command: Option<&Command>) -> PathBuf {
             from_config(config)
         }
         Some(Command::Add(args)) => from_config(&args.config),
+        Some(Command::Agents(args)) => from_config(&args.config),
         Some(Command::Explain(args)) => from_config(&args.config),
         Some(Command::Connect(args)) => from_config(&args.config),
         Some(Command::Token {
@@ -328,6 +355,12 @@ async fn run_command_palette() -> anyhow::Result<()> {
             detail: Some("Interactive checklist generating strict pinned_tools TOML".to_owned()),
         },
         SelectOption {
+            value: "agents".to_owned(),
+            label: "Generate or sync workspace agent instructions".to_owned(),
+            badge: Some("agents".to_owned()),
+            detail: Some("Update AGENTS.md, CLAUDE.md, or Copilot instructions".to_owned()),
+        },
+        SelectOption {
             value: "token mint".to_owned(),
             label: "Mint a signed tc_at_ caller token".to_owned(),
             badge: Some("auth".to_owned()),
@@ -387,6 +420,7 @@ async fn run_command_palette() -> anyhow::Result<()> {
             })
             .await
         }
+        "agents" => run_cli(Command::Agents(AgentsArgs::default_for_cli())).await,
         "token mint" => {
             run_cli(Command::Token {
                 action: TokenCommand::Mint {
@@ -430,6 +464,7 @@ async fn run_command_palette() -> anyhow::Result<()> {
 async fn run_cli(cmd: Command) -> anyhow::Result<()> {
     match cmd {
         Command::Init(args) => run_init(args),
+        Command::Agents(args) => run_agents(args),
         Command::Serve {
             config,
             listen,
@@ -1013,4 +1048,36 @@ async fn shutdown_signal() {
     }
     let s = term::TermStyle::for_stderr();
     eprintln!("\n  {} {}", s.dim("○"), s.dim("tacive stopped cleanly"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_long_help_includes_agent_setup_and_docs() {
+        let mut root = Cli::command();
+        let root_help = root.render_long_help().to_string();
+        assert!(root_help.contains("Non-Interactive / Agent Setup:"));
+        assert!(root_help.contains("tacive init --yes"));
+        assert!(root_help.contains("tacive connectors --json"));
+        assert!(root_help.contains("https://github.com/tacive/tacive/blob/main/docs/agents.md"));
+
+        let add_cmd = root
+            .find_subcommand_mut("add")
+            .expect("add subcommand exists");
+        let add_help = add_cmd.render_long_help().to_string();
+        assert!(add_help.contains("tacive connectors --json"));
+        assert!(add_help.contains("tacive check --json"));
+
+        let mcp_cmd = root
+            .find_subcommand_mut("mcp")
+            .expect("mcp subcommand exists");
+        let mcp_serve = mcp_cmd
+            .find_subcommand_mut("serve")
+            .expect("mcp serve subcommand exists");
+        let mcp_serve_help = mcp_serve.render_long_help().to_string();
+        assert!(mcp_serve_help.contains("mcpServers"));
+        assert!(mcp_serve_help.contains("--standalone"));
+    }
 }
