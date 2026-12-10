@@ -1,8 +1,9 @@
 name: Release
 
 on:
-  release:
-    types: [published]
+  push:
+    tags:
+      - 'v*'
 
 env:
   CARGO_TERM_COLOR: always
@@ -17,7 +18,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -86,7 +87,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
             musl: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -130,7 +131,7 @@ jobs:
           else
             (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: dist-${{ matrix.target }}
           path: dist/*
@@ -145,7 +146,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           pattern: dist-*
           merge-multiple: true
@@ -156,24 +157,31 @@ jobs:
           sha256sum tacive-*.tar.gz | LC_ALL=C sort -k 2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Attest build provenance
+        if: ${{ !github.event.repository.private }}
         uses: actions/attest@v4
         with:
           subject-path: 'dist/tacive-*.tar.gz'
-      - name: Attach assets to GitHub Release
+      - name: Create or publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.verify.outputs.tag }}
-        run: gh release upload "${TAG}" dist/*.tar.gz dist/SHA256SUMS.txt --clobber
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/*.tar.gz dist/SHA256SUMS.txt --clobber
+            gh release edit "${TAG}" --draft=false
+          else
+            gh release create "${TAG}" --title "${TAG}" --generate-notes dist/*.tar.gz dist/SHA256SUMS.txt
+          fi
 
   publish-crates:
     name: Publish to crates.io
     needs: [verify]
-    if: ${{ !github.event.release.prerelease }}
+    if: ${{ !contains(needs.verify.outputs.tag, '-') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install native TLS dev dependencies

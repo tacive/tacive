@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check CLA signatures
-        uses: actions/github-script@v7
+        uses: actions/github-script@v8
         with:
           script: |
             const SIGN_PHRASE = "i have read the cla document and i hereby sign the cla";
