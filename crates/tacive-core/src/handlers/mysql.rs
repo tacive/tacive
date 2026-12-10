@@ -139,6 +139,18 @@ pub struct MysqlHandler {
     cancels: Arc<Mutex<HashMap<String, ActiveCancelEntry<u32>>>>,
 }
 
+impl Drop for MysqlHandler {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                let _ = pool.disconnect().await;
+            });
+        }
+    }
+}
+
 impl MysqlHandler {
     pub fn new(
         source_id: String,
@@ -199,7 +211,9 @@ impl MysqlHandler {
                         "invalid pool max_size",
                     )
                 })?;
-                let pool_opts = PoolOpts::default().with_constraints(constraints);
+                let pool_opts = PoolOpts::default()
+                    .with_constraints(constraints)
+                    .with_inactive_connection_ttl(Duration::from_secs(60));
                 let ssl_opts =
                     build_mysql_ssl_opts(self.config.ssl_mode, self.config.ca_cert_pem.as_deref());
 

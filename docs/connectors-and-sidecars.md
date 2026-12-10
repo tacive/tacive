@@ -49,7 +49,7 @@ required = false
 
 ## 2. Rust Crates (`tacive-sdk`)
 
-For vendor quirks that don't fit declarative config (such as 23-marketplace Store routing, custom HMAC headers, or non-standard OAuth parameters like Amazon SP-API), depend on `tacive-sdk`:
+For vendor quirks that don't fit declarative config (such as multi-region routing, custom HMAC headers, or non-standard OAuth parameters), depend on `tacive-sdk`:
 
 | Trait | Register With | Purpose |
 |---|---|---|

@@ -300,10 +300,7 @@ fn now_sec() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use tacive_sdk::Connector;
-
     use super::*;
-    use crate::connectors::amazon_sp_api::AmazonSpApi;
 
     #[tokio::test]
     async fn standard_oauth_pkce_and_single_use_state() {
@@ -359,37 +356,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sp_api_authorize_url_uses_application_id_and_omits_pkce() {
-        let resolved = AmazonSpApi
-            .resolve(&serde_json::json!({
-                "account": "seller",
-                "store": "de",
-                "application_id": "amzn1.sp.solution.demo",
-                "draft": true
-            }))
-            .unwrap();
-        let spec = resolved.oauth_connect.unwrap();
+    async fn custom_authorize_url_uses_custom_client_param_and_omits_pkce() {
+        let spec = OAuthConnectSpec {
+            authorize_url: "https://consent.example.com/apps/authorize/consent".into(),
+            token_url: "https://auth.example.com/o2/token".into(),
+            scopes: String::new(),
+            pkce: false,
+            oauth_params: false,
+            authorize_params: vec![("version".into(), "beta".into())],
+            client_param: "application_id".into(),
+            client_param_value: Some("app.demo.123".into()),
+            code_param: "custom_oauth_code".into(),
+            account_param: Some("account_id".into()),
+            access_token_header: "x-custom-access-token".into(),
+        };
 
         let engine = OAuthConnectEngine::new();
         let started = engine
             .start(ConnectStartParams {
-                source_id: "spapi-de".into(),
-                connector_slug: Some("amazon-sp-api".into()),
+                source_id: "custom-de".into(),
+                connector_slug: Some("custom-connect".into()),
                 subject: None,
                 spec,
-                client_id: "amzn1.lwa.client".into(),
-                client_secret: Some("lwa_secret".into()),
+                client_id: "oauth_client_1".into(),
+                client_secret: Some("oauth_secret_1".into()),
                 redirect_uri: "https://tacive.test/credentials/connect/callback".into(),
             })
             .await
             .unwrap();
 
         let parsed = url::Url::parse(&started.authorize_url).unwrap();
-        assert_eq!(parsed.host_str(), Some("sellercentral-europe.amazon.com"));
+        assert_eq!(parsed.host_str(), Some("consent.example.com"));
         let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
         assert_eq!(
             params.get("application_id").map(String::as_str),
-            Some("amzn1.sp.solution.demo")
+            Some("app.demo.123")
         );
         assert_eq!(params.get("version").map(String::as_str), Some("beta"));
         assert!(!params.contains_key("response_type"));

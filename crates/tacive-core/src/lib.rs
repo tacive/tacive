@@ -62,4 +62,7 @@ pub use server::{AppState, build_router};
 pub use sidecars::{
     RegisteredSidecar, SidecarConfig, SidecarMode, SidecarRegistry, SidecarSummary,
 };
-pub use vault::{FileVaultStore, MemoryVaultStore, OAuth2Grant, SecretSealer, Vault};
+pub use vault::{
+    FileVaultStore, MemoryVaultStore, OAuth2Grant, SealedBlob, SecretSealer, Vault, VaultLockGuard,
+    VaultStore,
+};

@@ -128,6 +128,18 @@ impl AdaptiveController {
         self.params = params;
     }
 
+    /// Restore a previously learned AIMD window (`effective_limit`, `safe_max`) without
+    /// re-entering exponential slow-start.
+    pub fn seed(&mut self, effective_limit: u32, safe_max: Option<u32>) {
+        self.eff = effective_limit.clamp(self.params.min, self.params.max);
+        if let Some(sm) = safe_max {
+            self.safe_max = sm.clamp(self.params.min, self.params.max);
+        }
+        if self.safe_max < self.params.max || self.eff < self.params.max {
+            self.ever_throttled = true;
+        }
+    }
+
     fn adjust(&mut self, now: u64) {
         let step = self.params.increase_step.max(1);
         let headroom = self.params.headroom;
@@ -275,5 +287,24 @@ mod tests {
         c.update_params(params(1, 5));
         assert_eq!(c.limit(), 5);
         assert_eq!(c.safe_max(), 5);
+    }
+
+    #[test]
+    fn seed_clamps_bounds_and_resumes_additive_probing() {
+        let mut c = AdaptiveController::new(params(2, 16));
+        c.seed(4, Some(99));
+        assert_eq!(c.limit(), 4);
+        assert_eq!(c.safe_max(), 16);
+
+        // Resumes additive probing (+step after increase_after=2 clean intervals), not slow-start doubling.
+        c.on_result(Some(200), 0, 1_000);
+        assert_eq!(c.limit(), 4);
+        c.on_result(Some(200), 0, 2_000);
+        assert_eq!(c.limit(), 5);
+
+        let mut c2 = AdaptiveController::new(params(2, 16));
+        c2.seed(1, Some(10));
+        assert_eq!(c2.limit(), 2);
+        assert_eq!(c2.safe_max(), 10);
     }
 }

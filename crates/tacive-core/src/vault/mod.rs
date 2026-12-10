@@ -13,7 +13,7 @@ use tacive_sdk::{HandlerError, TokenExchangeMetadata};
 use tokio::sync::{Mutex, RwLock};
 
 pub use sealer::{SealedBlob, SecretSealer};
-pub use store::{FileVaultStore, MemoryVaultStore, VaultStore};
+pub use store::{FileVaultStore, MemoryVaultStore, VaultLockGuard, VaultStore};
 
 const EXPIRY_SKEW_SEC: u64 = 60;
 const OAUTH2_TOKEN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -168,6 +168,14 @@ impl Vault {
         ))
     }
 
+    pub fn sealer(&self) -> &SecretSealer {
+        &self.sealer
+    }
+
+    pub fn store(&self) -> &Arc<dyn VaultStore> {
+        &self.store
+    }
+
     pub async fn put_secret(
         &self,
         source_id: &str,
@@ -202,6 +210,7 @@ impl Vault {
         let key = oauth2_key(source_id, subject);
         let key_lock = self.key_lock(&key);
         let _guard = key_lock.lock().await;
+        let dist_lock = self.store.acquire_lock(&key).await?;
 
         let blob = self.sealer.seal_json(&key, grant)?;
         self.store.put(&key, blob).await?;
@@ -222,6 +231,11 @@ impl Vault {
             );
         } else {
             cache.remove(&key);
+        }
+        drop(cache);
+
+        if let Some(lock) = dist_lock {
+            let _ = lock.release().await;
         }
         Ok(())
     }
@@ -308,7 +322,16 @@ impl Vault {
             return Ok(tok);
         }
 
+        let dist_lock = self
+            .store
+            .acquire_lock(&effective_key)
+            .await
+            .map_err(vault_io_err)?;
+
         let Some(blob) = self.store.get(&effective_key).await.map_err(vault_io_err)? else {
+            if let Some(lock) = dist_lock {
+                let _ = lock.release().await;
+            }
             return Err(HandlerError::new(
                 StatusCode::BAD_GATEWAY,
                 "oauth2_token_missing",
@@ -321,6 +344,7 @@ impl Vault {
             .unseal_json(&effective_key, &blob)
             .map_err(vault_crypto_err)?;
 
+        let now_sec = now_sec_fresh();
         if let Some(tok) = grant
             .access_token
             .as_deref()
@@ -338,10 +362,16 @@ impl Vault {
                     expires_at_sec: grant.expires_at_sec,
                 },
             );
+            if let Some(lock) = dist_lock {
+                let _ = lock.release().await;
+            }
             return Ok(access);
         }
 
         if !grant.is_refreshable() {
+            if let Some(lock) = dist_lock {
+                let _ = lock.release().await;
+            }
             return Err(HandlerError::new(
                 StatusCode::BAD_GATEWAY,
                 "oauth2_token_expired",
@@ -391,6 +421,9 @@ impl Vault {
             },
         );
 
+        if let Some(lock) = dist_lock {
+            let _ = lock.release().await;
+        }
         Ok(token_res.access_token)
     }
 
@@ -415,20 +448,30 @@ impl Vault {
 
         let key_lock = self.key_lock(&effective_key);
         let _guard = key_lock.lock().await;
+        let dist_lock = self.store.acquire_lock(&effective_key).await.ok().flatten();
 
         self.token_cache.write().await.remove(&effective_key);
 
         let Ok(Some(blob)) = self.store.get(&effective_key).await else {
+            if let Some(lock) = dist_lock {
+                let _ = lock.release().await;
+            }
             return false;
         };
         let Ok(mut grant) = self
             .sealer
             .unseal_json::<OAuth2Grant>(&effective_key, &blob)
         else {
+            if let Some(lock) = dist_lock {
+                let _ = lock.release().await;
+            }
             return false;
         };
 
         if !grant.is_refreshable() {
+            if let Some(lock) = dist_lock {
+                let _ = lock.release().await;
+            }
             return false;
         }
 
@@ -436,6 +479,9 @@ impl Vault {
         grant.expires_at_sec = None;
         if let Ok(sealed) = self.sealer.seal_json(&effective_key, &grant) {
             let _ = self.store.put(&effective_key, sealed).await;
+        }
+        if let Some(lock) = dist_lock {
+            let _ = lock.release().await;
         }
         true
     }
@@ -767,12 +813,13 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let calls_srv = Arc::clone(&calls);
         tokio::spawn(async move {
             axum::serve(
                 listener,
                 Router::new()
                     .route("/token", post(token_ep))
-                    .with_state(calls.clone()),
+                    .with_state(calls_srv),
             )
             .await
             .unwrap();
@@ -835,5 +882,140 @@ mod tests {
             vault.oauth2_token("static-oauth", None).await.unwrap(),
             "static_only"
         );
+    }
+
+    #[tokio::test]
+    async fn distributed_store_lock_coalesces_cross_vault_refresh() {
+        use async_trait::async_trait;
+
+        struct LockedMemoryStore {
+            inner: MemoryVaultStore,
+            dist_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
+            acquires: AtomicUsize,
+            releases: Arc<AtomicUsize>,
+        }
+
+        struct OwnedLockGuard {
+            _guard: tokio::sync::OwnedMutexGuard<()>,
+            releases: Arc<AtomicUsize>,
+            released: bool,
+        }
+
+        #[async_trait]
+        impl VaultLockGuard for OwnedLockGuard {
+            async fn release(mut self: Box<Self>) -> anyhow::Result<()> {
+                self.released = true;
+                self.releases.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        #[async_trait]
+        impl VaultStore for LockedMemoryStore {
+            async fn get(&self, key: &str) -> anyhow::Result<Option<SealedBlob>> {
+                self.inner.get(key).await
+            }
+
+            async fn put(&self, key: &str, blob: SealedBlob) -> anyhow::Result<()> {
+                self.inner.put(key, blob).await
+            }
+
+            async fn delete(&self, key: &str) -> anyhow::Result<()> {
+                self.inner.delete(key).await
+            }
+
+            async fn delete_prefix(&self, prefix: &str) -> anyhow::Result<()> {
+                self.inner.delete_prefix(prefix).await
+            }
+
+            async fn acquire_lock(
+                &self,
+                key: &str,
+            ) -> anyhow::Result<Option<Box<dyn VaultLockGuard>>> {
+                self.acquires.fetch_add(1, Ordering::SeqCst);
+                let lock = {
+                    let mut map = self.dist_locks.lock().unwrap();
+                    Arc::clone(
+                        map.entry(key.to_owned())
+                            .or_insert_with(|| Arc::new(Mutex::new(()))),
+                    )
+                };
+                let guard = lock.lock_owned().await;
+                Ok(Some(Box::new(OwnedLockGuard {
+                    _guard: guard,
+                    releases: Arc::clone(&self.releases),
+                    released: false,
+                })))
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        async fn token_ep(State(calls): State<Arc<AtomicUsize>>) -> Json<serde_json::Value> {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            Json(serde_json::json!({
+                "access_token": format!("cross_node_{n}"),
+                "expires_in": 3600,
+                "refresh_token": format!("rt_{n}")
+            }))
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls_srv = Arc::clone(&calls);
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/token", post(token_ep))
+                    .with_state(calls_srv),
+            )
+            .await
+            .unwrap();
+        });
+
+        let releases = Arc::new(AtomicUsize::new(0));
+        let store = Arc::new(LockedMemoryStore {
+            inner: MemoryVaultStore::default(),
+            dist_locks: std::sync::Mutex::new(HashMap::new()),
+            acquires: AtomicUsize::new(0),
+            releases: Arc::clone(&releases),
+        });
+        let sealer = SecretSealer::from_raw_key([8u8; 32]).unwrap();
+        let node_a = Arc::new(Vault::new(
+            sealer.clone(),
+            Arc::clone(&store) as Arc<dyn VaultStore>,
+            reqwest::Client::new(),
+        ));
+        let node_b = Arc::new(Vault::new(
+            sealer,
+            Arc::clone(&store) as Arc<dyn VaultStore>,
+            reqwest::Client::new(),
+        ));
+
+        node_a
+            .put_oauth2_grant(
+                "shared-api",
+                None,
+                &OAuth2Grant {
+                    token_url: format!("http://{addr}/token"),
+                    client_id: "cid".into(),
+                    client_secret: Some("csec".into()),
+                    refresh_token: Some("rt_0".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let (a_tok, b_tok) = tokio::join!(
+            node_a.oauth2_token("shared-api", None),
+            node_b.oauth2_token("shared-api", None),
+        );
+        assert_eq!(a_tok.unwrap(), "cross_node_1");
+        assert_eq!(b_tok.unwrap(), "cross_node_1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.acquires.load(Ordering::SeqCst), 3); // 1 put + 2 refreshes
+        assert_eq!(releases.load(Ordering::SeqCst), 3);
     }
 }

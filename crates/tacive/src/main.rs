@@ -332,7 +332,7 @@ async fn run_command_palette() -> anyhow::Result<()> {
             value: "add".to_owned(),
             label: "Add an API, database, MCP, or sidecar source".to_owned(),
             badge: Some("wizard".to_owned()),
-            detail: Some("Search 19 connectors and save validated TOML".to_owned()),
+            detail: Some("Search 18 connectors and save validated TOML".to_owned()),
         },
         SelectOption {
             value: "check".to_owned(),

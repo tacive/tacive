@@ -14,7 +14,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt, stream};
-use http::{HeaderMap, StatusCode};
+use http::{HeaderMap, HeaderValue, StatusCode};
 use tacive_core::auth::{
     ACCESS_TOKEN_PREFIX, AccessTokenClaims, AccessTokenKey, AuthConfig, LEGACY_ACCESS_TOKEN_PREFIX,
     mint_access_token,
@@ -23,7 +23,6 @@ use tacive_core::auth_providers::{AuthProviderFactory, AuthProviderRegistry};
 use tacive_core::cache::MemoryResponseCache;
 use tacive_core::capacity::MemoryCapacityCoordinator;
 use tacive_core::connectors::ConnectorRegistry;
-use tacive_core::connectors::amazon_sp_api::SpApiHttpHooks;
 use tacive_core::connectors::declarative::DeclarativeConnector;
 use tacive_core::envelope::ResolverMode;
 use tacive_core::governor::{GovernorHandle, now_ms};
@@ -42,9 +41,9 @@ use tacive_core::vault::{OAuth2Grant, Vault};
 use tacive_sdk::{
     AccessLogEntry, AdmitOptions, AuthProviderManifest, AuthVerifier, ConnectionPatch, Connector,
     ConnectorManifest, FormField, Handler, HandlerError, HandlerManifest, HttpHooks,
-    LogBatchExporter, LogBatcherConfig, OAuthConnectSpec, OriginRoute, OutboundHttp,
-    ReleaseOutcome, RequestCtx, ResolvedSource, RpmMode, SourceLimitConfig, TokenExchangeMetadata,
-    ValidationError, VerifiedAuthClaims,
+    LogBatchExporter, LogBatcherConfig, OAuthConnectSpec, OriginRoute, OutboundHttp, RateHint,
+    ReleaseOutcome, RequestCtx, ResolvedSource, ResponseFeedback, RpmMode, SourceLimitConfig,
+    TokenExchangeMetadata, ValidationError, VerifiedAuthClaims,
 };
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -440,16 +439,60 @@ async fn ed25519_access_tokens_read_only_and_revocation_work_end_to_end() {
 }
 
 #[tokio::test]
-async fn amazon_sp_api_hooks_retry_429_and_feed_rate_hint_into_governor() {
+async fn custom_http_hooks_retry_429_and_feed_rate_hint_into_governor() {
+    struct CustomRateHintHooks;
+
+    #[async_trait]
+    impl HttpHooks for CustomRateHintHooks {
+        async fn before_send(
+            &self,
+            ctx: &RequestCtx,
+            req: &mut OutboundHttp,
+        ) -> Result<(), HandlerError> {
+            let tok = ctx.oauth2_token().await?;
+            let mut val = HeaderValue::from_str(&tok).unwrap();
+            val.set_sensitive(true);
+            req.headers.remove("authorization");
+            req.headers.insert("x-custom-access-token", val);
+            req.headers.insert(
+                "x-custom-date",
+                HeaderValue::from_static("20261210T000000Z"),
+            );
+            req.headers
+                .entry("user-agent")
+                .or_insert_with(|| HeaderValue::from_static("tacive"));
+            Ok(())
+        }
+
+        fn classify_response(
+            &self,
+            status: StatusCode,
+            headers: &HeaderMap,
+            _body_peek: Option<&[u8]>,
+        ) -> ResponseFeedback {
+            let mut fb = ResponseFeedback::standard(status, headers);
+            if let Some(rpm) = headers
+                .get("x-vendor-ratelimit-limit")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|rps| rps.is_finite() && *rps > 0.0)
+                .map(|rps| (rps * 60.0).floor().max(1.0) as u32)
+            {
+                fb.rate_hint = Some(RateHint::rpm(rpm));
+            }
+            fb
+        }
+    }
+
     let calls = Arc::new(AtomicUsize::new(0));
-    async fn sp_origin(State(calls): State<Arc<AtomicUsize>>, headers: HeaderMap) -> Response {
+    async fn custom_origin(State(calls): State<Arc<AtomicUsize>>, headers: HeaderMap) -> Response {
         assert_eq!(
             headers
-                .get("x-amz-access-token")
+                .get("x-custom-access-token")
                 .and_then(|v| v.to_str().ok()),
-            Some("Atza|secret_lwa_token")
+            Some("tok|secret_oauth_token")
         );
-        assert!(headers.contains_key("x-amz-date"));
+        assert!(headers.contains_key("x-custom-date"));
         assert_eq!(
             headers.get("user-agent").and_then(|v| v.to_str().ok()),
             Some("tacive")
@@ -466,7 +509,7 @@ async fn amazon_sp_api_hooks_retry_429_and_feed_rate_hint_into_governor() {
         }
         (
             StatusCode::OK,
-            [("x-amzn-ratelimit-limit", "0.5")],
+            [("x-vendor-ratelimit-limit", "0.5")],
             Json(serde_json::json!({ "orders": [] })),
         )
             .into_response()
@@ -474,7 +517,7 @@ async fn amazon_sp_api_hooks_retry_429_and_feed_rate_hint_into_governor() {
 
     let origin = spawn_app(
         Router::new()
-            .fallback(any(sp_origin))
+            .fallback(any(custom_origin))
             .with_state(calls.clone()),
     )
     .await;
@@ -489,7 +532,7 @@ async fn amazon_sp_api_hooks_retry_429_and_feed_rate_hint_into_governor() {
                 path_prefix: None,
             }],
             3,
-            Some(Arc::new(SpApiHttpHooks)),
+            Some(Arc::new(CustomRateHintHooks)),
         )
         .unwrap(),
     );
@@ -502,17 +545,17 @@ async fn amazon_sp_api_hooks_retry_429_and_feed_rate_hint_into_governor() {
     state
         .vault
         .put_oauth2_grant(
-            "spapi-eu",
+            "custom-eu",
             None,
             &OAuth2Grant {
-                access_token: Some("Atza|secret_lwa_token".into()),
+                access_token: Some("tok|secret_oauth_token".into()),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
     state.sources.upsert(Arc::new(SourceEntry {
-        id: "spapi-eu".into(),
+        id: "custom-eu".into(),
         handler,
         config: Arc::new(serde_json::json!({})),
         governor: gov.clone(),
@@ -535,7 +578,7 @@ async fn amazon_sp_api_hooks_retry_429_and_feed_rate_hint_into_governor() {
 
     let gateway = spawn_app(build_router(state)).await;
     let res = client
-        .get(format!("{gateway}/spapi-eu/orders/v0/orders"))
+        .get(format!("{gateway}/custom-eu/orders/v0/orders"))
         .send()
         .await
         .unwrap();
@@ -727,9 +770,9 @@ async fn custom_community_handler_wraps_axum_router_behind_envelope() {
 }
 
 #[tokio::test]
-async fn single_flight_oauth2_lwa_refresh_runs_once_and_persists_rotation() {
+async fn single_flight_oauth2_refresh_runs_once_and_persists_rotation() {
     let token_calls = Arc::new(AtomicUsize::new(0));
-    async fn lwa_token(
+    async fn oauth_token(
         State(calls): State<Arc<AtomicUsize>>,
         axum::Form(params): axum::Form<std::collections::HashMap<String, String>>,
     ) -> Json<serde_json::Value> {
@@ -737,55 +780,55 @@ async fn single_flight_oauth2_lwa_refresh_runs_once_and_persists_rotation() {
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert_eq!(
             params.get("refresh_token").map(String::as_str),
-            Some("rt_lwa_1")
+            Some("rt_oauth_1")
         );
         assert_eq!(
             params.get("client_id").map(String::as_str),
-            Some("amzn1.app.client")
+            Some("app.client.1")
         );
         Json(serde_json::json!({
-            "access_token": format!("Atza|fresh_{n}"),
+            "access_token": format!("tok|fresh_{n}"),
             "expires_in": 3600,
-            "refresh_token": "rt_lwa_rotated_2"
+            "refresh_token": "rt_oauth_rotated_2"
         }))
     }
 
-    async fn sp_origin(headers: HeaderMap) -> Response {
+    async fn api_origin(headers: HeaderMap) -> Response {
         assert_eq!(
             headers
-                .get("x-amz-access-token")
+                .get("x-upstream-token")
                 .and_then(|v| v.to_str().ok()),
-            Some("Atza|fresh_1")
+            Some("tok|fresh_1")
         );
         Json(serde_json::json!({ "ok": true })).into_response()
     }
 
     let token_srv = spawn_app(
         Router::new()
-            .route("/auth/o2/token", post(lwa_token))
+            .route("/auth/o2/token", post(oauth_token))
             .with_state(token_calls.clone()),
     )
     .await;
-    let origin = spawn_app(Router::new().fallback(any(sp_origin))).await;
+    let origin = spawn_app(Router::new().fallback(any(api_origin))).await;
 
     let (state, _logs) = empty_state(Some("adm"));
     let gateway = spawn_app(build_router(state.clone())).await;
     let client = reqwest::Client::new();
 
-    // Provision amazon-sp-api dynamically via PUT /__admin/sources/spapi-dyn
+    // Provision OAuth2 HTTP source dynamically via PUT /__admin/sources/oauth-dyn
     let put = client
-        .put(format!("{gateway}/__admin/sources/spapi-dyn"))
+        .put(format!("{gateway}/__admin/sources/oauth-dyn"))
         .header("authorization", "Bearer adm")
         .json(&serde_json::json!({
-            "connector": "amazon-sp-api",
+            "handler": "http",
             "origin": origin,
-            "settings": { "account": "seller", "store": "de" },
+            "auth": { "type": "oauth2", "header": "x-upstream-token", "prefix": "" },
             "allow_anonymous": true,
             "oauth2": {
                 "token_url": format!("{token_srv}/auth/o2/token"),
-                "client_id": "amzn1.app.client",
-                "client_secret": "amzn1.secret",
-                "refresh_token": "rt_lwa_1"
+                "client_id": "app.client.1",
+                "client_secret": "app_secret_1",
+                "refresh_token": "rt_oauth_1"
             }
         }))
         .send()
@@ -796,7 +839,7 @@ async fn single_flight_oauth2_lwa_refresh_runs_once_and_persists_rotation() {
     let mut joins = Vec::new();
     for _ in 0..20 {
         let c = client.clone();
-        let url = format!("{gateway}/spapi-dyn/orders/v0/orders");
+        let url = format!("{gateway}/oauth-dyn/orders/v0/orders");
         joins.push(tokio::spawn(async move {
             let res = c.get(url).send().await.unwrap();
             assert_eq!(res.status(), 200);
@@ -809,62 +852,62 @@ async fn single_flight_oauth2_lwa_refresh_runs_once_and_persists_rotation() {
     assert_eq!(token_calls.load(Ordering::SeqCst), 1);
     let stored = state
         .vault
-        .get_oauth2_grant("spapi-dyn", None)
+        .get_oauth2_grant("oauth-dyn", None)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(stored.refresh_token.as_deref(), Some("rt_lwa_rotated_2"));
+    assert_eq!(stored.refresh_token.as_deref(), Some("rt_oauth_rotated_2"));
 }
 
 #[tokio::test]
 async fn upstream_401_invalidates_and_refreshes_oauth2_token_once() {
     let token_calls = Arc::new(AtomicUsize::new(0));
-    async fn lwa_token(State(calls): State<Arc<AtomicUsize>>) -> Json<serde_json::Value> {
+    async fn oauth_token(State(calls): State<Arc<AtomicUsize>>) -> Json<serde_json::Value> {
         let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
         Json(serde_json::json!({
-            "access_token": format!("Atza|refreshed_{n}"),
+            "access_token": format!("tok|refreshed_{n}"),
             "expires_in": 3600,
             "refresh_token": "rt_keep"
         }))
     }
 
-    async fn sp_origin(headers: HeaderMap) -> Response {
+    async fn api_origin(headers: HeaderMap) -> Response {
         let tok = headers
-            .get("x-amz-access-token")
+            .get("x-upstream-token")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        if tok == "Atza|tok_1" {
+        if tok == "tok|tok_1" {
             return (StatusCode::UNAUTHORIZED, "stale token").into_response();
         }
-        assert_eq!(tok, "Atza|refreshed_1");
+        assert_eq!(tok, "tok|refreshed_1");
         Json(serde_json::json!({ "recovered": true })).into_response()
     }
 
     let token_srv = spawn_app(
         Router::new()
-            .route("/token", post(lwa_token))
+            .route("/token", post(oauth_token))
             .with_state(token_calls.clone()),
     )
     .await;
-    let origin = spawn_app(Router::new().fallback(any(sp_origin))).await;
+    let origin = spawn_app(Router::new().fallback(any(api_origin))).await;
 
     let (state, _logs) = empty_state(Some("adm"));
     let gateway = spawn_app(build_router(state.clone())).await;
     let client = reqwest::Client::new();
 
     client
-        .put(format!("{gateway}/__admin/sources/spapi-401"))
+        .put(format!("{gateway}/__admin/sources/oauth-401"))
         .header("authorization", "Bearer adm")
         .json(&serde_json::json!({
-            "connector": "amazon-sp-api",
+            "handler": "http",
             "origin": origin,
-            "settings": { "account": "seller", "store": "us" },
+            "auth": { "type": "oauth2", "header": "x-upstream-token", "prefix": "" },
             "allow_anonymous": true,
             "oauth2": {
                 "token_url": format!("{token_srv}/token"),
-                "client_id": "amzn1.client",
+                "client_id": "app.client.1",
                 "refresh_token": "rt_keep",
-                "access_token": "Atza|tok_1",
+                "access_token": "tok|tok_1",
                 "expires_at_sec": (now_ms() / 1000) + 1800
             }
         }))
@@ -873,7 +916,7 @@ async fn upstream_401_invalidates_and_refreshes_oauth2_token_once() {
         .unwrap();
 
     let res = client
-        .get(format!("{gateway}/spapi-401/orders/v0/orders"))
+        .get(format!("{gateway}/oauth-401/orders/v0/orders"))
         .send()
         .await
         .unwrap();
@@ -928,11 +971,11 @@ async fn admin_put_and_delete_hot_swap_sources_and_preserve_governor() {
 
     // Invalid connector settings must return 422 without inserting source
     let bad = client
-        .put(format!("{gateway}/__admin/sources/bad-spapi"))
+        .put(format!("{gateway}/__admin/sources/bad-shopify"))
         .header("authorization", "Bearer adm")
         .json(&serde_json::json!({
-            "connector": "amazon-sp-api",
-            "settings": { "store": "mars" }
+            "connector": "shopify",
+            "settings": {}
         }))
         .send()
         .await
@@ -1083,7 +1126,7 @@ async fn caller_authorization_is_stripped_before_upstream_and_redirects_are_not_
                 Json(serde_json::json!({
                     "authHeader": headers.get("authorization").and_then(|v| v.to_str().ok()),
                     "taciveKey": headers.get("x-tacive-key").and_then(|v| v.to_str().ok()),
-                    "amzToken": headers.get("x-amz-access-token").and_then(|v| v.to_str().ok()),
+                    "upstreamToken": headers.get("x-upstream-token").and_then(|v| v.to_str().ok()),
                 }))
                 .into_response()
             }
@@ -1095,7 +1138,7 @@ async fn caller_authorization_is_stripped_before_upstream_and_redirects_are_not_
     let gateway = spawn_app(build_router(state.clone())).await;
     let client = tacive_core::default_http_client().unwrap();
 
-    // Part A: `amazon-sp-api` source authenticated with Ed25519 `tc_at_` via `Authorization: Bearer`
+    // Part A: OAuth2 HTTP source authenticated with Ed25519 `tc_at_` via `Authorization: Bearer`
     let sk = SigningKey::from_bytes(&[5u8; 32]);
     let pk_b64 = URL_SAFE_NO_PAD.encode(sk.verifying_key().to_bytes());
     let now_sec = now_ms() / 1000;
@@ -1105,7 +1148,7 @@ async fn caller_authorization_is_stripped_before_upstream_and_redirects_are_not_
         &sk,
         &AccessTokenClaims {
             jti: "jti_strip_test".into(),
-            src: "spapi-strip".into(),
+            src: "oauth-strip".into(),
             sub: Some("user:1".into()),
             key_id: None,
             key_label: None,
@@ -1118,14 +1161,14 @@ async fn caller_authorization_is_stripped_before_upstream_and_redirects_are_not_
     .unwrap();
 
     let put_sp = client
-        .put(format!("{gateway}/__admin/sources/spapi-strip"))
+        .put(format!("{gateway}/__admin/sources/oauth-strip"))
         .header("authorization", "Bearer adm")
         .json(&serde_json::json!({
-            "connector": "amazon-sp-api",
+            "handler": "http",
             "origin": origin,
-            "settings": { "account": "seller", "store": "us" },
+            "auth": { "type": "oauth2", "header": "x-upstream-token", "prefix": "" },
             "token_keys": [{ "kid": "k1", "public_key": pk_b64 }],
-            "oauth2": { "access_token": "Atza|upstream_only" }
+            "oauth2": { "access_token": "tok|upstream_only" }
         }))
         .send()
         .await
@@ -1133,14 +1176,14 @@ async fn caller_authorization_is_stripped_before_upstream_and_redirects_are_not_
     assert_eq!(put_sp.status(), 200);
 
     let sp_res = client
-        .get(format!("{gateway}/spapi-strip/orders/v0/orders"))
+        .get(format!("{gateway}/oauth-strip/orders/v0/orders"))
         .header("authorization", format!("Bearer {tc_token}"))
         .send()
         .await
         .unwrap();
     assert_eq!(sp_res.status(), 200);
     let sp_json: serde_json::Value = sp_res.json().await.unwrap();
-    assert_eq!(sp_json["amzToken"], "Atza|upstream_only");
+    assert_eq!(sp_json["upstreamToken"], "tok|upstream_only");
     assert!(sp_json["authHeader"].is_null());
     assert!(sp_json["taciveKey"].is_null());
 
@@ -1178,60 +1221,158 @@ async fn caller_authorization_is_stripped_before_upstream_and_redirects_are_not_
 }
 
 #[tokio::test]
-async fn oauth_connect_amazon_sp_api_callback_seals_grant_and_serves_traffic() {
-    async fn lwa_exchange(
+async fn oauth_connect_custom_params_callback_seals_grant_and_serves_traffic() {
+    struct CustomConnectConnector {
+        token_url: String,
+    }
+
+    struct CustomConnectHooks;
+
+    #[async_trait]
+    impl HttpHooks for CustomConnectHooks {
+        async fn before_send(
+            &self,
+            ctx: &RequestCtx,
+            req: &mut OutboundHttp,
+        ) -> Result<(), HandlerError> {
+            let tok = ctx.oauth2_token().await?;
+            req.headers
+                .insert("x-custom-access-token", tok.parse().unwrap());
+            Ok(())
+        }
+    }
+
+    impl Connector for CustomConnectConnector {
+        fn manifest(&self) -> ConnectorManifest {
+            ConnectorManifest {
+                slug: "custom-connect".into(),
+                name: "Custom OAuth Connect".into(),
+                brand: None,
+                handler: "http".into(),
+                summary: "Non-standard OAuth Connect parameter test connector".into(),
+                docs: None,
+                needs_login_uri: true,
+                managed_app_fields: vec![],
+                fields: vec![],
+                default_retry_max: 0,
+            }
+        }
+
+        fn resolve(&self, inputs: &serde_json::Value) -> Result<ResolvedSource, ValidationError> {
+            let app_id = inputs
+                .get("application_id")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned);
+            let draft = inputs
+                .get("draft")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut authorize_params = Vec::new();
+            if draft {
+                authorize_params.push(("version".to_owned(), "beta".to_owned()));
+            }
+            Ok(ResolvedSource {
+                handler: "http".into(),
+                origins: vec![OriginRoute {
+                    origin: "https://api.vendor.example".into(),
+                    path_prefix: None,
+                }],
+                retry_max: 0,
+                oauth_connect: Some(OAuthConnectSpec {
+                    authorize_url: "https://consent.vendor.example/apps/authorize/consent".into(),
+                    token_url: self.token_url.clone(),
+                    scopes: String::new(),
+                    pkce: false,
+                    oauth_params: false,
+                    authorize_params,
+                    client_param: "application_id".into(),
+                    client_param_value: app_id,
+                    code_param: "custom_oauth_code".into(),
+                    account_param: Some("account_id".into()),
+                    access_token_header: "x-custom-access-token".into(),
+                }),
+                http_hooks: Some(Arc::new(CustomConnectHooks)),
+                db_hooks: None,
+            })
+        }
+    }
+
+    async fn token_exchange(
         axum::Form(params): axum::Form<std::collections::HashMap<String, String>>,
     ) -> Json<serde_json::Value> {
         assert_eq!(
             params.get("grant_type").map(String::as_str),
             Some("authorization_code")
         );
-        assert_eq!(params.get("code").map(String::as_str), Some("AN_LWA_CODE"));
+        assert_eq!(params.get("code").map(String::as_str), Some("CUSTOM_CODE"));
         assert_eq!(
             params.get("client_id").map(String::as_str),
-            Some("amzn1.application-oa2-client.demo")
+            Some("oauth_client_demo")
         );
         assert_eq!(
             params.get("client_secret").map(String::as_str),
-            Some("lwa_secret_xyz")
+            Some("oauth_secret_xyz")
         );
         Json(serde_json::json!({
-            "access_token": "Atza|connected_via_callback",
-            "refresh_token": "Atzr|lwa_refresh_123",
+            "access_token": "tok|connected_via_callback",
+            "refresh_token": "rt|refresh_123",
             "token_type": "bearer",
             "expires_in": 3600
         }))
     }
 
-    async fn sp_origin(headers: HeaderMap) -> Response {
+    async fn api_origin(headers: HeaderMap) -> Response {
         assert_eq!(
             headers
-                .get("x-amz-access-token")
+                .get("x-custom-access-token")
                 .and_then(|v| v.to_str().ok()),
-            Some("Atza|connected_via_callback")
+            Some("tok|connected_via_callback")
         );
         Json(serde_json::json!({ "orders": ["ORD-1"] })).into_response()
     }
 
-    let lwa_srv = spawn_app(Router::new().route("/auth/o2/token", post(lwa_exchange))).await;
-    let origin = spawn_app(Router::new().fallback(any(sp_origin))).await;
+    let token_srv = spawn_app(Router::new().route("/auth/o2/token", post(token_exchange))).await;
+    let origin = spawn_app(Router::new().fallback(any(api_origin))).await;
 
-    let (state, _logs) = empty_state(Some("adm"));
+    let mut connectors = ConnectorRegistry::with_official();
+    connectors.register(Arc::new(CustomConnectConnector {
+        token_url: format!("{token_srv}/auth/o2/token"),
+    }));
+    let http_client = tacive_core::default_http_client().unwrap();
+    let vault = Arc::new(Vault::ephemeral(http_client.clone()).unwrap());
+    let state = Arc::new(AppState {
+        resolver: ResolverMode::Path,
+        sources: SourceRegistry::new(),
+        connectors: Arc::new(connectors),
+        auth_providers: Arc::new(AuthProviderRegistry::with_official()),
+        sidecars: Arc::new(SidecarRegistry::new()),
+        vault,
+        response_cache: Arc::new(MemoryResponseCache::new()),
+        capacity: Arc::new(MemoryCapacityCoordinator::new()),
+        http_client,
+        oauth_connect: Arc::new(OAuthConnectEngine::new()),
+        public_base_url: None,
+        log_sink: Arc::new(MemoryAccessLogSink::default()),
+        log_batcher: None,
+        log_store: None,
+        live_hub: Arc::new(LiveMetricsHub::new()),
+        admin_token: Some("adm".to_owned()),
+        mcp_auth: Arc::new(TokenMcpAuthVerifier::default()),
+        mcp_metrics: Arc::new(McpServerMetrics::default()),
+    });
     let gateway = spawn_app(build_router(state.clone())).await;
     let client = tacive_core::default_http_client().unwrap();
 
-    // 1. Provision Amazon SP-API source (Seller EU, Draft) without tokens yet
+    // 1. Provision custom OAuth Connect source without tokens yet
     let put = client
-        .put(format!("{gateway}/__admin/sources/sp-connect"))
+        .put(format!("{gateway}/__admin/sources/custom-connect"))
         .header("authorization", "Bearer adm")
         .json(&serde_json::json!({
-            "connector": "amazon-sp-api",
+            "connector": "custom-connect",
             "origin": origin,
             "allow_anonymous": true,
             "settings": {
-                "account": "seller",
-                "store": "de",
-                "application_id": "amzn1.sp.solution.demo123",
+                "application_id": "app.demo123",
                 "draft": true
             }
         }))
@@ -1240,7 +1381,7 @@ async fn oauth_connect_amazon_sp_api_callback_seals_grant_and_serves_traffic() {
         .unwrap();
     assert_eq!(put.status(), 200);
 
-    // 2. Verify Amazon SP-API Login URI endpoint
+    // 2. Verify Connect Login URI endpoint
     let login = client
         .get(format!("{gateway}/credentials/connect/login"))
         .send()
@@ -1248,16 +1389,16 @@ async fn oauth_connect_amazon_sp_api_callback_seals_grant_and_serves_traffic() {
         .unwrap();
     assert_eq!(login.status(), 200);
 
-    // 3. Start OAuth Connect (pointing token_url at mock LWA for local test)
+    // 3. Start OAuth Connect
     let started = client
         .post(format!(
-            "{gateway}/__admin/sources/sp-connect/connect/start"
+            "{gateway}/__admin/sources/custom-connect/connect/start"
         ))
         .header("authorization", "Bearer adm")
         .json(&serde_json::json!({
-            "client_id": "amzn1.application-oa2-client.demo",
-            "client_secret": "lwa_secret_xyz",
-            "token_url": format!("{lwa_srv}/auth/o2/token")
+            "client_id": "oauth_client_demo",
+            "client_secret": "oauth_secret_xyz",
+            "token_url": format!("{token_srv}/auth/o2/token")
         }))
         .send()
         .await
@@ -1266,17 +1407,15 @@ async fn oauth_connect_amazon_sp_api_callback_seals_grant_and_serves_traffic() {
     let started_json: serde_json::Value = started.json().await.unwrap();
     let state_tok = started_json["state"].as_str().unwrap().to_owned();
     let auth_url = started_json["authorizeUrl"].as_str().unwrap();
-    assert!(
-        auth_url.starts_with("https://sellercentral-europe.amazon.com/apps/authorize/consent?")
-    );
-    assert!(auth_url.contains("application_id=amzn1.sp.solution.demo123"));
+    assert!(auth_url.starts_with("https://consent.vendor.example/apps/authorize/consent?"));
+    assert!(auth_url.contains("application_id=app.demo123"));
     assert!(auth_url.contains("version=beta"));
     assert!(!auth_url.contains("code_challenge"));
 
-    // 4. Complete callback with SP-API params (`spapi_oauth_code` + `selling_partner_id`)
+    // 4. Complete callback with custom params (`custom_oauth_code` + `account_id`)
     let cb = client
         .get(format!(
-            "{gateway}/credentials/connect/callback?state={state_tok}&spapi_oauth_code=AN_LWA_CODE&selling_partner_id=A3TESTSELLER"
+            "{gateway}/credentials/connect/callback?state={state_tok}&custom_oauth_code=CUSTOM_CODE&account_id=ACCT_TEST_1"
         ))
         .send()
         .await
@@ -1284,7 +1423,7 @@ async fn oauth_connect_amazon_sp_api_callback_seals_grant_and_serves_traffic() {
     assert_eq!(cb.status(), 200);
     let cb_json: serde_json::Value = cb.json().await.unwrap();
     assert_eq!(cb_json["connected"], true);
-    assert_eq!(cb_json["accountId"], "A3TESTSELLER");
+    assert_eq!(cb_json["accountId"], "ACCT_TEST_1");
     assert_eq!(cb_json["hasRefreshToken"], true);
     assert!(cb_json.get("access_token").is_none());
     assert!(cb_json.get("refresh_token").is_none());
@@ -1292,16 +1431,16 @@ async fn oauth_connect_amazon_sp_api_callback_seals_grant_and_serves_traffic() {
     // 5. Replaying single-use state fails
     let replay = client
         .get(format!(
-            "{gateway}/credentials/connect/callback?state={state_tok}&spapi_oauth_code=AN_LWA_CODE"
+            "{gateway}/credentials/connect/callback?state={state_tok}&custom_oauth_code=CUSTOM_CODE"
         ))
         .send()
         .await
         .unwrap();
     assert_eq!(replay.status(), 400);
 
-    // 6. Calling the source now works transparently using the newly sealed LWA token
+    // 6. Calling the source now works transparently using the newly sealed token
     let call = client
-        .get(format!("{gateway}/sp-connect/orders/v0/orders"))
+        .get(format!("{gateway}/custom-connect/orders/v0/orders"))
         .send()
         .await
         .unwrap();

@@ -1,6 +1,5 @@
 //! Registry combining official Rust connectors and declarative `.toml` connectors.
 
-pub mod amazon_sp_api;
 pub mod declarative;
 #[cfg(feature = "mcp")]
 pub mod mcp;
@@ -19,7 +18,6 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use tacive_sdk::{Connector, ConnectorManifest};
 
-use self::amazon_sp_api::AmazonSpApi;
 use self::declarative::DeclarativeConnector;
 #[cfg(feature = "mcp")]
 use self::mcp::McpConnector;
@@ -63,7 +61,6 @@ impl ConnectorRegistry {
                 .unwrap_or_else(|e| panic!("bundled connector `{slug}` failed to parse: {e}"));
             reg.register(Arc::new(conn));
         }
-        reg.register(Arc::new(AmazonSpApi));
         #[cfg(feature = "mcp")]
         reg.register(Arc::new(McpConnector));
         #[cfg(feature = "postgres")]

@@ -50,6 +50,11 @@ enum GovernorMsg {
         config: SourceLimitConfig,
         reply: oneshot::Sender<()>,
     },
+    SeedAdaptive {
+        effective_limit: u32,
+        safe_max: Option<u32>,
+        reply: oneshot::Sender<()>,
+    },
     Snapshot {
         reply: oneshot::Sender<GovernorSnapshot>,
     },
@@ -193,6 +198,34 @@ impl GovernorHandle {
         self.tx
             .send(GovernorMsg::Configure {
                 config,
+                reply: reply_tx,
+            })
+            .map_err(|_| {
+                HandlerError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "governor_unavailable",
+                    "source governor is stopped",
+                )
+            })?;
+        reply_rx.await.map_err(|_| {
+            HandlerError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "governor_unavailable",
+                "source governor dropped reply",
+            )
+        })
+    }
+
+    pub async fn seed_adaptive(
+        &self,
+        effective_limit: u32,
+        safe_max: Option<u32>,
+    ) -> Result<(), HandlerError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(GovernorMsg::SeedAdaptive {
+                effective_limit,
+                safe_max,
                 reply: reply_tx,
             })
             .map_err(|_| {
@@ -372,6 +405,14 @@ async fn run_governor(config: SourceLimitConfig, mut rx: mpsc::UnboundedReceiver
                         actor.deliver(wake, now);
                         let _ = reply.send(());
                     }
+                    GovernorMsg::SeedAdaptive {
+                        effective_limit,
+                        safe_max,
+                        reply,
+                    } => {
+                        actor.core.seed_adaptive(effective_limit, safe_max);
+                        let _ = reply.send(());
+                    }
                     GovernorMsg::Snapshot { reply } => {
                         let _ = reply.send(actor.core.snapshot(now));
                     }
@@ -395,4 +436,28 @@ pub fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tacive_sdk::AdaptiveConfig;
+
+    #[tokio::test]
+    async fn seed_adaptive_updates_snapshot_limits() {
+        let handle = GovernorHandle::spawn(SourceLimitConfig {
+            max_concurrent: 20,
+            adaptive: Some(AdaptiveConfig {
+                min_concurrent: 2,
+                start_concurrent: Some(2),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        handle.seed_adaptive(7, Some(12)).await.unwrap();
+        let snap = handle.snapshot().await.unwrap();
+        assert_eq!(snap.effective_limit, 7);
+        assert_eq!(snap.adaptive_safe_max, Some(12));
+    }
 }

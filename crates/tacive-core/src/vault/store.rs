@@ -11,6 +11,15 @@ use tokio::sync::RwLock;
 
 use super::sealer::SealedBlob;
 
+/// Guard representing an exclusive distributed lock acquired via [`VaultStore::acquire_lock`].
+///
+/// Implementations should release immediately on [`VaultLockGuard::release`] and
+/// fall back to releasing/rolling back on `Drop` if early-exited.
+#[async_trait]
+pub trait VaultLockGuard: Send + Sync {
+    async fn release(self: Box<Self>) -> anyhow::Result<()>;
+}
+
 /// Abstract encrypted-blob store behind [`Vault`](super::Vault).
 #[async_trait]
 pub trait VaultStore: Send + Sync + 'static {
@@ -18,6 +27,12 @@ pub trait VaultStore: Send + Sync + 'static {
     async fn put(&self, key: &str, blob: SealedBlob) -> anyhow::Result<()>;
     async fn delete(&self, key: &str) -> anyhow::Result<()>;
     async fn delete_prefix(&self, prefix: &str) -> anyhow::Result<()>;
+
+    /// Optionally acquire a cross-node exclusive lock for `key` (for example,
+    /// `pg_advisory_xact_lock` in PostgreSQL) during OAuth2 token refreshes.
+    async fn acquire_lock(&self, _key: &str) -> anyhow::Result<Option<Box<dyn VaultLockGuard>>> {
+        Ok(None)
+    }
 }
 
 /// Fast in-memory [`VaultStore`] for tests and ephemeral CLI runs.

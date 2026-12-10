@@ -70,25 +70,23 @@ max_concurrent = 20
 max_rpm = 1200
 
 # ---------------------------------------------------------------------------
-# 3. Official Rust Connector Example: Amazon Selling Partner API
+# 3. OAuth2 HTTP Source Example
 # ---------------------------------------------------------------------------
-[sources.spapi-eu]
-connector = "amazon-sp-api"
-api_keys_env = "SPAPI_CALLER_KEYS"
+[sources.oauth-api]
+handler = "http"
+origin = "https://api.example.com"
+api_keys_env = "API_CALLER_KEYS"
+auth = { type = "oauth2" }
 
-[sources.spapi-eu.settings]
-account = "seller"
-store = "de"
-application_id = "amzn1.sp.solution.example"
+[sources.oauth-api.oauth2]
+access_token_env = "OAUTH_ACCESS_TOKEN"
+# Or configure automatic OAuth2 refresh instead of a static access token:
+# token_url = "https://auth.example.com/oauth/token"
+# client_id_env = "OAUTH_CLIENT_ID"
+# client_secret_env = "OAUTH_CLIENT_SECRET"
+# refresh_token_env = "OAUTH_REFRESH_TOKEN"
 
-[sources.spapi-eu.oauth2]
-access_token_env = "SPAPI_ACCESS_TOKEN"
-# Or configure LWA automatic refresh instead of a static access token:
-# client_id_env = "SPAPI_CLIENT_ID"
-# client_secret_env = "SPAPI_CLIENT_SECRET"
-# refresh_token_env = "SPAPI_REFRESH_TOKEN"
-
-[sources.spapi-eu.limits]
+[sources.oauth-api.limits]
 max_concurrent = 5
 rpm_mode = "header"
 max_rpm = 60

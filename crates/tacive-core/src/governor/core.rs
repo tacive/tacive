@@ -128,6 +128,12 @@ impl GovernorCore {
         wake
     }
 
+    pub fn seed_adaptive(&mut self, effective_limit: u32, safe_max: Option<u32>) {
+        if let Some(adaptive) = self.adaptive.as_mut() {
+            adaptive.seed(effective_limit, safe_max);
+        }
+    }
+
     pub fn revoke_token(&mut self, jti: String, exp_sec: u64, now_ms: u64) {
         let now_sec = now_ms / 1000;
         self.prune_revoked(now_sec);

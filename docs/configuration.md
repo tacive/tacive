@@ -135,7 +135,7 @@ Every source requires either `connector = "<slug>"` or `handler = "http" | "post
 
 | Key | Description |
 |---|---|
-| `connector` | Slug of a built-in Rust connector (`amazon-sp-api`, `postgres`, `mysql`, `mcp`, `sidecar`) or bundled/declarative `.toml` connector (`stripe`, `github`, `openai`, `anthropic`, `slack`, `linear`, `notion`, `hubspot`, `shopify`, `twilio`, `discord`, `jira`, `cloudflare`, `resend`). |
+| `connector` | Slug of a built-in Rust connector (`postgres`, `mysql`, `mcp`, `sidecar`) or bundled/declarative `.toml` connector (`stripe`, `github`, `openai`, `anthropic`, `slack`, `linear`, `notion`, `hubspot`, `shopify`, `twilio`, `discord`, `jira`, `cloudflare`, `resend`). |
 | `handler` | Explicit handler kind (`http`, `postgres`, `mysql`, `mcp`, `sidecar`) when not using a connector. |
 | `origin` | Upstream HTTP base URL (required for plain `handler = "http"`; optional override when using a connector). |
 | `auth` | Outbound [`HttpOutboundAuth`](auth-and-policies.md) configuration for plain `handler = "http"` sources (`{ type = "bearer" }`, `{ type = "basic" }`, `{ type = "api_key", ... }`, `{ type = "oauth2", ... }`, `{ type = "aws_sigv4", ... }`). |
@@ -143,12 +143,12 @@ Every source requires either `connector = "<slug>"` or `handler = "http" | "post
 | `allow_anonymous` | Boolean (`false` default). When `false`, callers must satisfy API keys, `tc_at_` tokens, or a configured `auth_providers` entry. |
 | `api_keys` / `api_keys_env` | Accepted static caller keys (literal list or comma-separated env var), checked in constant time via `x-tacive-key` or `Authorization: Bearer`. |
 | `allowed_ips` / `blocked_ips` | CIDR allow/block lists (IPv4 and IPv6). Blocks override allows. |
-| `settings` | Handler- or connector-specific configuration table (`postgres`, `mysql`, `mcp`, `sidecar`, `amazon-sp-api`). |
+| `settings` | Handler- or connector-specific configuration table (`postgres`, `mysql`, `mcp`, `sidecar`). |
 
 ### Governor & Adaptive AIMD (`[sources.<id>.limits]`)
 
 ```toml
-[sources.spapi.limits]
+[sources.api.limits]
 max_concurrent = 20       # Hard ceiling (default: 5)
 max_queue_depth = 100     # FIFO wait queue bound (default: 100; 0 fails fast with 429)
 queue_timeout_ms = 30000  # Queue wait timeout -> 504 gateway_timeout (default: 30000)
@@ -157,7 +157,7 @@ rpm_mode = "header"       # "fixed" (default) | "header" (accepts RateHint from 
 max_rpm = 60
 rpm_burst = 10
 
-[sources.spapi.limits.adaptive]
+[sources.api.limits.adaptive]
 min_concurrent = 2
 start_concurrent = 5      # Optional slow-start initial concurrency (doubles up to max_concurrent)
 decrease_factor = 0.7     # Multiplicative backoff on 429 bursts (strictly 0 < x < 1)
