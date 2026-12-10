@@ -1,0 +1,8 @@
+{
+  "allowlist": [
+    "mmccall10",
+    "dependabot[bot]",
+    "renovate[bot]"
+  ],
+  "signed": []
+}

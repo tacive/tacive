@@ -48,3 +48,13 @@ TACIVE_TEST_MYSQL_URL="mysql://root:mysql@127.0.0.1:33306/tacive_test" \
   cargo test -p tacive-core --test vertical_slice -- --ignored
 docker compose -f docker-compose.test.yml down -v
 ```
+
+## Contributor License Agreement
+
+All external pull requests require signing our [Contributor License Agreement](CLA.md). You keep ownership of your copyright; the CLA simply grants the project and its maintainers the rights needed to distribute and sublicense contributions under Apache-2.0 and future releases.
+
+On your first pull request, the CLA check will ask you to comment:
+
+```text
+I have read the CLA Document and I hereby sign the CLA
+```
