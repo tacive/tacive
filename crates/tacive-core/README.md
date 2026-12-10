@@ -1,11 +1,18 @@
-<h1>
-  <img src="https://raw.githubusercontent.com/tacive/tacive/main/assets/brand/tacive-outlet-spark-light.svg?sanitize=true" alt="tacive" width="44" align="absmiddle" />
-  tacive-core
-</h1>
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/brand/tacive-outlet-spark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="../../assets/brand/tacive-outlet-spark-light.svg" />
+    <img src="https://raw.githubusercontent.com/tacive/tacive/main/assets/brand/tacive-outlet-spark-light.svg" alt="tacive-core" width="72" />
+  </picture>
 
-[![crates.io](https://img.shields.io/crates/v/tacive-core.svg)](https://crates.io/crates/tacive-core)
-[![docs.rs](https://img.shields.io/docsrs/tacive-core)](https://docs.rs/tacive-core)
-[![License](https://img.shields.io/crates/l/tacive-core.svg)](https://github.com/tacive/tacive/blob/main/LICENSE)
+  <h1>tacive-core</h1>
+
+  <p>
+    <a href="https://crates.io/crates/tacive-core"><img src="https://img.shields.io/crates/v/tacive-core.svg" alt="crates.io" /></a>
+    <a href="https://docs.rs/tacive-core"><img src="https://img.shields.io/docsrs/tacive-core" alt="docs.rs" /></a>
+    <a href="https://github.com/tacive/tacive/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
+  </p>
+</div>
 
 The embeddable runtime behind [tacive](https://github.com/tacive/tacive), a governed source gateway and MCP server that lets AI agents reach databases, APIs, and internal tools without holding raw credentials.
 

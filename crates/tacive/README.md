@@ -1,12 +1,17 @@
-<h1>
-  <img src="https://raw.githubusercontent.com/tacive/tacive/main/assets/brand/tacive-outlet-spark-light.svg?sanitize=true" alt="tacive" width="44" align="absmiddle" />
-  tacive
-</h1>
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/brand/tacive-lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="../../assets/brand/tacive-lockup-light.svg" />
+    <img src="https://raw.githubusercontent.com/tacive/tacive/main/assets/brand/tacive-lockup-light.svg" alt="tacive" width="240" />
+  </picture>
 
-**Connect AI agents securely and safely to databases, APIs, and internal tools.**
+  <p><strong>Connect AI agents securely and safely to databases, APIs, and internal tools.</strong></p>
 
-[![crates.io](https://img.shields.io/crates/v/tacive.svg)](https://crates.io/crates/tacive)
-[![License](https://img.shields.io/crates/l/tacive.svg)](https://github.com/tacive/tacive/blob/main/LICENSE)
+  <p>
+    <a href="https://crates.io/crates/tacive"><img src="https://img.shields.io/crates/v/tacive.svg" alt="crates.io" /></a>
+    <a href="https://github.com/tacive/tacive/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
+  </p>
+</div>
 
 `tacive` is the CLI and standalone runtime for the tacive governed source gateway. Put it in front of your Postgres/MySQL databases, REST/GraphQL APIs, and upstream MCP servers so agents never hold raw credentials or unrestricted network access.
 
