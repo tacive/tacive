@@ -4,7 +4,7 @@
 //! explain Mini-IAM policies (`tacive explain`), pin MCP tools (`tacive mcp pin`),
 //! generate workspace agent instructions (`tacive agents`),
 //! validate configs (`tacive check`), generate keys (`tacive keygen`), mint `tc_at_`
-//! tokens (`tacive token`), or inspect connectors (`tacive connectors`).
+//! tokens (`tacive token`), self-update (`tacive update`), or inspect connectors (`tacive connectors`).
 
 mod admin_client;
 mod agents;
@@ -16,6 +16,7 @@ mod prompt;
 mod term;
 #[cfg(feature = "tui")]
 mod top;
+mod update;
 mod wizard;
 
 use std::net::SocketAddr;
@@ -43,6 +44,7 @@ use mcp_cmd::{McpCommand, run_mcp};
 use prompt::SelectOption;
 #[cfg(feature = "tui")]
 use top::{TopArgs, run_top};
+use update::{UpdateArgs, run_update};
 use wizard::{AddArgs, generate_ed25519_pair, run_add, run_add_preselected};
 
 const CLI_AFTER_LONG_HELP: &str = "\
@@ -117,6 +119,8 @@ enum Command {
     },
     /// Generate, sync, or verify workspace agent instructions (AGENTS.md, CLAUDE.md, Copilot).
     Agents(AgentsArgs),
+    /// Self-update the tacive CLI binary from GitHub Releases.
+    Update(UpdateArgs),
     /// Generate Ed25519 token signing keys or an AES-256-GCM Vault master key.
     Keygen {
         /// Generate a 32-byte AES-256-GCM master key (for `TACIVE_CREDENTIALS_KEY`) instead of an Ed25519 pair.
@@ -361,6 +365,12 @@ async fn run_command_palette() -> anyhow::Result<()> {
             detail: Some("Update AGENTS.md, CLAUDE.md, or Copilot instructions".to_owned()),
         },
         SelectOption {
+            value: "update".to_owned(),
+            label: "Update tacive CLI binary".to_owned(),
+            badge: Some("release".to_owned()),
+            detail: Some("Check or install the latest verified GitHub Release".to_owned()),
+        },
+        SelectOption {
             value: "token mint".to_owned(),
             label: "Mint a signed tc_at_ caller token".to_owned(),
             badge: Some("auth".to_owned()),
@@ -421,6 +431,7 @@ async fn run_command_palette() -> anyhow::Result<()> {
             .await
         }
         "agents" => run_cli(Command::Agents(AgentsArgs::default_for_cli())).await,
+        "update" => run_cli(Command::Update(UpdateArgs::default_for_cli())).await,
         "token mint" => {
             run_cli(Command::Token {
                 action: TokenCommand::Mint {
@@ -465,6 +476,7 @@ async fn run_cli(cmd: Command) -> anyhow::Result<()> {
     match cmd {
         Command::Init(args) => run_init(args),
         Command::Agents(args) => run_agents(args),
+        Command::Update(args) => run_update(args).await,
         Command::Serve {
             config,
             listen,

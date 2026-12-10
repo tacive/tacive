@@ -18,9 +18,16 @@
 
 - `crates/tacive-sdk`: Public plugin traits (`Handler`, `RequestCtx`, `SlotGuard`, `Connector`, `HttpHooks`, `AuthVerifier`, `ResponseCache`, `CapacityCoordinator`, `LogBatchExporter`).
 - `crates/tacive-core`: Non-bypassable Axum envelope (`Resolve` -> `AuthZ` -> `AccessLog`), Tokio `Governor` + AIMD adaptive concurrency, Mini-IAM policy engine, OIDC/Cloudflare Access auth providers, response cache, capacity groups, AES-256-GCM Vault + OAuth2 PKCE Connect, Live WebSocket metrics, and built-in `http`, `postgres`, `mysql`, `mcp`, and `sidecar` handlers.
-- `crates/tacive`: CLI binary (`tacive init`, `tacive serve`, `tacive mcp serve`, `tacive top`, `tacive add`, `tacive connect`, `tacive explain`, `tacive mcp pin`, `tacive agents`, `tacive check`, `tacive keygen`, `tacive token`, `tacive connectors`).
+- `crates/tacive`: CLI binary (`tacive init`, `tacive serve`, `tacive mcp serve`, `tacive top`, `tacive add`, `tacive connect`, `tacive explain`, `tacive mcp pin`, `tacive agents`, `tacive update`, `tacive check`, `tacive keygen`, `tacive token`, `tacive connectors`).
 
 ## Fast Start (Single Command)
+
+Install `tacive` on macOS or Linux:
+
+```bash
+curl -fsSL https://tacive.com/install.sh | sh
+# Or via Cargo: cargo binstall tacive  |  cargo install tacive
+```
 
 From an empty workspace (or `tacive/`):
 

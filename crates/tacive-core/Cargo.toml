@@ -18,6 +18,7 @@ postgres = ["sql", "dep:tokio-postgres", "dep:deadpool-postgres", "dep:postgres-
 mysql = ["sql", "dep:mysql_async", "dep:openssl"]
 mcp = []
 sidecar = ["sql", "mcp"]
+vendored-tls = ["openssl?/vendored"]
 full = ["postgres", "mysql", "mcp", "sidecar"]
 
 [dependencies]

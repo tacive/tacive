@@ -13,10 +13,17 @@
 ## Install
 
 ```bash
+# macOS & Linux (prebuilt static/signed release binary + SHA-256 verification)
+curl -fsSL https://tacive.com/install.sh | sh
+
+# Fast prebuilt binary via cargo-binstall (from GitHub Releases)
+cargo binstall tacive
+
+# Or compile from crates.io (requires Rust 1.95 or newer)
 cargo install tacive
 ```
 
-Requires Rust 1.95 or newer. Prebuilt binaries and a one-line installer are coming soon.
+Prebuilt binaries and `SHA256SUMS.txt` are also attached to each [GitHub Release](https://github.com/tacive/tacive/releases). Upgrade anytime with `tacive update`.
 
 ## Quick start
 
@@ -56,6 +63,7 @@ Use it from any MCP client via `mcp.json`:
 | `tacive check` | Validate a config file |
 | `tacive explain` | Explain why a policy allows or denies a request |
 | `tacive agents` | Generate, sync, or check `AGENTS.md`, `CLAUDE.md`, and Copilot instructions |
+| `tacive update` | Self-update the `tacive` binary from GitHub Releases |
 | `tacive connect` | Run an OAuth2 connect flow and seal tokens in the Vault |
 | `tacive keygen` / `tacive token mint` | Generate signing keys and mint scoped `tc_at_` access tokens |
 | `tacive connectors` | List built-in and bundled connectors |

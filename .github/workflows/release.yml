@@ -1,0 +1,189 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify Tag & Workspace
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Install native TLS dev dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+      - name: Verify release tag matches workspace crate versions
+        id: meta
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          if [ "${TAG}" = "${VERSION}" ]; then
+            echo "::error::Release tag '${TAG}' must start with 'v' (e.g. v0.1.0)"
+            exit 1
+          fi
+          python3 - "${VERSION}" <<'PY'
+          import json, subprocess, sys
+          expected = sys.argv[1]
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"], text=True))
+          mismatches = []
+          for pkg in meta["packages"]:
+              if pkg["version"] != expected:
+                  mismatches.append(f"{pkg['name']}={pkg['version']}")
+          if mismatches:
+              print(f"::error::Release version {expected} does not match workspace crates: {', '.join(mismatches)}")
+              sys.exit(1)
+          print(f"Verified workspace crates match version {expected}")
+          PY
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+      - name: Rustfmt
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test workspace
+        run: cargo test --locked --workspace
+      - name: Dry-run cargo publish
+        run: cargo publish --workspace --dry-run --locked
+
+  build-binaries:
+    name: Build (${{ matrix.target }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            musl: false
+          - os: macos-15
+            target: x86_64-apple-darwin
+            musl: false
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            musl: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            musl: true
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            musl: false
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            musl: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          if [ "${{ matrix.musl }}" = "true" ]; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential perl musl-tools
+          else
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential perl
+          fi
+      - name: Configure musl compiler environment
+        if: matrix.musl
+        run: |
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+            echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> "${GITHUB_ENV}"
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc" >> "${GITHUB_ENV}"
+          elif [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
+            echo "CC_aarch64_unknown_linux_musl=musl-gcc" >> "${GITHUB_ENV}"
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc" >> "${GITHUB_ENV}"
+          fi
+      - name: Build release binary
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --release --locked \
+            -p tacive --bin tacive \
+            --features vendored-tls \
+            --target "${{ matrix.target }}"
+      - name: Package release archive
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p dist
+          ARCHIVE="tacive-${TAG}-${TARGET}.tar.gz"
+          tar -C "target/${TARGET}/release" -czf "dist/${ARCHIVE}" tacive
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          else
+            (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  upload-release-assets:
+    name: Upload Release Assets
+    needs: [verify, build-binaries]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum tacive-*.tar.gz | LC_ALL=C sort -k 2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Attest build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: 'dist/tacive-*.tar.gz'
+      - name: Attach assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: gh release upload "${TAG}" dist/*.tar.gz dist/SHA256SUMS.txt --clobber
+
+  publish-crates:
+    name: Publish to crates.io
+    needs: [verify]
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install native TLS dev dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+      - name: Publish workspace crates
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "::error::CARGO_REGISTRY_TOKEN secret is not set in repository settings"
+            exit 1
+          fi
+          cargo publish --workspace --locked

@@ -21,6 +21,7 @@ Run from `tacive/` (or using the compiled `tacive` binary directly). All command
 | `tacive mcp pin [<source>] [--read-only-only]` | Probe a live MCP source via `preflight`, choose tools interactively with an inline multi-select checklist, and print `pin_mode = "strict"` `pinned_tools` TOML. |
 | `tacive check [--config tacive.toml] [--json]` | Validate TOML syntax, connectors, policies, sidecars, and limits without binding a socket. |
 | `tacive agents [--config tacive.toml] [--write] [--target agents\|claude\|copilot\|all] [--out PATH] [--print] [--check]` | Generate, sync, or verify a secret-safe managed instruction block in `AGENTS.md`, `CLAUDE.md`, or `.github/copilot-instructions.md` tailored to `tacive.toml`. |
+| `tacive update [--check] [--version <vX.Y.Z>] [--force] [--json]` | Self-update the `tacive` binary from verified GitHub Releases (`SHA256SUMS.txt`). |
 | `tacive keygen [--credentials-key] [--kid k1] [--json]` | Interactive Ed25519 vs AES-256-GCM key generator when called with no flags on a TTY, or one-shot CLI generation. |
 | `tacive token mint [--source <ID>] [--private-key <B64URL>] [flags]` | Guided interactive token minting (source picker + masked key input + lifetime selector) when flags are omitted on a TTY, or one-shot CLI signing. |
 | `tacive connectors [--dir ./connectors] [-i/--interactive] [--json]` | Print all built-in + 14 embedded connectors, or pass `-i` to browse details interactively and launch `tacive add`. |

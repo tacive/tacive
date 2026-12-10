@@ -22,6 +22,7 @@ postgres = ["tacive-core/postgres"]
 mysql = ["tacive-core/mysql"]
 mcp = ["tacive-core/mcp"]
 sidecar = ["tacive-core/sidecar"]
+vendored-tls = ["tacive-core/vendored-tls"]
 full = ["tui", "tacive-core/full"]
 
 [dependencies]
@@ -44,3 +45,8 @@ tokio.workspace = true
 tokio-tungstenite = { workspace = true, optional = true }
 toml.workspace = true
 uuid.workspace = true
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
