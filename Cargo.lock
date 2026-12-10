@@ -2469,7 +2469,7 @@ dependencies = [
 
 [[package]]
 name = "tacive"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -2494,7 +2494,7 @@ dependencies = [
 
 [[package]]
 name = "tacive-core"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2529,7 +2529,7 @@ dependencies = [
 
 [[package]]
 name = "tacive-sdk"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "axum",
