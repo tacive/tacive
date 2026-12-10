@@ -146,6 +146,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@v5
       - uses: actions/download-artifact@v7
         with:
           pattern: dist-*
@@ -164,6 +165,7 @@ jobs:
       - name: Create or publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.verify.outputs.tag }}
         run: |
           if gh release view "${TAG}" >/dev/null 2>&1; then
