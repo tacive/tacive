@@ -1,26 +1,41 @@
-<h1>
-  <img src="./assets/brand/tacive-outlet-spark-light.svg" alt="tacive" width="44" align="absmiddle" />
-  tacive
-</h1>
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/brand/tacive-lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/brand/tacive-lockup-light.svg" />
+    <img src="./assets/brand/tacive-lockup-light.svg" alt="tacive" width="260" />
+  </picture>
 
-**Connect AI agents securely and safely to databases, APIs, and internal tools.**
+  <p><strong>Connect AI agents securely and safely to databases, APIs, and internal tools.</strong></p>
+
+  <p>
+    <a href="https://github.com/tacive/tacive/actions/workflows/ci.yml"><img src="https://github.com/tacive/tacive/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="https://crates.io/crates/tacive"><img src="https://img.shields.io/crates/v/tacive.svg" alt="crates.io" /></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
+    <a href="./Cargo.toml"><img src="https://img.shields.io/badge/rust-1.95%2B-orange.svg" alt="Rust 1.95+" /></a>
+  </p>
+
+  <p>
+    <a href="#fast-start">Fast Start</a> ·
+    <a href="#connecting-agents-via-mcp">MCP Setup</a> ·
+    <a href="#workspace-crates">Crates</a> ·
+    <a href="#documentation">Docs</a> ·
+    <a href="./SECURITY.md">Security</a> ·
+    <a href="./CONTRIBUTING.md">Contributing</a>
+  </p>
+</div>
 
 `tacive` is a governed source runtime and MCP gateway in Rust. Instead of handing agents raw database passwords, API keys, or unrestricted network access, you put `tacive` in front of your Postgres/MySQL databases, REST/GraphQL APIs, and upstream MCP servers.
 
-## Why `tacive`?
+## Why tacive?
 
 - **Zero credential exposure:** Agents never see database passwords, API keys, or OAuth2 refresh tokens. Secrets stay sealed in an AES-256-GCM Vault and are injected only at the edge (caller `Authorization` headers are always stripped).
 - **Read-only & least-privilege guardrails:** SQL AST inspection (`sqlparser`) + database `READ ONLY` transactions block writes and mutating CTEs before a connection is touched; Mini-IAM policies enforce per-route, per-table, and per-tool rules; MCP schema pinning (`tofu` / `strict`) blocks tool rug-pulls.
 - **Runaway-loop & rate-limit protection:** Per-source FIFO concurrency Governors with AIMD adaptive throttling and shared org capacity groups prevent agent loops from causing `429` storms or exhausting DB pools.
 - **One interface for agents & apps:** Exposes all configured databases, APIs, and MCP servers through a single governed MCP server (`POST /mcp` or `tacive mcp serve` over stdio) and HTTP gateway, with rotating JSONL audit logs and a live `tacive top` terminal UI.
 
-## Crates
+## Fast Start
 
-- `crates/tacive-sdk`: Public plugin traits (`Handler`, `RequestCtx`, `SlotGuard`, `Connector`, `HttpHooks`, `AuthVerifier`, `ResponseCache`, `CapacityCoordinator`, `LogBatchExporter`).
-- `crates/tacive-core`: Non-bypassable Axum envelope (`Resolve` -> `AuthZ` -> `AccessLog`), Tokio `Governor` + AIMD adaptive concurrency, Mini-IAM policy engine, OIDC/Cloudflare Access auth providers, response cache, capacity groups, AES-256-GCM Vault + OAuth2 PKCE Connect, Live WebSocket metrics, and built-in `http`, `postgres`, `mysql`, `mcp`, and `sidecar` handlers.
-- `crates/tacive`: CLI binary (`tacive init`, `tacive serve`, `tacive mcp serve`, `tacive top`, `tacive add`, `tacive connect`, `tacive explain`, `tacive mcp pin`, `tacive agents`, `tacive update`, `tacive check`, `tacive keygen`, `tacive token`, `tacive connectors`).
-
-## Fast Start (Single Command)
+### Install
 
 Install `tacive` on macOS or Linux:
 
@@ -28,6 +43,8 @@ Install `tacive` on macOS or Linux:
 curl -fsSL https://tacive.com/install.sh | sh
 # Or via Cargo: cargo binstall tacive  |  cargo install tacive
 ```
+
+### Initialize & Run
 
 From an empty workspace (or `tacive/`):
 
@@ -45,7 +62,10 @@ tacive serve       # HTTP gateway + Streamable HTTP POST /mcp + `tacive top`
 tacive mcp serve   # auto-attaches to `tacive serve` if running, else runs in-process
 ```
 
-Or run via Cargo directly from `tacive/`:
+<details>
+<summary><strong>Run from source with Cargo &amp; try the playground</strong></summary>
+
+Run directly from `tacive/`:
 
 ```bash
 # 1. List built-in + 14 embedded bundled connectors (openai, anthropic, stripe, github, slack, linear, shopify, ...)
@@ -83,9 +103,11 @@ curl -H "Authorization: Bearer dev-admin-token" http://127.0.0.1:8080/__admin/so
 curl -H "Authorization: Bearer dev-admin-token" http://127.0.0.1:8080/__admin/connectors
 ```
 
-## Connecting Agents via MCP (`POST /mcp` & `tacive mcp serve`)
+</details>
 
-`tacive` exposes one shared, capability-gated MCP server (`list_sources`, `get_source_policy`, `source_read_request`, `source_request`, `source_schema`, `source_count_rows`, `source_query`, `source_list_tools`, `source_call_read_tool`, `source_call_tool`, plus admin tools) with dynamic `tools/list` filtering:
+## Connecting Agents via MCP
+
+`tacive` exposes one shared, capability-gated MCP server (`list_sources`, `get_source_policy`, `source_read_request`, `source_request`, `source_schema`, `source_count_rows`, `source_query`, `source_list_tools`, `source_call_read_tool`, `source_call_tool`, plus admin tools) via `POST /mcp` and `tacive mcp serve` with dynamic `tools/list` filtering:
 
 - **Self-hosted / HTTP harnesses (default):** `tacive serve` exposes Streamable HTTP at `POST /mcp` by default (`https://tacive.yourdomain.com/mcp` with `Authorization: Bearer <token>`). Disable it anytime with `tacive serve --no-mcp` or `[mcp] enabled = false`.
 - **Local stdio harnesses (`mcp.json`):** one command works either alongside `tacive serve` OR standalone with zero daemon:
@@ -101,7 +123,9 @@ curl -H "Authorization: Bearer dev-admin-token" http://127.0.0.1:8080/__admin/co
 - **Auto-detect (default):** `tacive mcp serve` probes `TACIVE_URL/healthz` (`250ms` timeout). If `tacive serve` is running (locally or via `TACIVE_URL`), it bridges over HTTP using `TACIVE_MCP_TOKEN`/`TACIVE_ADMIN_TOKEN`; otherwise it runs in-process straight from `tacive.toml` (`StderrAccessLogSink` keeps `stdout` pure JSON-RPC). Pass `--url` to require HTTP or `--standalone` to force in-process.
 - **Workspace agent instructions:** Run `tacive agents --write` (or `tacive agents --target all`) to generate or update a secret-safe `tacive` instruction block in `AGENTS.md`, `CLAUDE.md`, or `.github/copilot-instructions.md`, and `tacive agents --check` to verify it stays in sync with `tacive.toml`.
 
-## Generating Keys & Minting `tc_at_` Tokens
+## Keys & Access Tokens
+
+Generate signing keys and mint short-lived, source-scoped `tc_at_` tokens:
 
 ```bash
 # Generate an Ed25519 signing pair (or pass --credentials-key for Vault AES-256-GCM)
@@ -114,6 +138,14 @@ cargo run -- token mint \
   --subject "agent:demo" \
   --read-only
 ```
+
+## Workspace Crates
+
+| Crate | Role | Highlights |
+|---|---|---|
+| [`crates/tacive`](crates/tacive) | CLI binary | `tacive init`, `tacive serve`, `tacive mcp serve`, `tacive top`, `tacive add`, `tacive connect`, `tacive explain`, `tacive mcp pin`, `tacive agents`, `tacive update`, `tacive check`, `tacive keygen`, `tacive token`, `tacive connectors` |
+| [`crates/tacive-core`](crates/tacive-core) | Runtime & gateway | Non-bypassable Axum envelope (`Resolve` -> `AuthZ` -> `AccessLog`), Tokio `Governor` + AIMD adaptive concurrency, Mini-IAM policy engine, OIDC/Cloudflare Access auth providers, response cache, capacity groups, AES-256-GCM Vault + OAuth2 PKCE Connect, Live WebSocket metrics, and built-in `http`, `postgres`, `mysql`, `mcp`, and `sidecar` handlers |
+| [`crates/tacive-sdk`](crates/tacive-sdk) | Public plugin traits | `Handler`, `RequestCtx`, `SlotGuard`, `Connector`, `HttpHooks`, `AuthVerifier`, `ResponseCache`, `CapacityCoordinator`, `LogBatchExporter` |
 
 ## Tests & Lean Builds
 
@@ -137,3 +169,7 @@ cargo build -p tacive --no-default-features
 | [Connectors & Sidecars](docs/connectors-and-sidecars.md) | Declarative `.toml` templates, Rust `tacive-sdk` traits, and registered HTTP/Unix-socket sidecars (`http`, `sql`/JDBC, `mcp`) |
 | [Admin API, Logging & Telemetry](docs/admin-and-observability.md) | `/healthz`, `/__admin/*` endpoints, rotating JSONL batch logging, and WebSocket live metrics |
 | [Deployment & Self-Hosting](docs/deployment.md) | Reverse proxies (Caddy, NGINX, Tailscale), Docker builds, `systemd`, and `/__admin/*` isolation |
+
+## License & Contributing
+
+Licensed under the [Apache License, Version 2.0](LICENSE). See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and [SECURITY.md](SECURITY.md) for security reporting.

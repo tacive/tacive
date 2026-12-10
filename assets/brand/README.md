@@ -16,6 +16,8 @@ Pixel-perfect SVG brand system for **tacive** (`shape-rendering="crispEdges"`).
 | `tacive-favicon.svg` | Square `#0D1117` rounded app icon / browser favicon. |
 | `tacive-sprites.svg` | Composable animation SVG with toggleable layers (`#frame-idle`, `#frame-blink`, `#frame-active`, `#frame-tripped`, `#bolt`, `#bolt-outline`, `#bolt-tripped`). |
 | `tacive-plug.svg` | Standalone faceless 16-bit pixel plug sprite for website marketing animations. |
+| `tacive-github-avatar.png` | Square `1024×1024` full-bleed `#0D1117` PNG for GitHub organization / profile avatars. |
+| `tacive-github-social-preview.png` | `1280×640` `#0D1117` PNG for GitHub repository social preview (Open Graph). |
 
 ## Color Tokens
 
