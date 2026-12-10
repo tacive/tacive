@@ -10,7 +10,7 @@ auth_prefix = "Bot "
 retry_max = 3
 
 [default_headers]
-user-agent = "DiscordBot (https://tacive.dev, 0.1)"
+user-agent = "DiscordBot (https://tacive.com, 0.1)"
 
 [[fields]]
 name = "token"

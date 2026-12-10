@@ -11,7 +11,7 @@
 Please report security vulnerabilities **privately** rather than opening a public GitHub issue:
 
 1. Open a private **GitHub Security Advisory** in this repository (`Security` -> `Report a vulnerability`), or
-2. Email **security@tacive.dev** with a minimal reproduction, affected version, and impact summary.
+2. Email **security@tacive.com** with a minimal reproduction, affected version, and impact summary.
 
 We aim to acknowledge reports within **48 hours** and coordinate a fix before public disclosure.
 
