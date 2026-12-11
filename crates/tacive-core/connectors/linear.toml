@@ -14,3 +14,9 @@ label = "Linear API key"
 kind = "secret"
 required = true
 placeholder = "lin_api_..."
+
+[oauth]
+authorize_url = "https://linear.app/oauth/authorize"
+token_url = "https://api.linear.app/oauth/token"
+scopes = "read,write"
+pkce = true

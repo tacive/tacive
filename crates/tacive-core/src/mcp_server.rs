@@ -647,7 +647,7 @@ async fn handle_tools_call(
                     None
                 },
                 total_ms: started.elapsed().as_millis() as u64,
-                attrs: mcp_attrs(Some(name)),
+                attrs: mcp_attrs_for_caller(&caller.identity, Some(name)),
             },
         );
     }
@@ -1482,7 +1482,7 @@ async fn invoke_source_request(
                 token_id: caller.identity.token_id.clone(),
                 error: Some(Cow::Borrowed(err.code)),
                 total_ms: started.elapsed().as_millis() as u64,
-                attrs: mcp_attrs(mcp_tool_name),
+                attrs: mcp_attrs_for_caller(&caller.identity, mcp_tool_name),
             },
         );
         return (
@@ -1520,7 +1520,7 @@ async fn invoke_source_request(
                             token_id: caller.identity.token_id.clone(),
                             error: Some(Cow::Borrowed(err.code)),
                             total_ms: started.elapsed().as_millis() as u64,
-                            attrs: mcp_attrs(mcp_tool_name),
+                            attrs: mcp_attrs_for_caller(&caller.identity, mcp_tool_name),
                         },
                     );
                     return (
@@ -1553,7 +1553,7 @@ async fn invoke_source_request(
                 token_id: caller.identity.token_id.clone(),
                 error: Some(Cow::Borrowed("read_only_token")),
                 total_ms: started.elapsed().as_millis() as u64,
-                attrs: mcp_attrs(mcp_tool_name),
+                attrs: mcp_attrs_for_caller(&caller.identity, mcp_tool_name),
             },
         );
         return (
@@ -1603,7 +1603,7 @@ async fn invoke_source_request(
         started,
         true,
         &[],
-        Some(mcp_attrs(mcp_tool_name)),
+        Some(mcp_attrs_for_caller(&caller.identity, mcp_tool_name)),
     )
     .await;
 
@@ -1653,12 +1653,16 @@ async fn invoke_source_request(
     )
 }
 
-fn mcp_attrs(tool_name: Option<&str>) -> serde_json::Map<String, Value> {
+fn mcp_attrs_for_caller(
+    identity: &CallerIdentity,
+    tool_name: Option<&str>,
+) -> serde_json::Map<String, Value> {
     let mut m = serde_json::Map::new();
     m.insert("via".to_owned(), Value::String("mcp".to_owned()));
     if let Some(tool) = tool_name {
         m.insert("mcpCallerTool".to_owned(), Value::String(tool.to_owned()));
     }
+    crate::envelope::attach_caller_session_attr(identity, &mut m);
     m
 }
 

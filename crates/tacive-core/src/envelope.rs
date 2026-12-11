@@ -143,6 +143,8 @@ pub async fn handle_envelope(State(state): State<Arc<AppState>>, req: Request<Bo
             Err(err) => Some(err),
         };
         if let Some(err) = revoked_err {
+            let mut attrs = serde_json::Map::new();
+            attach_caller_session_attr(&caller, &mut attrs);
             emit_access_log(
                 &state,
                 AccessLogEntry {
@@ -156,7 +158,7 @@ pub async fn handle_envelope(State(state): State<Arc<AppState>>, req: Request<Bo
                     token_id: caller.token_id,
                     error: Some(Cow::Borrowed(err.code)),
                     total_ms: started.elapsed().as_millis() as u64,
-                    attrs: serde_json::Map::new(),
+                    attrs,
                 },
             );
             return err.into_response();
@@ -218,6 +220,8 @@ pub(crate) async fn dispatch_to_source(
             "invalid_uri",
             "malformed request URI",
         );
+        let mut attrs = extra_log_attrs.unwrap_or_default();
+        attach_caller_session_attr(&caller, &mut attrs);
         emit_access_log(
             state,
             AccessLogEntry {
@@ -231,14 +235,16 @@ pub(crate) async fn dispatch_to_source(
                 token_id: caller.token_id,
                 error: Some(Cow::Borrowed(err.code)),
                 total_ms: started.elapsed().as_millis() as u64,
-                attrs: extra_log_attrs.unwrap_or_default(),
+                attrs,
             },
         );
         return err.into_response();
     };
     *req.uri_mut() = rewritten;
 
-    let log_attrs = Arc::new(Mutex::new(extra_log_attrs.unwrap_or_default()));
+    let mut initial_attrs = extra_log_attrs.unwrap_or_default();
+    attach_caller_session_attr(&caller, &mut initial_attrs);
+    let log_attrs = Arc::new(Mutex::new(initial_attrs));
     let runtime = source.runtime_for_request(caller.clone(), Arc::clone(&log_attrs));
     let ctx = RequestCtx::new(
         source_id.clone(),
@@ -276,6 +282,25 @@ pub(crate) async fn dispatch_to_source(
     );
 
     response
+}
+
+pub(crate) fn attach_caller_session_attr(
+    caller: &CallerIdentity,
+    attrs: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    if attrs.contains_key("session") || attrs.contains_key("sessionId") {
+        return;
+    }
+    if let Some(session_id) = caller
+        .claims
+        .get("ses")
+        .or_else(|| caller.claims.get("session"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        attrs.insert("session".to_owned(), serde_json::Value::String(session_id.to_owned()));
+    }
 }
 
 /// Mask sensitive query parameter values before persisting or streaming access logs.

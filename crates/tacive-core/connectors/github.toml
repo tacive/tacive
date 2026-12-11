@@ -17,3 +17,9 @@ label = "Fine-grained personal access token"
 kind = "secret"
 required = true
 placeholder = "github_pat_..."
+
+[oauth]
+authorize_url = "https://github.com/login/oauth/authorize"
+token_url = "https://github.com/login/oauth/access_token"
+scopes = "repo read:user"
+pkce = true

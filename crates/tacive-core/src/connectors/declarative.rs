@@ -118,35 +118,50 @@ impl Connector for DeclarativeConnector {
         let origin = interpolate_template(&self.spec.origin, inputs, "origin")?;
         crate::net_guard::validate_outbound_url(&origin, false, false)
             .map_err(ValidationError::new)?;
-        let outbound_auth = match self.spec.auth_method {
-            DeclarativeAuthMethod::None => HttpOutboundAuth::None,
-            DeclarativeAuthMethod::BearerStatic => HttpOutboundAuth::Bearer {
-                header: self.spec.auth_header.clone(),
-                prefix: self.spec.auth_prefix.clone(),
-            },
-            DeclarativeAuthMethod::ApiKey => HttpOutboundAuth::ApiKey {
-                header: self.spec.auth_header.clone(),
-                prefix: self.spec.auth_prefix.clone(),
-                query_param: self.spec.auth_query_param.clone(),
-            },
-            DeclarativeAuthMethod::Basic => HttpOutboundAuth::Basic,
-            DeclarativeAuthMethod::OAuth2 => HttpOutboundAuth::OAuth2 {
-                header: self.spec.auth_header.clone(),
-                prefix: self.spec.auth_prefix.clone(),
-            },
-            DeclarativeAuthMethod::AwsSigV4 => {
-                let region_tpl = self.spec.aws_region.as_deref().ok_or_else(|| {
-                    ValidationError::new("aws_sigv4 connector requires `aws_region`")
-                })?;
-                let service_tpl = self.spec.aws_service.as_deref().ok_or_else(|| {
-                    ValidationError::new("aws_sigv4 connector requires `aws_service`")
-                })?;
-                let region = interpolate_template(region_tpl, inputs, "aws_region")?;
-                let service = interpolate_template(service_tpl, inputs, "aws_service")?;
-                HttpOutboundAuth::AwsSigV4 {
-                    region,
-                    service,
-                    unsigned_payload: self.spec.aws_unsigned_payload,
+        let use_oauth2 = self.spec.oauth.is_some()
+            && inputs.get("auth_mode").and_then(|v| v.as_str()) == Some("oauth2");
+
+        let outbound_auth = if use_oauth2 {
+            HttpOutboundAuth::OAuth2 {
+                header: self
+                    .spec
+                    .oauth
+                    .as_ref()
+                    .and_then(|o| o.access_token_header.clone())
+                    .or_else(|| self.spec.auth_header.clone()),
+                prefix: None,
+            }
+        } else {
+            match self.spec.auth_method {
+                DeclarativeAuthMethod::None => HttpOutboundAuth::None,
+                DeclarativeAuthMethod::BearerStatic => HttpOutboundAuth::Bearer {
+                    header: self.spec.auth_header.clone(),
+                    prefix: self.spec.auth_prefix.clone(),
+                },
+                DeclarativeAuthMethod::ApiKey => HttpOutboundAuth::ApiKey {
+                    header: self.spec.auth_header.clone(),
+                    prefix: self.spec.auth_prefix.clone(),
+                    query_param: self.spec.auth_query_param.clone(),
+                },
+                DeclarativeAuthMethod::Basic => HttpOutboundAuth::Basic,
+                DeclarativeAuthMethod::OAuth2 => HttpOutboundAuth::OAuth2 {
+                    header: self.spec.auth_header.clone(),
+                    prefix: self.spec.auth_prefix.clone(),
+                },
+                DeclarativeAuthMethod::AwsSigV4 => {
+                    let region_tpl = self.spec.aws_region.as_deref().ok_or_else(|| {
+                        ValidationError::new("aws_sigv4 connector requires `aws_region`")
+                    })?;
+                    let service_tpl = self.spec.aws_service.as_deref().ok_or_else(|| {
+                        ValidationError::new("aws_sigv4 connector requires `aws_service`")
+                    })?;
+                    let region = interpolate_template(region_tpl, inputs, "aws_region")?;
+                    let service = interpolate_template(service_tpl, inputs, "aws_service")?;
+                    HttpOutboundAuth::AwsSigV4 {
+                        region,
+                        service,
+                        unsigned_payload: self.spec.aws_unsigned_payload,
+                    }
                 }
             }
         };
@@ -370,10 +385,28 @@ auth_header = "x-shopify-access-token"
             "-leading",
             "trailing-",
         ] {
-            assert!(
-                conn.resolve(&serde_json::json!({ "shop": bad })).is_err(),
-                "expected bad template label `{bad}` to be rejected"
-            );
+        assert!(
+            conn.resolve(&serde_json::json!({ "shop": bad })).is_err(),
+            "expected bad template label `{bad}` to be rejected"
+        );
+        }
+    }
+
+    #[test]
+    fn github_and_linear_support_dual_mode_static_and_oauth2() {
+        let reg = crate::connectors::ConnectorRegistry::with_official();
+        for slug in ["github", "linear"] {
+            let conn = reg.get(slug).unwrap();
+            assert!(conn.manifest().needs_login_uri);
+
+            let static_res = conn.resolve(&serde_json::json!({})).unwrap();
+            assert!(static_res.oauth_connect.is_some());
+
+            let oauth_res = conn
+                .resolve(&serde_json::json!({ "auth_mode": "oauth2" }))
+                .unwrap();
+            assert!(oauth_res.oauth_connect.is_some());
+            assert!(oauth_res.http_hooks.is_some());
         }
     }
 }

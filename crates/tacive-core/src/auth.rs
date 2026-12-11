@@ -158,6 +158,8 @@ pub struct AccessTokenClaims {
     pub via: Vec<String>,
     #[serde(default)]
     pub allow: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ses: Option<String>,
     pub iat: u64,
     pub exp: u64,
 }
@@ -266,6 +268,16 @@ pub fn verify_access_token(
         return Err(unauthorized("access token issued in the future"));
     }
 
+    let mut claims_map = BTreeMap::new();
+    if let Some(ses) = claims
+        .ses
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        claims_map.insert("ses".to_owned(), serde_json::Value::String(ses.to_owned()));
+    }
+
     Ok(CallerIdentity {
         subject: claims.sub,
         key_id: claims.key_id,
@@ -276,7 +288,7 @@ pub fn verify_access_token(
         principals: claims.pri,
         via: claims.via,
         token_allow: claims.allow,
-        claims: BTreeMap::new(),
+        claims: claims_map,
     })
 }
 

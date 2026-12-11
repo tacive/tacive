@@ -1731,31 +1731,10 @@ impl Handler for McpHandler {
                 )
             })?;
 
-        let mut summary_tools = Vec::with_capacity(tools_arr.len());
-        for raw in tools_arr {
-            let name = raw
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let fp = fingerprint_tool(raw);
-            let read_only_hint = raw
-                .get("annotations")
-                .and_then(|a| a.get("readOnlyHint"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let pin_status = match self.normalized_pins.get(name) {
-                Some(expected) if expected == &fp => "matched",
-                Some(_) => "mismatch",
-                None => "unpinned",
-            };
-            summary_tools.push(serde_json::json!({
-                "name": name,
-                "fingerprint": fp,
-                "readOnlyHint": read_only_hint,
-                "pinStatus": pin_status,
-            }));
-        }
+        let summary_tools: Vec<serde_json::Value> = tools_arr
+            .iter()
+            .map(|raw| build_preflight_tool_summary(raw, &self.normalized_pins))
+            .collect();
 
         Ok(serde_json::json!({
             "ok": true,
@@ -1765,6 +1744,44 @@ impl Handler for McpHandler {
             "tools": summary_tools,
         }))
     }
+}
+
+fn build_preflight_tool_summary(
+    raw: &serde_json::Value,
+    normalized_pins: &HashMap<String, String>,
+) -> serde_json::Value {
+    let name = raw
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let description = raw
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let input_schema = raw
+        .get("inputSchema")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let fp = fingerprint_tool(raw);
+    let read_only_hint = raw
+        .get("annotations")
+        .and_then(|a| a.get("readOnlyHint"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let pin_status = match normalized_pins.get(name) {
+        Some(expected) if expected == &fp => "matched",
+        Some(_) => "mismatch",
+        None => "unpinned",
+    };
+    serde_json::json!({
+        "name": name,
+        "description": description,
+        "inputSchema": input_schema,
+        "fingerprint": fp,
+        "readOnlyHint": read_only_hint,
+        "pinStatus": pin_status,
+    })
 }
 
 /// Canonicalize a JSON value (recursively sorting object keys) and compute SHA-256 hex digest
@@ -2115,5 +2132,29 @@ mod tests {
         let val = extract_jsonrpc_from_sse(sse).expect("should parse SSE jsonrpc");
         assert_eq!(val["id"], 7);
         assert_eq!(val["result"]["tools"][0]["name"], "ping");
+    }
+
+    #[test]
+    fn preflight_tool_summary_includes_description_and_input_schema() {
+        let raw = serde_json::json!({
+            "name": "list_issues",
+            "description": "List team issues",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "team": { "type": "string" } }
+            },
+            "annotations": { "readOnlyHint": true }
+        });
+        let fp = fingerprint_tool(&raw);
+        let mut pins = HashMap::new();
+        pins.insert("list_issues".to_owned(), fp.clone());
+
+        let summary = build_preflight_tool_summary(&raw, &pins);
+        assert_eq!(summary["name"], "list_issues");
+        assert_eq!(summary["description"], "List team issues");
+        assert_eq!(summary["inputSchema"]["properties"]["team"]["type"], "string");
+        assert_eq!(summary["fingerprint"], fp);
+        assert_eq!(summary["readOnlyHint"], true);
+        assert_eq!(summary["pinStatus"], "matched");
     }
 }
