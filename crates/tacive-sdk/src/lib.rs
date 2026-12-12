@@ -16,9 +16,9 @@ pub use capacity::{
     CapacityPermit, CapacityPermitReleaser, CapacitySeatKind, SourceCapacityConfig,
 };
 pub use connector::{
-    ConnectionPatch, Connector, ConnectorManifest, DbHooks, DbLogin, FormField, HttpHooks,
-    OAuthCallback, OAuthConnectSpec, OriginRoute, OutboundHttp, ResolvedSource, ResponseFeedback,
-    TokenExchangeMetadata, ValidationError,
+    ConnectionPatch, Connector, ConnectorIcon, ConnectorManifest, DbHooks, DbLogin, FormField,
+    HttpHooks, OAuthCallback, OAuthConnectSpec, OriginRoute, OutboundHttp, ResolvedSource,
+    ResponseFeedback, TokenExchangeMetadata, ValidationError,
 };
 pub use governor::{
     AdaptiveConfig, AdmitOptions, GovernorSnapshot, GovernorStats, RateHint, ReleaseOutcome,

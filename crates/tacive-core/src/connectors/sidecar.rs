@@ -13,6 +13,7 @@ impl Connector for SidecarConnector {
             slug: "sidecar".to_owned(),
             name: "Sidecar Plugin".to_owned(),
             brand: Some("tacive".to_owned()),
+            icon: None,
             handler: "sidecar".to_owned(),
             summary: "Bridge an operator-registered HTTP or Unix-socket sidecar across HTTP, SQL (JDBC), or MCP protocols behind tacive Auth, policy, Vault, and Governor."
                 .to_owned(),

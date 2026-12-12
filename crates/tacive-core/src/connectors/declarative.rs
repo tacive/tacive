@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use tacive_sdk::{
-    Connector, ConnectorManifest, FormField, OAuthConnectSpec, OriginRoute, ResolvedSource,
-    ValidationError,
+    Connector, ConnectorIcon, ConnectorManifest, FormField, OAuthConnectSpec, OriginRoute,
+    ResolvedSource, ValidationError,
 };
 
 use crate::http_auth::{HttpAuthHooks, HttpOutboundAuth};
@@ -52,6 +52,8 @@ pub struct DeclarativeSpec {
     pub name: String,
     #[serde(default)]
     pub brand: Option<String>,
+    #[serde(default)]
+    pub icon: Option<ConnectorIcon>,
     #[serde(default = "default_handler")]
     pub handler: String,
     #[serde(default)]
@@ -104,6 +106,7 @@ impl Connector for DeclarativeConnector {
             slug: self.spec.slug.clone(),
             name: self.spec.name.clone(),
             brand: self.spec.brand.clone(),
+            icon: self.spec.icon.clone(),
             handler: self.spec.handler.clone(),
             summary: self.spec.summary.clone(),
             docs: self.spec.docs.clone(),
@@ -385,10 +388,10 @@ auth_header = "x-shopify-access-token"
             "-leading",
             "trailing-",
         ] {
-        assert!(
-            conn.resolve(&serde_json::json!({ "shop": bad })).is_err(),
-            "expected bad template label `{bad}` to be rejected"
-        );
+            assert!(
+                conn.resolve(&serde_json::json!({ "shop": bad })).is_err(),
+                "expected bad template label `{bad}` to be rejected"
+            );
         }
     }
 

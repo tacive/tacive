@@ -113,3 +113,64 @@ impl ConnectorRegistry {
         self.connectors.values().map(|c| c.manifest()).collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ConnectorRegistry;
+
+    #[test]
+    fn official_connectors_parse_and_carry_svg_icons() {
+        let registry = ConnectorRegistry::with_official();
+        for slug in [
+            "stripe",
+            "github",
+            "linear",
+            "anthropic",
+            "openai",
+            "shopify",
+            "notion",
+            "cloudflare",
+            "discord",
+            "hubspot",
+            "jira",
+            "resend",
+            "slack",
+            "twilio",
+        ] {
+            let connector = registry
+                .get(slug)
+                .unwrap_or_else(|| panic!("missing official connector `{slug}`"));
+            let icon = connector
+                .manifest()
+                .icon
+                .unwrap_or_else(|| panic!("missing icon for `{slug}`"));
+            assert!(
+                !icon.view_box.trim().is_empty(),
+                "empty view_box on `{slug}`"
+            );
+            assert!(!icon.path.trim().is_empty(), "empty path on `{slug}`");
+        }
+
+        #[cfg(feature = "postgres")]
+        assert!(
+            registry
+                .get("postgres")
+                .and_then(|c| c.manifest().icon)
+                .is_some()
+        );
+        #[cfg(feature = "mysql")]
+        assert!(
+            registry
+                .get("mysql")
+                .and_then(|c| c.manifest().icon)
+                .is_some()
+        );
+        #[cfg(feature = "mcp")]
+        assert!(
+            registry
+                .get("mcp")
+                .and_then(|c| c.manifest().icon)
+                .is_some()
+        );
+    }
+}

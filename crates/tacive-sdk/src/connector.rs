@@ -49,6 +49,34 @@ fn default_field_kind() -> String {
     "text".to_owned()
 }
 
+/// Monochrome SVG brand mark for a source connector (`fill="currentColor"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorIcon {
+    #[serde(default = "default_icon_view_box")]
+    pub view_box: String,
+    pub path: String,
+}
+
+fn default_icon_view_box() -> String {
+    "0 0 24 24".to_owned()
+}
+
+impl ConnectorIcon {
+    pub fn simple(path: impl Into<String>) -> Self {
+        Self {
+            view_box: default_icon_view_box(),
+            path: path.into(),
+        }
+    }
+
+    pub fn new(view_box: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            view_box: view_box.into(),
+            path: path.into(),
+        }
+    }
+}
+
 /// Public metadata describing a source connector.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectorManifest {
@@ -56,6 +84,8 @@ pub struct ConnectorManifest {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brand: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<ConnectorIcon>,
     pub handler: String,
     pub summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
