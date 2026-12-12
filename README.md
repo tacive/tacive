@@ -1,9 +1,11 @@
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/brand/tacive-lockup-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="./assets/brand/tacive-lockup-light.svg" />
-    <img src="./assets/brand/tacive-lockup-light.svg" alt="tacive" width="260" />
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/brand/tacive-tile.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/brand/tacive-tile-light.svg" />
+    <img src="./assets/brand/tacive-tile.svg" alt="tacive" width="88" />
   </picture>
+
+  <h1>tacive</h1>
 
   <p><strong>Connect AI agents securely and safely to databases, APIs, and internal tools.</strong></p>
 
