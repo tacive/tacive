@@ -1,8 +1,8 @@
 # `tacive` Brand Assets
 
-Pixel-perfect SVG brand system for **tacive** (`shape-rendering="crispEdges"`).
+Brand SVG and PNG assets for **tacive** (OSS `44×44` pixel tile) and **tacive.cloud** (Smooth Vector tile), sharing the same double-kink bolt silhouette, `#131A24` keycap frame, cyan glow palette, and Tight Bold wordmark.
 
-## Primary Brand System (`44×44` Pixel Bolt Tile)
+## OSS Brand System (`44×44` Pixel Bolt Tile)
 
 | File | Use |
 |---|---|
@@ -12,11 +12,21 @@ Pixel-perfect SVG brand system for **tacive** (`shape-rendering="crispEdges"`).
 | `tacive-bolt-light.svg` | Standalone mint-cyan pixel bolt with 1px `#1E2530` outline for light backgrounds. |
 | `tacive-lockup-dark.svg` | Horizontal OSS lockup (`tacive-tile` + Tight Bold `tacive` wordmark in `#F3EFE6`). |
 | `tacive-lockup-light.svg` | Horizontal OSS lockup (`tacive-tile-light` + Tight Bold `tacive` wordmark in `#1E2530`). |
-| `tacive-cloud-lockup-dark.svg` | Cloud product horizontal lockup (`tacive-tile` + `tacive cloud` for dark UI). |
-| `tacive-cloud-lockup-light.svg` | Cloud product horizontal lockup (`tacive-tile-light` + `tacive cloud` for light UI). |
-| `tacive-favicon.svg` | `44×44` square rounded keycap app icon / browser favicon. |
+| `tacive-favicon.svg` | `44×44` square rounded pixel keycap app icon / browser favicon. |
 | `tacive-github-avatar.png` | Square `1024×1024` full-bleed `#0D1117` PNG for GitHub organization / profile avatars. |
 | `tacive-github-social-preview.png` | `1280×640` `#0D1117` PNG for GitHub repository social preview (Open Graph). |
+
+## Cloud Brand System (`tacive.cloud` Smooth Vector Tile)
+
+| File | Use |
+|---|---|
+| `tacive-cloud-tile.svg` | Smooth vector keycap tile for dark Cloud UI surfaces (`#131A24` bed, `#273244` rim). |
+| `tacive-cloud-tile-light.svg` | Smooth vector keycap tile with `#1E2530` crisp outer stroke for light Cloud UI surfaces. |
+| `tacive-cloud-bolt.svg` | Standalone smooth vector bolt for dark Cloud badges, loaders, and marks. |
+| `tacive-cloud-bolt-light.svg` | Standalone smooth vector bolt with `#1E2530` outer stroke for light backgrounds. |
+| `tacive-cloud-lockup-dark.svg` | Cloud product horizontal lockup (`tacive-cloud-tile` + `tacive cloud` for dark UI). |
+| `tacive-cloud-lockup-light.svg` | Cloud product horizontal lockup (`tacive-cloud-tile-light` + `tacive cloud` for light UI). |
+| `tacive-cloud-favicon.svg` | Square rounded smooth-vector app icon / favicon for `tacive.cloud`. |
 
 ## Marketing & Animation Sprites
 

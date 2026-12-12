@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 44 44" role="img" aria-label="tacive cloud favicon">
+  <defs>
+    <clipPath id="cloud-favicon-clip"><polygon points="32.8,5.8 29.8,15.8 26.6,22.3 21.2,18.2 20.0,21.8 23.3,24.4 11.2,36.6 15.6,25.8 12.6,24.4 18.6,11.2 23.4,14.4"/></clipPath>
+  </defs>
+  <g id="tile">
+    <rect x="1.5" y="1.5" width="41" height="41" rx="4.5" fill="#131A24" stroke="#273244" stroke-width="1.2"/>
+    <path d="M6 2.7 H38" stroke="#253143" stroke-width="0.9" stroke-linecap="round"/>
+    <path d="M6 41.3 H38" stroke="#090D13" stroke-width="0.9" stroke-linecap="round"/>
+  </g>
+  <g id="bolt">
+    <g clip-path="url(#cloud-favicon-clip)">
+      <polygon points="32.8,5.8 29.8,15.8 26.6,22.3 21.2,18.2 20.0,21.8 23.3,24.4 11.2,36.6 15.6,25.8 12.6,24.4 18.6,11.2 23.4,14.4" fill="#A5FFF3"/>
+      <polygon points="32.8,5.8 29.8,15.8 26.6,22.3 21.2,18.2 20.0,21.8 23.3,24.4 11.2,36.6 15.6,25.8 12.6,24.4 18.6,11.2 23.4,14.4" fill="none" stroke="#00E8C6" stroke-width="2.35" stroke-linejoin="round"/>
+    </g>
+  </g>
+</svg>
