@@ -1,8 +1,8 @@
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../../assets/brand/tacive-outlet-spark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="../../assets/brand/tacive-outlet-spark-light.svg" />
-    <img src="https://raw.githubusercontent.com/tacive/tacive/main/assets/brand/tacive-outlet-spark-light.svg" alt="tacive-core" width="72" />
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/brand/tacive-tile.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="../../assets/brand/tacive-tile-light.svg" />
+    <img src="https://raw.githubusercontent.com/tacive/tacive/main/assets/brand/tacive-tile-light.svg" alt="tacive-core" width="64" />
   </picture>
 
   <h1>tacive-core</h1>
