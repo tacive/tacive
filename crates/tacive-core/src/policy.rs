@@ -19,7 +19,7 @@ use tacive_sdk::{
 
 use crate::auth::{ip_in_cidr, parse_single_cidr};
 
-pub const POLICY_MAX_STATEMENTS: usize = 64;
+pub const POLICY_MAX_STATEMENTS: usize = 256;
 pub const POLICY_MAX_GRANTS: usize = 200;
 pub const POLICY_MAX_PRINCIPALS: usize = 64;
 pub const POLICY_MAX_ACTIONS: usize = 16;
@@ -145,6 +145,7 @@ pub(crate) fn parse_json_strict_no_dup_keys(bytes: &[u8]) -> Result<serde_json::
 #[derive(Debug, Clone)]
 pub struct CompiledPolicy {
     raw: SourcePolicy,
+    canonical: SourcePolicy,
     baseline: Vec<CompiledStatement>,
     grants: BTreeMap<String, Vec<CompiledStatement>>,
     referenced_attrs: HashSet<String>,
@@ -190,60 +191,87 @@ enum CompiledCondition {
     Exists(bool),
 }
 
-impl CompiledPolicy {
-    pub fn compile(policy: &SourcePolicy) -> Result<Self, String> {
-        let mut raw_statements = policy.statements.clone();
-        for line in &policy.allow {
-            raw_statements.push(parse_shorthand_statement(PolicyEffect::Allow, line)?);
-        }
-        for line in &policy.deny {
-            raw_statements.push(parse_shorthand_statement(PolicyEffect::Deny, line)?);
-        }
-        for rule in &policy.rules {
-            raw_statements.push(statement_from_legacy(rule)?);
-        }
+fn normalize_raw_policy(policy: &SourcePolicy) -> Result<SourcePolicy, String> {
+    let mut statements = policy.statements.clone();
+    for line in &policy.allow {
+        statements.push(parse_shorthand_statement(PolicyEffect::Allow, line)?);
+    }
+    for line in &policy.deny {
+        statements.push(parse_shorthand_statement(PolicyEffect::Deny, line)?);
+    }
+    for rule in &policy.rules {
+        statements.push(statement_from_legacy(rule)?);
+    }
 
-        if raw_statements.len() > POLICY_MAX_STATEMENTS {
+    if statements.len() > POLICY_MAX_STATEMENTS {
+        return Err(format!(
+            "policy exceeds max {POLICY_MAX_STATEMENTS} baseline statements"
+        ));
+    }
+    if policy.grants.len() > POLICY_MAX_GRANTS {
+        return Err(format!("policy exceeds max {POLICY_MAX_GRANTS} grants"));
+    }
+
+    let mut grants = BTreeMap::new();
+    for (key, entry) in &policy.grants {
+        if !valid_grant_key(key) {
             return Err(format!(
-                "policy exceeds max {POLICY_MAX_STATEMENTS} baseline statements"
+                "policy grant key `{key}` must match `(group|user|token|connector):<id>`"
             ));
         }
-        if policy.grants.len() > POLICY_MAX_GRANTS {
-            return Err(format!("policy exceeds max {POLICY_MAX_GRANTS} grants"));
+        let raw_grant = match entry {
+            GrantEntry::Statements(list) => list.clone(),
+            GrantEntry::LegacyRules(rules) => rules
+                .iter()
+                .map(statement_from_legacy)
+                .collect::<Result<Vec<_>, _>>()?,
+            GrantEntry::Shorthands(lines) => lines
+                .iter()
+                .map(|l| parse_shorthand_statement(PolicyEffect::Allow, l))
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        if raw_grant.len() > POLICY_MAX_STATEMENTS {
+            return Err(format!(
+                "policy grant `{key}` exceeds max {POLICY_MAX_STATEMENTS} statements"
+            ));
         }
+        grants.insert(key.clone(), GrantEntry::Statements(raw_grant));
+    }
+
+    Ok(SourcePolicy {
+        statements,
+        allow: Vec::new(),
+        deny: Vec::new(),
+        rules: Vec::new(),
+        grants,
+    })
+}
+
+/// Normalize shorthand (`allow`/`deny`), legacy `rules`, and grant entries into one canonical
+/// `PolicyStatement` document while validating every action, resource, condition, and grant.
+pub fn canonicalize_source_policy(policy: &SourcePolicy) -> Result<SourcePolicy, String> {
+    Ok(CompiledPolicy::compile(policy)?.canonical())
+}
+
+impl CompiledPolicy {
+    pub fn compile(policy: &SourcePolicy) -> Result<Self, String> {
+        let canonical = normalize_raw_policy(policy)?;
 
         let mut referenced_attrs = HashSet::new();
-        let baseline = compile_statement_list(&raw_statements, &mut referenced_attrs)?;
+        let baseline = compile_statement_list(&canonical.statements, &mut referenced_attrs)?;
 
         let mut grants = BTreeMap::new();
-        for (key, entry) in &policy.grants {
-            if !valid_grant_key(key) {
-                return Err(format!(
-                    "policy grant key `{key}` must match `(group|user|token|connector):<id>`"
-                ));
-            }
-            let raw_grant = match entry {
-                GrantEntry::Statements(list) => list.clone(),
-                GrantEntry::LegacyRules(rules) => rules
-                    .iter()
-                    .map(statement_from_legacy)
-                    .collect::<Result<Vec<_>, _>>()?,
-                GrantEntry::Shorthands(lines) => lines
-                    .iter()
-                    .map(|l| parse_shorthand_statement(PolicyEffect::Allow, l))
-                    .collect::<Result<Vec<_>, _>>()?,
+        for (key, entry) in &canonical.grants {
+            let GrantEntry::Statements(raw_grant) = entry else {
+                unreachable!("normalize_raw_policy always stores GrantEntry::Statements");
             };
-            if raw_grant.len() > POLICY_MAX_STATEMENTS {
-                return Err(format!(
-                    "policy grant `{key}` exceeds max {POLICY_MAX_STATEMENTS} statements"
-                ));
-            }
-            let compiled = compile_statement_list(&raw_grant, &mut referenced_attrs)?;
+            let compiled = compile_statement_list(raw_grant, &mut referenced_attrs)?;
             grants.insert(key.clone(), compiled);
         }
 
         Ok(Self {
             raw: policy.clone(),
+            canonical,
             baseline,
             grants,
             referenced_attrs,
@@ -253,6 +281,11 @@ impl CompiledPolicy {
     /// Return the original parsed [`SourcePolicy`] document for policy inspection tools.
     pub fn raw(&self) -> &SourcePolicy {
         &self.raw
+    }
+
+    /// Return the canonicalized [`SourcePolicy`] containing only structured statements.
+    pub fn canonical(&self) -> SourcePolicy {
+        self.canonical.clone()
     }
 
     /// Return `true` when any statement references an attribute starting with `prefix`.
@@ -1907,5 +1940,168 @@ mod tests {
             "a.a.a.a.a.a.a.a.a.a.a"
         ));
         assert!(dotted_glob_matches("**.v2", "a.b.c.v2"));
+    }
+
+    #[test]
+    fn canonicalize_source_policy_folds_shorthands_legacy_and_grants_with_identical_decisions() {
+        let original = SourcePolicy {
+            statements: vec![PolicyStatement {
+                id: Some("allow-refund".into()),
+                description: Some("Capped refund".into()),
+                effect: PolicyEffect::Allow,
+                actions: vec!["http:POST".into()],
+                resources: vec!["/v1/refunds".into()],
+                when: BTreeMap::from([("http.json.amount".into(), ConditionOp::Lte(1000.0))]),
+            }],
+            allow: vec![
+                "GET HEAD /v1/orders/**".into(),
+                "sql:select public.*".into(),
+                "mcp:tools/call tool:list_*".into(),
+            ],
+            deny: vec!["DELETE /**".into()],
+            rules: vec![LegacyPolicyRule {
+                methods: vec!["GET".into()],
+                path: "/health".into(),
+            }],
+            grants: BTreeMap::from([
+                (
+                    "group:eng".into(),
+                    GrantEntry::Shorthands(vec!["POST /v1/admin/**".into()]),
+                ),
+                (
+                    "group:legacy".into(),
+                    GrantEntry::LegacyRules(vec![LegacyPolicyRule {
+                        methods: vec!["OPTIONS".into()],
+                        path: "/v1/**".into(),
+                    }]),
+                ),
+                (
+                    "token:ci".into(),
+                    GrantEntry::Statements(vec![PolicyStatement {
+                        id: None,
+                        description: None,
+                        effect: PolicyEffect::Allow,
+                        actions: vec!["http:GET".into()],
+                        resources: vec!["/**".into()],
+                        when: BTreeMap::new(),
+                    }]),
+                ),
+            ]),
+        };
+
+        let compiled_orig = CompiledPolicy::compile(&original).unwrap();
+        let canonical = canonicalize_source_policy(&original).unwrap();
+        assert_eq!(canonical, compiled_orig.canonical());
+        assert!(canonical.allow.is_empty());
+        assert!(canonical.deny.is_empty());
+        assert!(canonical.rules.is_empty());
+        assert_eq!(canonical.statements.len(), 6);
+        assert!(
+            canonical
+                .grants
+                .values()
+                .all(|entry| matches!(entry, GrantEntry::Statements(_)))
+        );
+
+        let compiled_canon = CompiledPolicy::compile(&canonical).unwrap();
+
+        let eng_caller = CallerIdentity {
+            principals: vec!["group:eng".into()],
+            ..CallerIdentity::default()
+        };
+        let ci_caller = CallerIdentity {
+            via: vec!["token:ci".into()],
+            ..CallerIdentity::default()
+        };
+
+        let cases = [
+            (
+                caller_anon(),
+                PolicyInput {
+                    action: "http:GET".into(),
+                    resources: vec!["/v1/orders/42".into()],
+                    attrs: BTreeMap::new(),
+                },
+            ),
+            (
+                caller_anon(),
+                PolicyInput {
+                    action: "http:GET".into(),
+                    resources: vec!["/health".into()],
+                    attrs: BTreeMap::new(),
+                },
+            ),
+            (
+                caller_anon(),
+                PolicyInput {
+                    action: "http:DELETE".into(),
+                    resources: vec!["/v1/orders/42".into()],
+                    attrs: BTreeMap::new(),
+                },
+            ),
+            (
+                caller_anon(),
+                PolicyInput {
+                    action: "http:POST".into(),
+                    resources: vec!["/v1/refunds".into()],
+                    attrs: BTreeMap::from([("http.json.amount".into(), serde_json::json!(250))]),
+                },
+            ),
+            (
+                caller_anon(),
+                PolicyInput {
+                    action: "sql:select".into(),
+                    resources: vec!["public.orders".into()],
+                    attrs: BTreeMap::new(),
+                },
+            ),
+            (
+                caller_anon(),
+                PolicyInput {
+                    action: "mcp:tools/call".into(),
+                    resources: vec!["tool:list_items".into()],
+                    attrs: BTreeMap::new(),
+                },
+            ),
+            (
+                eng_caller,
+                PolicyInput {
+                    action: "http:POST".into(),
+                    resources: vec!["/v1/admin/sync".into()],
+                    attrs: BTreeMap::new(),
+                },
+            ),
+            (
+                ci_caller,
+                PolicyInput {
+                    action: "http:POST".into(),
+                    resources: vec!["/v1/refunds".into()],
+                    attrs: BTreeMap::from([("http.json.amount".into(), serde_json::json!(250))]),
+                },
+            ),
+        ];
+
+        for (caller, input) in &cases {
+            let d1 = compiled_orig.evaluate(caller, input);
+            let d2 = compiled_canon.evaluate(caller, input);
+            assert_eq!(d1.allowed, d2.allowed, "mismatch on {input:?}");
+            assert_eq!(d1.effect, d2.effect, "effect mismatch on {input:?}");
+        }
+
+        // Reject invalid shorthands and invalid grant keys during canonicalization.
+        let bad_shorthand = SourcePolicy {
+            allow: vec!["GET,POST /v1/items".into()],
+            ..Default::default()
+        };
+        assert!(canonicalize_source_policy(&bad_shorthand).is_err());
+
+        let bad_grant = SourcePolicy {
+            grants: BTreeMap::from([(
+                "invalid:key".into(),
+                GrantEntry::Shorthands(vec!["GET /**".into()]),
+            )]),
+            ..Default::default()
+        };
+        assert!(canonicalize_source_policy(&bad_grant).is_err());
     }
 }
