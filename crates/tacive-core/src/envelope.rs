@@ -299,7 +299,10 @@ pub(crate) fn attach_caller_session_attr(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        attrs.insert("session".to_owned(), serde_json::Value::String(session_id.to_owned()));
+        attrs.insert(
+            "session".to_owned(),
+            serde_json::Value::String(session_id.to_owned()),
+        );
     }
 }
 

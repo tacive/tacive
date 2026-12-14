@@ -107,7 +107,12 @@ fn default_max_body_bytes() -> usize {
 impl McpSourceConfig {
     /// Validate upstream URL, auth header, pin digests, and runtime bounds.
     pub fn validate(&self) -> Result<(), String> {
-        crate::net_guard::validate_outbound_url(&self.url, true, false)
+        self.validate_with_policy(false)
+    }
+
+    /// Validate upstream URL, auth header, pin digests, and runtime bounds with private-network SSRF policy.
+    pub fn validate_with_policy(&self, block_private: bool) -> Result<(), String> {
+        crate::net_guard::validate_outbound_url(&self.url, true, block_private)
             .map_err(|e| format!("invalid mcp `url`: {e}"))?;
 
         if let Some(h) = &self.auth_header {
@@ -252,7 +257,18 @@ impl McpHandler {
         client: reqwest::Client,
         vault: Arc<Vault>,
     ) -> Result<Self, String> {
-        config.validate()?;
+        Self::new_with_policy(source_id, config, client, vault, false)
+    }
+
+    /// Construct and validate a new MCP proxy handler enforcing private-network SSRF policy.
+    pub fn new_with_policy(
+        source_id: String,
+        config: McpSourceConfig,
+        client: reqwest::Client,
+        vault: Arc<Vault>,
+        block_private: bool,
+    ) -> Result<Self, String> {
+        config.validate_with_policy(block_private)?;
         let normalized_pins = config
             .pinned_tools
             .iter()
@@ -2152,7 +2168,10 @@ mod tests {
         let summary = build_preflight_tool_summary(&raw, &pins);
         assert_eq!(summary["name"], "list_issues");
         assert_eq!(summary["description"], "List team issues");
-        assert_eq!(summary["inputSchema"]["properties"]["team"]["type"], "string");
+        assert_eq!(
+            summary["inputSchema"]["properties"]["team"]["type"],
+            "string"
+        );
         assert_eq!(summary["fingerprint"], fp);
         assert_eq!(summary["readOnlyHint"], true);
         assert_eq!(summary["pinStatus"], "matched");

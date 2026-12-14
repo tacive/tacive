@@ -9,7 +9,7 @@ use http::StatusCode;
 use tacive_sdk::{
     AdmitOptions, CachedResponse, CallerIdentity, CapacityCoordinator, CapacitySeatKind, Handler,
     HandlerError, HttpHooks, OAuthConnectSpec, OriginRoute, PolicyDecision, PolicyInput,
-    ResponseCache, RuntimeHandle, SlotGuard, SourceCapacityConfig,
+    QueryCancelForwarder, ResponseCache, RuntimeHandle, SlotGuard, SourceCapacityConfig,
 };
 
 use crate::auth::AuthConfig;
@@ -36,9 +36,15 @@ pub struct SourceEntry {
     pub response_cache: Arc<dyn ResponseCache>,
     pub capacity: Option<SourceCapacityConfig>,
     pub capacity_coordinator: Arc<dyn CapacityCoordinator>,
+    pub query_cancel_forwarder: Option<Arc<dyn QueryCancelForwarder>>,
 }
 
 impl SourceEntry {
+    /// Attach an optional cross-node query cancel forwarder for distributed DB/sidecar sources.
+    pub fn with_query_cancel_forwarder(mut self, forwarder: Arc<dyn QueryCancelForwarder>) -> Self {
+        self.query_cancel_forwarder = Some(forwarder);
+        self
+    }
     /// Clone this source entry with new pinned origins (e.g. from
     /// [`tacive_sdk::Connector::on_connected`]), keeping the live `GovernorHandle`, auth,
     /// policy, vault, and hooks intact.
@@ -71,6 +77,7 @@ impl SourceEntry {
             response_cache: Arc::clone(&self.response_cache),
             capacity: self.capacity.clone(),
             capacity_coordinator: Arc::clone(&self.capacity_coordinator),
+            query_cancel_forwarder: self.query_cancel_forwarder.clone(),
         })
     }
 
@@ -206,6 +213,19 @@ impl RuntimeHandle for SourceRuntimeHandle {
             .response_cache
             .put(&self.entry.id, key, entry)
             .await;
+    }
+
+    async fn forward_cancel(
+        &self,
+        caller_owner: &str,
+        query_id: &str,
+    ) -> Result<bool, HandlerError> {
+        let Some(forwarder) = &self.entry.query_cancel_forwarder else {
+            return Ok(false);
+        };
+        forwarder
+            .forward_cancel(&self.entry.id, caller_owner, query_id)
+            .await
     }
 }
 

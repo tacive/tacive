@@ -13,7 +13,7 @@ pub mod handlers;
 pub mod http_auth;
 pub mod logs;
 pub mod mcp_server;
-pub(crate) mod net_guard;
+pub mod net_guard;
 pub mod oauth_connect;
 pub mod policy;
 pub mod registry;
@@ -27,7 +27,7 @@ pub use capacity::MemoryCapacityCoordinator;
 
 pub use config::{
     CacheConfig, SourceBuildError, SourceConfig, TaciveConfig, build_source_entry,
-    default_http_client,
+    build_source_entry_with_policy, default_http_client, hardened_http_client,
 };
 pub use connectors::ConnectorRegistry;
 pub use envelope::ResolverMode;
@@ -53,7 +53,10 @@ pub use mcp_server::{
     McpServerMetrics, TokenMcpAuthVerifier, handle_jsonrpc_value,
 };
 pub use oauth_connect::{ConnectStartParams, OAuthConnectEngine};
-pub use policy::CompiledPolicy;
+pub use policy::{
+    CompiledPolicy, PolicyDiagnostic, PolicyDiagnosticSeverity, PolicyValidationReport,
+    validate_policy_json, validate_source_policy,
+};
 pub use registry::{
     AccessLogEntry, AccessLogSink, MemoryAccessLogSink, SourceEntry, SourceRegistry,
     StderrAccessLogSink, StdoutAccessLogSink,
@@ -62,6 +65,7 @@ pub use server::{AppState, build_router};
 pub use sidecars::{
     RegisteredSidecar, SidecarConfig, SidecarMode, SidecarRegistry, SidecarSummary,
 };
+pub use tacive_sdk::QueryCancelForwarder;
 pub use vault::{
     FileVaultStore, MemoryVaultStore, OAuth2Grant, SealedBlob, SecretSealer, Vault, VaultLockGuard,
     VaultStore,

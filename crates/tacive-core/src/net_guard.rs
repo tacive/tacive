@@ -1,15 +1,17 @@
 //! Shared outbound URL / host SSRF validation and bounded response readers.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use bytes::Bytes;
 use http::StatusCode;
 use reqwest::Url;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use tacive_sdk::HandlerError;
 use tokio::time::{Instant, timeout_at};
 
 /// Validate an outbound `http`/`https` URL before registering an upstream origin or endpoint.
-pub(crate) fn validate_outbound_url(
+pub fn validate_outbound_url(
     raw: &str,
     allow_query: bool,
     block_private: bool,
@@ -39,7 +41,7 @@ pub(crate) fn validate_outbound_url(
 }
 
 /// Validate a parsed `Url`'s host against cloud-metadata / SSRF blocklists.
-pub(crate) fn validate_url_host(url: &Url, block_private: bool) -> Result<(), String> {
+pub fn validate_url_host(url: &Url, block_private: bool) -> Result<(), String> {
     let host = url
         .host_str()
         .filter(|h| !h.is_empty())
@@ -59,7 +61,7 @@ pub(crate) fn is_loopback_or_private_url(url: &Url) -> bool {
 /// (`169.254.0.0/16`, `fe80::/10`, `100.100.100.200`, `fd00:ec2::254`, `metadata.google.internal`),
 /// and multicast/reserved ranges. When `block_private` is `true`, also blocks loopback,
 /// RFC 1918 private networks, CGNAT, and IPv6 ULA (`fc00::/7`).
-pub(crate) fn validate_host_str(host: &str, block_private: bool) -> Result<(), String> {
+pub fn validate_host_str(host: &str, block_private: bool) -> Result<(), String> {
     let trimmed = host.trim();
     if trimmed.is_empty() {
         return Err("host cannot be empty".to_owned());
@@ -113,7 +115,7 @@ pub(crate) fn validate_host_str(host: &str, block_private: bool) -> Result<(), S
     Ok(())
 }
 
-fn validate_ip_addr(ip: IpAddr, block_private: bool) -> Result<(), String> {
+pub fn validate_ip_addr(ip: IpAddr, block_private: bool) -> Result<(), String> {
     match ip {
         IpAddr::V4(v4) => validate_ipv4(v4, block_private),
         IpAddr::V6(v6) => {
@@ -165,6 +167,64 @@ fn validate_ipv6(v6: Ipv6Addr, block_private: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Resolve `host:port` via system DNS (or parse IP literal) and validate every returned IP address.
+pub async fn resolve_and_validate_host(
+    host: &str,
+    port: u16,
+    block_private: bool,
+) -> Result<Vec<SocketAddr>, String> {
+    validate_host_str(host, block_private)?;
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        validate_ip_addr(ip, block_private)?;
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((unbracketed, port))
+        .await
+        .map_err(|e| format!("failed resolving host `{trimmed}`: {e}"))?
+        .collect();
+    if resolved.is_empty() {
+        return Err(format!("host `{trimmed}` resolved to no IP addresses"));
+    }
+    for addr in &resolved {
+        validate_ip_addr(addr.ip(), block_private)?;
+    }
+    Ok(resolved)
+}
+
+/// `reqwest::dns::Resolve` implementation that rejects DNS responses resolving to blocked IPs.
+#[derive(Debug, Clone, Copy)]
+pub struct SsrfGuardDnsResolver {
+    block_private: bool,
+}
+
+impl SsrfGuardDnsResolver {
+    pub fn new(block_private: bool) -> Self {
+        Self { block_private }
+    }
+}
+
+impl Resolve for SsrfGuardDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let block_private = self.block_private;
+        Box::pin(async move {
+            let addrs = resolve_and_validate_host(name.as_str(), 0, block_private)
+                .await
+                .map_err(|msg| -> Box<dyn std::error::Error + Send + Sync> {
+                    Box::new(io::Error::new(io::ErrorKind::PermissionDenied, msg))
+                })?;
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 /// Stream a `reqwest::Response` up to `max_bytes` bounded by an absolute `deadline`.
 pub(crate) async fn read_reqwest_bytes_limited(
     mut res: reqwest::Response,
@@ -211,4 +271,42 @@ pub(crate) async fn read_reqwest_bytes_limited(
         buf.extend_from_slice(&chunk);
     }
     Ok(Bytes::from(buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resolve_and_validate_rejects_localhost_and_metadata_when_blocked() {
+        assert!(
+            resolve_and_validate_host("127.0.0.1", 80, true)
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_and_validate_host("[::ffff:169.254.169.254]", 80, true)
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_and_validate_host("10.0.0.5", 5432, true)
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_and_validate_host("localhost", 80, true)
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_and_validate_host("127.0.0.1", 80, false)
+                .await
+                .is_ok()
+        );
+
+        let resolver = SsrfGuardDnsResolver::new(true);
+        let name: Name = "localhost".parse().unwrap();
+        assert!(resolver.resolve(name).await.is_err());
+    }
 }

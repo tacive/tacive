@@ -92,6 +92,20 @@ pub struct HandlerManifest {
     pub config_schema: serde_json::Value,
 }
 
+/// Optional distributed query-cancel forwarder for multi-node deployments.
+///
+/// Single-node runtimes leave this unset and only inspect in-process active
+/// query maps.
+#[async_trait]
+pub trait QueryCancelForwarder: Send + Sync + 'static {
+    async fn forward_cancel(
+        &self,
+        source_id: &str,
+        caller_owner: &str,
+        query_id: &str,
+    ) -> Result<bool, HandlerError>;
+}
+
 /// Runtime capabilities exposed to handlers via [`RequestCtx`].
 ///
 /// The core runtime implements this trait so handlers never hold raw master
@@ -128,6 +142,14 @@ pub trait RuntimeHandle: Send + Sync + 'static {
     async fn cache_get(&self, key: &str) -> Option<CachedResponse>;
 
     async fn cache_put(&self, key: &str, entry: CachedResponse);
+
+    async fn forward_cancel(
+        &self,
+        _caller_owner: &str,
+        _query_id: &str,
+    ) -> Result<bool, HandlerError> {
+        Ok(false)
+    }
 }
 
 /// Per-request capability handle passed into [`Handler::handle`].
@@ -238,6 +260,16 @@ impl RequestCtx {
     /// Store a response in the source's cache backend.
     pub async fn cache_put(&self, key: &str, entry: CachedResponse) {
         self.runtime.cache_put(key, entry).await;
+    }
+
+    /// Ask the configured cluster forwarder (if any) to cancel an active query
+    /// owned by `caller_owner` on another node.
+    pub async fn forward_cancel(
+        &self,
+        caller_owner: &str,
+        query_id: &str,
+    ) -> Result<bool, HandlerError> {
+        self.runtime.forward_cancel(caller_owner, query_id).await
     }
 }
 

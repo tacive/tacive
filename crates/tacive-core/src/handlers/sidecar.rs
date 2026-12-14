@@ -19,9 +19,9 @@ use tacive_sdk::{
 use uuid::Uuid;
 
 use crate::handlers::db::{
-    ActiveCancelEntry, CancelBody, CancelRegistrationGuard, MAX_DB_BODY_BYTES, QueryRequestBody,
-    RowFormat, add_governor_headers, caller_owner_key, register_cancel, scoped_cancel_key,
-    validate_query_id,
+    ActiveCancelEntry, CancelRegistrationGuard, MAX_DB_BODY_BYTES, QueryRequestBody, RowFormat,
+    add_governor_headers, caller_owner_key, parse_cancel_request, parse_local_cancel_payload,
+    register_cancel, scoped_cancel_key, validate_query_id,
 };
 use crate::handlers::http::{
     MAX_POLICY_BODY_BYTES, acquire_options_from_headers, build_http_policy_input,
@@ -711,47 +711,19 @@ impl SidecarHandler {
         })
     }
 
-    async fn handle_sql_cancel(
+    async fn cancel_local_query(
         &self,
-        ctx: RequestCtx,
-        req: http::Request<Body>,
-    ) -> Result<Response, HandlerError> {
-        let (_, body) = req.into_parts();
-        let bytes = to_bytes(body, 16 * 1024).await.map_err(|_| {
-            HandlerError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "payload_too_large",
-                "cancel payload too large",
-            )
-        })?;
-        let cancel: CancelBody = serde_json::from_slice(&bytes).map_err(|e| {
-            HandlerError::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                format!("invalid cancel JSON: {e}"),
-            )
-        })?;
-        let qid = validate_query_id(&cancel.query_id)?;
-        let caller_owner = caller_owner_key(&ctx.caller);
-        if caller_owner == "anonymous" {
-            return Err(HandlerError::new(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "anonymous callers cannot cancel database queries",
-            ));
-        }
-        let cancel_key = scoped_cancel_key(&caller_owner, qid);
+        caller_owner: &str,
+        qid: &str,
+    ) -> Result<bool, HandlerError> {
+        let cancel_key = scoped_cancel_key(caller_owner, qid);
         {
             let map = self
                 .active_cancels
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let Some(active) = map.get(&cancel_key) else {
-                return Err(HandlerError::new(
-                    StatusCode::NOT_FOUND,
-                    "query_not_found",
-                    format!("no active query `{qid}`"),
-                ));
+                return Ok(false);
             };
             if active.owner != caller_owner {
                 return Err(HandlerError::new(
@@ -800,6 +772,28 @@ impl SidecarHandler {
                 StatusCode::BAD_GATEWAY,
                 "sidecar_cancel_failed",
                 format!("sidecar /cancel returned status {}", resp.status()),
+            ));
+        }
+
+        Ok(true)
+    }
+
+    async fn handle_sql_cancel(
+        &self,
+        ctx: RequestCtx,
+        req: http::Request<Body>,
+    ) -> Result<Response, HandlerError> {
+        let (caller_owner, qid) = parse_cancel_request(&ctx.caller, req).await?;
+        let cancelled = if self.cancel_local_query(&caller_owner, &qid).await? {
+            true
+        } else {
+            ctx.forward_cancel(&caller_owner, &qid).await?
+        };
+        if !cancelled {
+            return Err(HandlerError::new(
+                StatusCode::NOT_FOUND,
+                "query_not_found",
+                format!("no active query `{qid}`"),
             ));
         }
 
@@ -871,6 +865,12 @@ impl Handler for SidecarHandler {
                 "invalid_action",
                 "action must be 1..=64 ASCII alphanumeric characters, `-`, or `_`",
             ));
+        }
+
+        if self.sidecar.mode == SidecarMode::Sql && action == "cancel_local_query" {
+            let (caller_owner, qid) = parse_local_cancel_payload(payload)?;
+            let cancelled = self.cancel_local_query(&caller_owner, &qid).await?;
+            return Ok(serde_json::json!({ "cancelled": cancelled }));
         }
 
         if self.sidecar.mode == SidecarMode::Mcp
@@ -1157,5 +1157,261 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_mcp_path.validate().is_err());
+    }
+
+    struct StubCancelForwarder {
+        response: Result<bool, HandlerError>,
+        calls: Arc<Mutex<Vec<(String, String, String)>>>,
+    }
+
+    #[async_trait]
+    impl tacive_sdk::QueryCancelForwarder for StubCancelForwarder {
+        async fn forward_cancel(
+            &self,
+            source_id: &str,
+            caller_owner: &str,
+            query_id: &str,
+        ) -> Result<bool, HandlerError> {
+            self.calls.lock().unwrap().push((
+                source_id.to_owned(),
+                caller_owner.to_owned(),
+                query_id.to_owned(),
+            ));
+            self.response.clone()
+        }
+    }
+
+    struct StubRuntimeHandle {
+        forwarder: Arc<dyn tacive_sdk::QueryCancelForwarder>,
+    }
+
+    #[async_trait]
+    impl tacive_sdk::RuntimeHandle for StubRuntimeHandle {
+        async fn admit(
+            &self,
+            _token_id: Option<&str>,
+            _opts: tacive_sdk::AdmitOptions,
+        ) -> Result<tacive_sdk::SlotGuard, HandlerError> {
+            unreachable!()
+        }
+
+        async fn secret_raw(&self) -> Result<Option<serde_json::Value>, HandlerError> {
+            Ok(None)
+        }
+
+        async fn oauth2_token(&self, _subject: Option<&str>) -> Result<String, HandlerError> {
+            unreachable!()
+        }
+
+        async fn invalidate_oauth2_token(&self, _subject: Option<&str>) -> bool {
+            false
+        }
+
+        fn policy_needs_attr_prefix(&self, _prefix: &str) -> bool {
+            false
+        }
+
+        fn evaluate_policy(
+            &self,
+            _input: &PolicyInput,
+            _deferred_attr_prefix: Option<&str>,
+        ) -> tacive_sdk::PolicyDecision {
+            unreachable!()
+        }
+
+        fn check_policy(
+            &self,
+            _input: &PolicyInput,
+        ) -> Result<tacive_sdk::PolicyDecision, HandlerError> {
+            unreachable!()
+        }
+
+        fn record_log_attr(&self, _key: &'static str, _value: serde_json::Value) {}
+
+        fn cache_max_ttl_secs(&self) -> u64 {
+            0
+        }
+
+        async fn cache_get(&self, _key: &str) -> Option<tacive_sdk::CachedResponse> {
+            None
+        }
+
+        async fn cache_put(&self, _key: &str, _entry: tacive_sdk::CachedResponse) {}
+
+        async fn forward_cancel(
+            &self,
+            caller_owner: &str,
+            query_id: &str,
+        ) -> Result<bool, HandlerError> {
+            self.forwarder
+                .forward_cancel("sql-src", caller_owner, query_id)
+                .await
+        }
+    }
+
+    async fn spawn_cancel_stub_server(expected_hits: Arc<Mutex<Vec<serde_json::Value>>>) -> String {
+        use axum::routing::post;
+        let app = axum::Router::new().route(
+            "/cancel",
+            post({
+                let hits = Arc::clone(&expected_hits);
+                move |axum::Json(payload): axum::Json<serde_json::Value>| async move {
+                    hits.lock().unwrap().push(payload);
+                    axum::Json(serde_json::json!({ "cancelled": true }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn build_sql_sidecar_handler(url: String) -> SidecarHandler {
+        let reg = crate::SidecarRegistry::new();
+        let cfg = crate::SidecarConfig {
+            url: Some(url),
+            mode: SidecarMode::Sql,
+            ..Default::default()
+        };
+        let registered = reg.register("jdbc-dialer", &cfg).unwrap();
+        let vault = Arc::new(crate::Vault::new(
+            crate::SecretSealer::ephemeral().unwrap(),
+            Arc::new(crate::MemoryVaultStore::default()),
+            crate::default_http_client().unwrap(),
+        ));
+        SidecarHandler::new(
+            "sql-src".to_owned(),
+            SidecarSourceConfig {
+                sidecar: "jdbc-dialer".to_owned(),
+                ..Default::default()
+            },
+            registered,
+            vault,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn handle_sql_cancel_delegates_on_miss_and_enforces_owner() {
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let url = spawn_cancel_stub_server(Arc::clone(&hits)).await;
+        let handler = build_sql_sidecar_handler(url);
+
+        // 1. Forwarder returns true on local miss -> 200 OK
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runtime = Arc::new(StubRuntimeHandle {
+            forwarder: Arc::new(StubCancelForwarder {
+                response: Ok(true),
+                calls: Arc::clone(&calls),
+            }),
+        });
+        let caller = tacive_sdk::CallerIdentity {
+            subject: Some("alice".to_owned()),
+            ..Default::default()
+        };
+        let ctx = RequestCtx::new(
+            "sql-src".to_owned(),
+            caller.clone(),
+            Arc::new(serde_json::json!({})),
+            runtime,
+        );
+        let req = http::Request::builder()
+            .method(Method::POST)
+            .uri("/cancel")
+            .body(Body::from(r#"{"query_id":"q-remote"}"#))
+            .unwrap();
+        let resp = handler.handle(ctx, req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            &[(
+                "sql-src".to_owned(),
+                "sub:alice".to_owned(),
+                "q-remote".to_owned()
+            )]
+        );
+
+        // 2. Forwarder returns false -> 404 query_not_found
+        let runtime_miss = Arc::new(StubRuntimeHandle {
+            forwarder: Arc::new(StubCancelForwarder {
+                response: Ok(false),
+                calls: Arc::new(Mutex::new(Vec::new())),
+            }),
+        });
+        let ctx_miss = RequestCtx::new(
+            "sql-src".to_owned(),
+            caller.clone(),
+            Arc::new(serde_json::json!({})),
+            runtime_miss,
+        );
+        let req_miss = http::Request::builder()
+            .method(Method::POST)
+            .uri("/cancel")
+            .body(Body::from(r#"{"query_id":"q-missing"}"#))
+            .unwrap();
+        let err = handler.handle(ctx_miss, req_miss).await.unwrap_err();
+        assert_eq!(err.code, "query_not_found");
+
+        // 3. Anonymous caller is rejected with 403 before forwarding
+        let anon_calls = Arc::new(Mutex::new(Vec::new()));
+        let runtime_anon = Arc::new(StubRuntimeHandle {
+            forwarder: Arc::new(StubCancelForwarder {
+                response: Ok(true),
+                calls: Arc::clone(&anon_calls),
+            }),
+        });
+        let ctx_anon = RequestCtx::new(
+            "sql-src".to_owned(),
+            tacive_sdk::CallerIdentity::default(),
+            Arc::new(serde_json::json!({})),
+            runtime_anon,
+        );
+        let req_anon = http::Request::builder()
+            .method(Method::POST)
+            .uri("/cancel")
+            .body(Body::from(r#"{"query_id":"q-remote"}"#))
+            .unwrap();
+        let anon_err = handler.handle(ctx_anon, req_anon).await.unwrap_err();
+        assert_eq!(anon_err.status, StatusCode::FORBIDDEN);
+        assert!(anon_calls.lock().unwrap().is_empty());
+
+        // 4. control_action("cancel_local_query") cancels registered local query only for owning caller
+        let _guard = register_cancel(
+            Arc::clone(&handler.active_cancels),
+            scoped_cancel_key("sub:alice", "q-local"),
+            ActiveCancelEntry {
+                owner: "sub:alice".to_owned(),
+                handle: (),
+            },
+        )
+        .unwrap();
+        let ctrl_ctx = ControlCtx {
+            source_id: "sql-src".to_owned(),
+            config: Arc::new(serde_json::json!({})),
+        };
+        let wrong_owner = handler
+            .control_action(
+                ctrl_ctx.clone(),
+                "cancel_local_query",
+                serde_json::json!({ "callerOwner": "sub:bob", "queryId": "q-local" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_owner["cancelled"], serde_json::json!(false));
+        assert!(hits.lock().unwrap().is_empty());
+
+        let right_owner = handler
+            .control_action(
+                ctrl_ctx,
+                "cancel_local_query",
+                serde_json::json!({ "callerOwner": "sub:alice", "queryId": "q-local" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(right_owner["cancelled"], serde_json::json!(true));
+        assert_eq!(hits.lock().unwrap().len(), 1);
     }
 }

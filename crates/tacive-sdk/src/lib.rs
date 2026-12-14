@@ -25,7 +25,8 @@ pub use governor::{
     RpmMode, SLOT_RENEW_INTERVAL_MS, SLOT_TERM_MS, SlotGuard, SlotReleaser, SourceLimitConfig,
 };
 pub use handler::{
-    CallerIdentity, ControlCtx, Handler, HandlerError, HandlerManifest, RequestCtx, RuntimeHandle,
+    CallerIdentity, ControlCtx, Handler, HandlerError, HandlerManifest, QueryCancelForwarder,
+    RequestCtx, RuntimeHandle,
 };
 pub use logs::{AccessLogEntry, AccessLogSink, LogBatchExporter, LogBatcherConfig};
 pub use policy::{

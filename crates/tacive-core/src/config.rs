@@ -115,12 +115,21 @@ fn default_listen() -> String {
 
 /// Build tacive's hardened outbound HTTP client:
 /// - Never follows upstream `3xx` redirects automatically (prevents credential leaks and SSRF hops)
-/// - Enforces a 10-second TCP connect timeout.
-pub fn default_http_client() -> anyhow::Result<reqwest::Client> {
+/// - Enforces a 10-second TCP connect timeout
+/// - Validates resolved DNS IPs via [`net_guard::SsrfGuardDnsResolver`].
+pub fn hardened_http_client(block_private: bool) -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
+        .dns_resolver(Arc::new(crate::net_guard::SsrfGuardDnsResolver::new(
+            block_private,
+        )))
         .build()?)
+}
+
+/// Build tacive's default outbound HTTP client (`block_private = false`).
+pub fn default_http_client() -> anyhow::Result<reqwest::Client> {
+    hardened_http_client(false)
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -470,7 +479,7 @@ impl TaciveConfig {
             None => Arc::new(MemoryVaultStore::default()),
         };
 
-        let http_client = default_http_client()?;
+        let http_client = hardened_http_client(self.block_private_upstreams)?;
         let vault = Arc::new(Vault::new(sealer, store, http_client.clone()));
         let auth_providers = AuthProviderRegistry::with_official();
         let response_cache: Arc<dyn ResponseCache> = Arc::new(MemoryResponseCache::new());
@@ -602,7 +611,7 @@ pub async fn build_source_entry(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn build_source_entry_with_policy(
+pub async fn build_source_entry_with_policy(
     id: &str,
     cfg: &SourceConfig,
     connectors: &ConnectorRegistry,
@@ -733,11 +742,12 @@ pub(crate) async fn build_source_entry_with_policy(
                 SourceBuildError::Validation(format!("invalid postgres config: {e}"))
             })?;
             Arc::new(
-                PostgresHandler::new(
+                PostgresHandler::new_with_policy(
                     id.to_owned(),
                     pg_cfg,
                     Arc::clone(vault),
                     cfg.limits.max_concurrent,
+                    block_private_upstreams,
                 )
                 .map_err(SourceBuildError::Validation)?,
             )
@@ -759,11 +769,12 @@ pub(crate) async fn build_source_entry_with_policy(
             let mysql_cfg: MysqlSourceConfig = serde_json::from_value(settings)
                 .map_err(|e| SourceBuildError::Validation(format!("invalid mysql config: {e}")))?;
             Arc::new(
-                MysqlHandler::new(
+                MysqlHandler::new_with_policy(
                     id.to_owned(),
                     mysql_cfg,
                     Arc::clone(vault),
                     cfg.limits.max_concurrent,
+                    block_private_upstreams,
                 )
                 .map_err(SourceBuildError::Validation)?,
             )
@@ -798,11 +809,12 @@ pub(crate) async fn build_source_entry_with_policy(
             let mcp_cfg: McpSourceConfig = serde_json::from_value(settings)
                 .map_err(|e| SourceBuildError::Validation(format!("invalid mcp config: {e}")))?;
             Arc::new(
-                McpHandler::new(
+                McpHandler::new_with_policy(
                     id.to_owned(),
                     mcp_cfg,
                     http_client.clone(),
                     Arc::clone(vault),
+                    block_private_upstreams,
                 )
                 .map_err(SourceBuildError::Validation)?,
             )
@@ -1034,6 +1046,7 @@ pub(crate) async fn build_source_entry_with_policy(
         response_cache,
         capacity: normalized_capacity,
         capacity_coordinator,
+        query_cancel_forwarder: None,
     })
 }
 

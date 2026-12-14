@@ -124,6 +124,7 @@ async fn concurrency_cap_is_never_exceeded_under_burst() {
         .unwrap(),
     );
     state.sources.upsert(Arc::new(SourceEntry {
+        query_cancel_forwarder: None,
         id: "src".into(),
         handler,
         config: Arc::new(serde_json::json!({})),
@@ -192,6 +193,7 @@ async fn queue_overflow_and_timeout_return_429_and_504_with_retry_after() {
         .unwrap(),
     );
     state.sources.upsert(Arc::new(SourceEntry {
+        query_cancel_forwarder: None,
         id: "busy".into(),
         handler,
         config: Arc::new(serde_json::json!({})),
@@ -277,6 +279,7 @@ async fn streaming_response_holds_slot_until_eof_and_releases_on_disconnect() {
         .unwrap(),
     );
     state.sources.upsert(Arc::new(SourceEntry {
+        query_cancel_forwarder: None,
         id: "stream".into(),
         handler,
         config: Arc::new(serde_json::json!({})),
@@ -356,6 +359,7 @@ async fn ed25519_access_tokens_read_only_and_revocation_work_end_to_end() {
         .unwrap(),
     );
     state.sources.upsert(Arc::new(SourceEntry {
+        query_cancel_forwarder: None,
         id: "crm".into(),
         handler,
         config: Arc::new(serde_json::json!({})),
@@ -555,6 +559,7 @@ async fn custom_http_hooks_retry_429_and_feed_rate_hint_into_governor() {
         .await
         .unwrap();
     state.sources.upsert(Arc::new(SourceEntry {
+        query_cancel_forwarder: None,
         id: "custom-eu".into(),
         handler,
         config: Arc::new(serde_json::json!({})),
@@ -639,6 +644,7 @@ retry_max = 1
         .await
         .unwrap();
     state.sources.upsert(Arc::new(SourceEntry {
+        query_cancel_forwarder: None,
         id: "stripe".into(),
         handler,
         config: Arc::new(serde_json::json!({})),
@@ -721,6 +727,7 @@ async fn custom_community_handler_wraps_axum_router_behind_envelope() {
 
     let (state, logs) = empty_state(None);
     state.sources.upsert(Arc::new(SourceEntry {
+        query_cancel_forwarder: None,
         id: "echo".into(),
         handler: Arc::new(CustomEchoHandler::new()),
         config: Arc::new(serde_json::json!({})),
@@ -2542,6 +2549,7 @@ async fn response_cache_hits_skip_governor_isolate_callers_and_respect_vetoes() 
         "k1",
         &sk,
         &AccessTokenClaims {
+            ses: None,
             jti: "jti_alice".into(),
             src: "cached-api".into(),
             sub: Some("user:alice".into()),
@@ -2561,6 +2569,7 @@ async fn response_cache_hits_skip_governor_isolate_callers_and_respect_vetoes() 
         "k1",
         &sk,
         &AccessTokenClaims {
+            ses: None,
             jti: "jti_bob".into(),
             src: "cached-api".into(),
             sub: Some("user:bob".into()),
@@ -3203,6 +3212,7 @@ async fn postgres_handler_enforces_sql_policy_read_only_and_control_actions() {
         "k1",
         &sk,
         &AccessTokenClaims {
+            ses: None,
             jti: "jti_pg_ro".into(),
             src: "pg-prod".into(),
             sub: Some("agent:reader".into()),
@@ -3222,6 +3232,7 @@ async fn postgres_handler_enforces_sql_policy_read_only_and_control_actions() {
         "k1",
         &sk,
         &AccessTokenClaims {
+            ses: None,
             jti: "jti_pg_rw".into(),
             src: "pg-prod".into(),
             sub: Some("agent:writer".into()),
@@ -3485,6 +3496,7 @@ async fn mysql_handler_enforces_sql_policy_read_only_and_control_actions() {
         "k1",
         &sk,
         &AccessTokenClaims {
+            ses: None,
             jti: "jti_mysql_ro".into(),
             src: "mysql-prod".into(),
             sub: Some("agent:reader".into()),
@@ -3504,6 +3516,7 @@ async fn mysql_handler_enforces_sql_policy_read_only_and_control_actions() {
         "k1",
         &sk,
         &AccessTokenClaims {
+            ses: None,
             jti: "jti_mysql_rw".into(),
             src: "mysql-prod".into(),
             sub: Some("agent:writer".into()),
@@ -3897,6 +3910,7 @@ async fn mcp_handler_filters_tools_pins_schemas_and_enforces_tool_policy() {
         "k1",
         &sk,
         &AccessTokenClaims {
+            ses: None,
             jti: "jti_mcp_rw".into(),
             src: "mcp-prod".into(),
             sub: Some("agent:dev".into()),
@@ -3916,6 +3930,7 @@ async fn mcp_handler_filters_tools_pins_schemas_and_enforces_tool_policy() {
         "k1",
         &sk,
         &AccessTokenClaims {
+            ses: None,
             jti: "jti_mcp_ro".into(),
             src: "mcp-prod".into(),
             sub: Some("agent:reader".into()),
@@ -4479,6 +4494,7 @@ async fn sidecar_handler_supports_http_sql_and_mcp_modes_over_http_and_uds() {
         "k1",
         &sk,
         &AccessTokenClaims {
+            ses: None,
             jti: "jti_jdbc_ro".into(),
             src: "jdbc-prod".into(),
             sub: Some("analyst".into()),
@@ -5635,6 +5651,7 @@ async fn tacive_mcp_server_http_auth_scoping_envelope_and_pluggable_oauth() {
         "k1",
         &signing,
         &AccessTokenClaims {
+            ses: None,
             src: "api-main".to_owned(),
             jti: "jti-mcp-ro".to_owned(),
             sub: Some("agent:ro".to_owned()),

@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+use axum::body::{Body, to_bytes};
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
 use http::StatusCode;
 use http::{HeaderMap, HeaderName, HeaderValue};
 #[cfg(any(feature = "postgres", feature = "mysql"))]
@@ -148,6 +150,14 @@ pub(crate) struct CancelBody {
     pub query_id: String,
 }
 
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalCancelPayload {
+    pub caller_owner: String,
+    pub query_id: String,
+}
+
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -248,6 +258,61 @@ pub(crate) fn validate_query_id(raw: &str) -> Result<&str, HandlerError> {
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
 pub(crate) fn scoped_cancel_key(owner: &str, qid: &str) -> String {
     format!("{owner}\0{qid}")
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+pub(crate) async fn parse_cancel_request(
+    caller: &CallerIdentity,
+    req: http::Request<Body>,
+) -> Result<(String, String), HandlerError> {
+    let (_, body) = req.into_parts();
+    let bytes = to_bytes(body, 16 * 1024).await.map_err(|_| {
+        HandlerError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "cancel payload too large",
+        )
+    })?;
+    let body: CancelBody = serde_json::from_slice(&bytes).map_err(|e| {
+        HandlerError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            format!("invalid cancel JSON: {e}"),
+        )
+    })?;
+    let qid = validate_query_id(&body.query_id)?.to_owned();
+    let caller_owner = caller_owner_key(caller);
+    if caller_owner == "anonymous" {
+        return Err(HandlerError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "anonymous callers cannot cancel database queries",
+        ));
+    }
+    Ok((caller_owner, qid))
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+pub(crate) fn parse_local_cancel_payload(
+    payload: serde_json::Value,
+) -> Result<(String, String), HandlerError> {
+    let parsed: LocalCancelPayload = serde_json::from_value(payload).map_err(|e| {
+        HandlerError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            format!("invalid cancel_local_query payload: {e}"),
+        )
+    })?;
+    let owner = parsed.caller_owner.trim();
+    if owner.is_empty() || owner == "anonymous" {
+        return Err(HandlerError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "anonymous callers cannot cancel database queries",
+        ));
+    }
+    let qid = validate_query_id(&parsed.query_id)?.to_owned();
+    Ok((owner.to_owned(), qid))
 }
 
 #[cfg(any(feature = "postgres", feature = "mysql"))]

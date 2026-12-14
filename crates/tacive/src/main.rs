@@ -908,6 +908,7 @@ async fn run_cli(cmd: Command) -> anyhow::Result<()> {
                 let exp = iat.saturating_add(effective_ttl);
                 let jti = format!("tok_{}", Uuid::new_v4().simple());
                 let claims = AccessTokenClaims {
+                    ses: None,
                     jti: jti.clone(),
                     src: source.clone(),
                     sub: subject,

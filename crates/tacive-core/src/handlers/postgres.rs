@@ -25,10 +25,11 @@ use tokio_postgres::{NoTls, Row};
 use uuid::Uuid;
 
 use crate::handlers::db::{
-    ActiveCancelEntry, CancelBody, CancelRegistrationGuard, ColumnMeta, DbSecret, DbSslMode,
-    MAX_DB_BODY_BYTES, QueryRequestBody, QueryResultPayload, RowFormat, STRUCTURE_MAX_BYTES,
-    STRUCTURE_MAX_ROWS, add_governor_headers, caller_owner_key, register_cancel, scoped_cancel_key,
-    structure_table_allowed, validate_pem_certs, validate_query_id,
+    ActiveCancelEntry, CancelRegistrationGuard, ColumnMeta, DbSecret, DbSslMode, MAX_DB_BODY_BYTES,
+    QueryRequestBody, QueryResultPayload, RowFormat, STRUCTURE_MAX_BYTES, STRUCTURE_MAX_ROWS,
+    add_governor_headers, caller_owner_key, parse_cancel_request, parse_local_cancel_payload,
+    register_cancel, scoped_cancel_key, structure_table_allowed, validate_pem_certs,
+    validate_query_id,
 };
 use crate::handlers::http::acquire_options_from_headers;
 use crate::handlers::sql_policy::{SqlDialectKind, analyze_sql, build_sql_policy_input};
@@ -93,10 +94,15 @@ fn default_max_response_bytes() -> usize {
 impl PostgresSourceConfig {
     /// Validate connection, timeout, row/byte limits, and optional CA certificate PEM.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_with_policy(false)
+    }
+
+    /// Validate connection, timeout, row/byte limits, CA certificate PEM, and private-network policy.
+    pub fn validate_with_policy(&self, block_private: bool) -> Result<(), String> {
         if self.host.trim().is_empty() {
             return Err("postgres.host cannot be empty".to_owned());
         }
-        crate::net_guard::validate_host_str(&self.host, false)
+        crate::net_guard::validate_host_str(&self.host, block_private)
             .map_err(|e| format!("invalid postgres.host: {e}"))?;
         if self.database.trim().is_empty() {
             return Err("postgres.database cannot be empty".to_owned());
@@ -162,6 +168,7 @@ pub struct PostgresHandler {
     config: PostgresSourceConfig,
     vault: Arc<Vault>,
     max_pool_size: usize,
+    block_private: bool,
     pool: OnceCell<PgPoolKind>,
     cancels: Arc<Mutex<HashMap<String, ActiveCancelEntry<tokio_postgres::CancelToken>>>>,
 }
@@ -173,18 +180,34 @@ impl PostgresHandler {
         vault: Arc<Vault>,
         max_concurrent: u32,
     ) -> Result<Self, String> {
-        config.validate()?;
+        Self::new_with_policy(source_id, config, vault, max_concurrent, false)
+    }
+
+    pub fn new_with_policy(
+        source_id: String,
+        config: PostgresSourceConfig,
+        vault: Arc<Vault>,
+        max_concurrent: u32,
+        block_private: bool,
+    ) -> Result<Self, String> {
+        config.validate_with_policy(block_private)?;
         Ok(Self {
             source_id,
             config,
             vault,
             max_pool_size: max_concurrent.max(1) as usize,
+            block_private,
             pool: OnceCell::new(),
             cancels: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
     async fn get_or_init_pool(&self) -> Result<&PgPoolKind, HandlerError> {
+        if self.block_private {
+            crate::net_guard::resolve_and_validate_host(&self.config.host, self.config.port, true)
+                .await
+                .map_err(|msg| HandlerError::new(StatusCode::FORBIDDEN, "blocked_upstream", msg))?;
+        }
         self.pool
             .get_or_try_init(|| async {
                 let raw_secret = self.vault.get_secret(&self.source_id).await?;
@@ -710,44 +733,16 @@ impl PostgresHandler {
         Ok(resp)
     }
 
-    async fn handle_cancel(
+    async fn cancel_local_query(
         &self,
-        ctx: RequestCtx,
-        req: http::Request<Body>,
-    ) -> Result<Response, HandlerError> {
-        let (_, body) = req.into_parts();
-        let bytes = to_bytes(body, 16 * 1024).await.map_err(|_| {
-            HandlerError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "payload_too_large",
-                "cancel payload too large",
-            )
-        })?;
-        let body: CancelBody = serde_json::from_slice(&bytes).map_err(|e| {
-            HandlerError::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                format!("invalid cancel JSON: {e}"),
-            )
-        })?;
-        let qid = validate_query_id(&body.query_id)?;
-        let caller_owner = caller_owner_key(&ctx.caller);
-        if caller_owner == "anonymous" {
-            return Err(HandlerError::new(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "anonymous callers cannot cancel database queries",
-            ));
-        }
-        let cancel_key = scoped_cancel_key(&caller_owner, qid);
+        caller_owner: &str,
+        qid: &str,
+    ) -> Result<bool, HandlerError> {
+        let cancel_key = scoped_cancel_key(caller_owner, qid);
         let token = {
             let map = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
             let Some(active) = map.get(&cancel_key) else {
-                return Err(HandlerError::new(
-                    StatusCode::NOT_FOUND,
-                    "query_not_found",
-                    format!("no active query `{qid}`"),
-                ));
+                return Ok(false);
             };
             if active.owner != caller_owner {
                 return Err(HandlerError::new(
@@ -766,6 +761,28 @@ impl PostgresHandler {
         )
         .await
         .map_err(|msg| HandlerError::new(StatusCode::BAD_GATEWAY, "pg_cancel_failed", msg))?;
+
+        Ok(true)
+    }
+
+    async fn handle_cancel(
+        &self,
+        ctx: RequestCtx,
+        req: http::Request<Body>,
+    ) -> Result<Response, HandlerError> {
+        let (caller_owner, qid) = parse_cancel_request(&ctx.caller, req).await?;
+        let cancelled = if self.cancel_local_query(&caller_owner, &qid).await? {
+            true
+        } else {
+            ctx.forward_cancel(&caller_owner, &qid).await?
+        };
+        if !cancelled {
+            return Err(HandlerError::new(
+                StatusCode::NOT_FOUND,
+                "query_not_found",
+                format!("no active query `{qid}`"),
+            ));
+        }
 
         Ok(axum::Json(serde_json::json!({
             "queryId": qid,
@@ -827,8 +844,13 @@ impl Handler for PostgresHandler {
         &self,
         _ctx: ControlCtx,
         action: &str,
-        _payload: serde_json::Value,
+        payload: serde_json::Value,
     ) -> Result<serde_json::Value, HandlerError> {
+        if action == "cancel_local_query" {
+            let (caller_owner, qid) = parse_local_cancel_payload(payload)?;
+            let cancelled = self.cancel_local_query(&caller_owner, &qid).await?;
+            return Ok(serde_json::json!({ "cancelled": cancelled }));
+        }
         if action != "preflight" {
             return Err(HandlerError::unsupported(format!(
                 "unknown postgres control action `{action}`"
@@ -1200,6 +1222,11 @@ mod tests {
         let mut internal_host = valid_cfg();
         internal_host.host = "db.internal".to_owned();
         assert!(internal_host.validate().is_ok());
+        assert!(internal_host.validate_with_policy(true).is_err());
+
+        let mut loopback_host = valid_cfg();
+        loopback_host.host = "127.0.0.1".to_owned();
+        assert!(loopback_host.validate_with_policy(true).is_err());
 
         let mut ca_on_require = valid_cfg();
         ca_on_require.ssl_mode = PgSslMode::Require;

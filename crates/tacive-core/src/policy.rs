@@ -8,7 +8,7 @@
 //! - `pri` (`group:*`, `user:*`) adds grant sets to the baseline policy;
 //!   `via` (`token:*`, `connector:*`) and inline token `allow` narrow it.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 
 use regex::{Regex, RegexBuilder};
@@ -251,6 +251,1247 @@ fn normalize_raw_policy(policy: &SourcePolicy) -> Result<SourcePolicy, String> {
 /// `PolicyStatement` document while validating every action, resource, condition, and grant.
 pub fn canonicalize_source_policy(policy: &SourcePolicy) -> Result<SourcePolicy, String> {
     Ok(CompiledPolicy::compile(policy)?.canonical())
+}
+
+const VALID_STATEMENT_FIELDS: &[&str] = &[
+    "id",
+    "description",
+    "effect",
+    "actions",
+    "resources",
+    "when",
+];
+
+const VALID_SOURCE_POLICY_FIELDS: &[&str] = &["statements", "allow", "deny", "rules", "grants"];
+
+const VALID_CONDITION_OPERATORS: &[&str] = &[
+    "eq", "neq", "in", "prefix", "glob", "regex", "lt", "lte", "gt", "gte", "cidr", "exists",
+];
+
+const POLICY_MAX_RAW_JSON_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyDiagnosticSeverity {
+    Error,
+    Warning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyDiagnostic {
+    pub severity: PolicyDiagnosticSeverity,
+    pub code: String,
+    pub path: String,
+    pub statement_index: Option<usize>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyValidationReport {
+    pub valid: bool,
+    pub errors: Vec<PolicyDiagnostic>,
+    pub warnings: Vec<PolicyDiagnostic>,
+    pub canonical: Option<SourcePolicy>,
+}
+
+impl PolicyDiagnostic {
+    fn error(
+        code: &str,
+        path: impl Into<String>,
+        statement_index: Option<usize>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            severity: PolicyDiagnosticSeverity::Error,
+            code: code.to_owned(),
+            path: path.into(),
+            statement_index,
+            message: message.into(),
+        }
+    }
+
+    fn warning(
+        code: &str,
+        path: impl Into<String>,
+        statement_index: Option<usize>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            severity: PolicyDiagnosticSeverity::Warning,
+            code: code.to_owned(),
+            path: path.into(),
+            statement_index,
+            message: message.into(),
+        }
+    }
+}
+
+/// Parse and validate a raw Mini-IAM policy JSON string (either an array of statements or a
+/// full [`SourcePolicy`] object), collecting all structural/compiler errors and warnings.
+pub fn validate_policy_json(raw_json: &str, protocol_hint: Option<&str>) -> PolicyValidationReport {
+    if raw_json.len() > POLICY_MAX_RAW_JSON_BYTES {
+        return PolicyValidationReport {
+            valid: false,
+            errors: vec![PolicyDiagnostic::error(
+                "policy_too_large",
+                "$",
+                None,
+                format!("Policy JSON exceeds max {POLICY_MAX_RAW_JSON_BYTES} bytes."),
+            )],
+            warnings: Vec::new(),
+            canonical: None,
+        };
+    }
+
+    let root = match parse_json_strict_no_dup_keys(raw_json.as_bytes()) {
+        Ok(val) => val,
+        Err(err) => {
+            return PolicyValidationReport {
+                valid: false,
+                errors: vec![PolicyDiagnostic::error(
+                    "json_syntax",
+                    "$",
+                    None,
+                    format!("Invalid JSON: {err}"),
+                )],
+                warnings: Vec::new(),
+                canonical: None,
+            };
+        }
+    };
+
+    let mut errors = Vec::new();
+    let parsed_policy = match root {
+        serde_json::Value::Array(items) => {
+            let statements =
+                validate_json_statement_array(&items, "statements", None, true, &mut errors);
+            SourcePolicy {
+                statements,
+                ..SourcePolicy::default()
+            }
+        }
+        serde_json::Value::Object(map) => validate_json_source_policy_object(&map, &mut errors),
+        _ => {
+            errors.push(PolicyDiagnostic::error(
+                "invalid_root",
+                "$",
+                None,
+                "Policy JSON must be an array of rule objects or a SourcePolicy object.",
+            ));
+            SourcePolicy::default()
+        }
+    };
+
+    finalize_validation_report(&parsed_policy, protocol_hint, errors)
+}
+
+/// Validate an already-deserialized [`SourcePolicy`], collecting all structural errors and
+/// non-blocking semantic warnings alongside its compiled canonical form.
+pub fn validate_source_policy(
+    policy: &SourcePolicy,
+    protocol_hint: Option<&str>,
+) -> PolicyValidationReport {
+    let mut errors = Vec::new();
+    let mut normalized_statements = Vec::new();
+
+    for (idx, stmt) in policy.statements.iter().enumerate() {
+        let path = format!("statements[{idx}]");
+        validate_typed_statement(stmt, &path, Some(idx), &mut errors);
+        normalized_statements.push(stmt.clone());
+    }
+
+    for (idx, line) in policy.allow.iter().enumerate() {
+        let path = format!("allow[{idx}]");
+        match parse_shorthand_statement(PolicyEffect::Allow, line) {
+            Ok(stmt) => {
+                validate_typed_statement(&stmt, &path, None, &mut errors);
+                normalized_statements.push(stmt);
+            }
+            Err(msg) => errors.push(PolicyDiagnostic::error(
+                "invalid_shorthand",
+                path,
+                None,
+                msg,
+            )),
+        }
+    }
+
+    for (idx, line) in policy.deny.iter().enumerate() {
+        let path = format!("deny[{idx}]");
+        match parse_shorthand_statement(PolicyEffect::Deny, line) {
+            Ok(stmt) => {
+                validate_typed_statement(&stmt, &path, None, &mut errors);
+                normalized_statements.push(stmt);
+            }
+            Err(msg) => errors.push(PolicyDiagnostic::error(
+                "invalid_shorthand",
+                path,
+                None,
+                msg,
+            )),
+        }
+    }
+
+    for (idx, rule) in policy.rules.iter().enumerate() {
+        let path = format!("rules[{idx}]");
+        match statement_from_legacy(rule) {
+            Ok(stmt) => {
+                validate_typed_statement(&stmt, &path, None, &mut errors);
+                normalized_statements.push(stmt);
+            }
+            Err(msg) => errors.push(PolicyDiagnostic::error(
+                "invalid_legacy_rule",
+                path,
+                None,
+                msg,
+            )),
+        }
+    }
+
+    if normalized_statements.len() > POLICY_MAX_STATEMENTS {
+        errors.push(PolicyDiagnostic::error(
+            "too_many_statements",
+            "statements",
+            None,
+            format!("Policy exceeds max {POLICY_MAX_STATEMENTS} baseline statements."),
+        ));
+    }
+
+    if policy.grants.len() > POLICY_MAX_GRANTS {
+        errors.push(PolicyDiagnostic::error(
+            "too_many_grants",
+            "grants",
+            None,
+            format!("Policy exceeds max {POLICY_MAX_GRANTS} grants."),
+        ));
+    }
+
+    let mut grants = BTreeMap::new();
+    for (key, entry) in &policy.grants {
+        let grant_path = format!("grants.{key}");
+        if !valid_grant_key(key) {
+            errors.push(PolicyDiagnostic::error(
+                "invalid_grant_key",
+                &grant_path,
+                None,
+                format!("Policy grant key `{key}` must match `(group|user|token|connector):<id>`."),
+            ));
+        }
+
+        let mut raw_grant = Vec::new();
+        match entry {
+            GrantEntry::Statements(list) => {
+                for (idx, stmt) in list.iter().enumerate() {
+                    validate_typed_statement(
+                        stmt,
+                        &format!("{grant_path}[{idx}]"),
+                        None,
+                        &mut errors,
+                    );
+                    raw_grant.push(stmt.clone());
+                }
+            }
+            GrantEntry::LegacyRules(rules) => {
+                for (idx, rule) in rules.iter().enumerate() {
+                    let rule_path = format!("{grant_path}[{idx}]");
+                    match statement_from_legacy(rule) {
+                        Ok(stmt) => {
+                            validate_typed_statement(&stmt, &rule_path, None, &mut errors);
+                            raw_grant.push(stmt);
+                        }
+                        Err(msg) => errors.push(PolicyDiagnostic::error(
+                            "invalid_legacy_rule",
+                            rule_path,
+                            None,
+                            msg,
+                        )),
+                    }
+                }
+            }
+            GrantEntry::Shorthands(lines) => {
+                for (idx, line) in lines.iter().enumerate() {
+                    let line_path = format!("{grant_path}[{idx}]");
+                    match parse_shorthand_statement(PolicyEffect::Allow, line) {
+                        Ok(stmt) => {
+                            validate_typed_statement(&stmt, &line_path, None, &mut errors);
+                            raw_grant.push(stmt);
+                        }
+                        Err(msg) => errors.push(PolicyDiagnostic::error(
+                            "invalid_shorthand",
+                            line_path,
+                            None,
+                            msg,
+                        )),
+                    }
+                }
+            }
+        }
+
+        if raw_grant.len() > POLICY_MAX_STATEMENTS {
+            errors.push(PolicyDiagnostic::error(
+                "too_many_statements",
+                grant_path,
+                None,
+                format!("Policy grant `{key}` exceeds max {POLICY_MAX_STATEMENTS} statements."),
+            ));
+        }
+        grants.insert(key.clone(), GrantEntry::Statements(raw_grant));
+    }
+
+    let normalized = SourcePolicy {
+        statements: normalized_statements,
+        allow: Vec::new(),
+        deny: Vec::new(),
+        rules: Vec::new(),
+        grants,
+    };
+
+    finalize_validation_report(&normalized, protocol_hint, errors)
+}
+
+fn finalize_validation_report(
+    policy: &SourcePolicy,
+    protocol_hint: Option<&str>,
+    mut errors: Vec<PolicyDiagnostic>,
+) -> PolicyValidationReport {
+    if !errors.is_empty() {
+        return PolicyValidationReport {
+            valid: false,
+            errors,
+            warnings: Vec::new(),
+            canonical: None,
+        };
+    }
+
+    match CompiledPolicy::compile(policy) {
+        Ok(compiled) => {
+            let canonical = compiled.canonical();
+            let mut warnings = Vec::new();
+            collect_policy_warnings(&canonical.statements, protocol_hint, &mut warnings);
+            PolicyValidationReport {
+                valid: true,
+                errors,
+                warnings,
+                canonical: Some(canonical),
+            }
+        }
+        Err(msg) => {
+            errors.push(PolicyDiagnostic::error("compile_error", "$", None, msg));
+            PolicyValidationReport {
+                valid: false,
+                errors,
+                warnings: Vec::new(),
+                canonical: None,
+            }
+        }
+    }
+}
+
+fn validate_json_source_policy_object(
+    map: &serde_json::Map<String, serde_json::Value>,
+    errors: &mut Vec<PolicyDiagnostic>,
+) -> SourcePolicy {
+    for key in map.keys() {
+        if !VALID_SOURCE_POLICY_FIELDS.contains(&key.as_str()) {
+            errors.push(PolicyDiagnostic::error(
+                "unknown_field",
+                key.as_str(),
+                None,
+                format!(
+                    "Unknown policy field `{key}`. Allowed fields: {}.",
+                    VALID_SOURCE_POLICY_FIELDS.join(", ")
+                ),
+            ));
+        }
+    }
+
+    let mut statements = Vec::new();
+    if let Some(val) = map.get("statements") {
+        match val.as_array() {
+            Some(items) => {
+                statements.extend(validate_json_statement_array(
+                    items,
+                    "statements",
+                    None,
+                    true,
+                    errors,
+                ));
+            }
+            None => errors.push(PolicyDiagnostic::error(
+                "invalid_field_type",
+                "statements",
+                None,
+                "`statements` must be an array of rule objects.",
+            )),
+        }
+    }
+
+    for (field, effect) in [("allow", PolicyEffect::Allow), ("deny", PolicyEffect::Deny)] {
+        if let Some(val) = map.get(field) {
+            match val.as_array() {
+                Some(lines) => {
+                    for (idx, item) in lines.iter().enumerate() {
+                        let path = format!("{field}[{idx}]");
+                        match item.as_str() {
+                            Some(line) => match parse_shorthand_statement(effect, line) {
+                                Ok(stmt) => {
+                                    validate_typed_statement(&stmt, &path, None, errors);
+                                    statements.push(stmt);
+                                }
+                                Err(msg) => errors.push(PolicyDiagnostic::error(
+                                    "invalid_shorthand",
+                                    path,
+                                    None,
+                                    msg,
+                                )),
+                            },
+                            None => errors.push(PolicyDiagnostic::error(
+                                "invalid_field_type",
+                                path,
+                                None,
+                                format!("Each entry in `{field}` must be a shorthand string."),
+                            )),
+                        }
+                    }
+                }
+                None => errors.push(PolicyDiagnostic::error(
+                    "invalid_field_type",
+                    field,
+                    None,
+                    format!("`{field}` must be an array of shorthand strings."),
+                )),
+            }
+        }
+    }
+
+    if let Some(val) = map.get("rules") {
+        match val.as_array() {
+            Some(rules) => {
+                for (idx, item) in rules.iter().enumerate() {
+                    let path = format!("rules[{idx}]");
+                    match serde_json::from_value::<LegacyPolicyRule>(item.clone()) {
+                        Ok(rule) => match statement_from_legacy(&rule) {
+                            Ok(stmt) => {
+                                validate_typed_statement(&stmt, &path, None, errors);
+                                statements.push(stmt);
+                            }
+                            Err(msg) => errors.push(PolicyDiagnostic::error(
+                                "invalid_legacy_rule",
+                                path,
+                                None,
+                                msg,
+                            )),
+                        },
+                        Err(err) => errors.push(PolicyDiagnostic::error(
+                            "invalid_legacy_rule",
+                            path,
+                            None,
+                            format!("Invalid legacy rule: {err}"),
+                        )),
+                    }
+                }
+            }
+            None => errors.push(PolicyDiagnostic::error(
+                "invalid_field_type",
+                "rules",
+                None,
+                "`rules` must be an array of legacy `{ methods, path }` objects.",
+            )),
+        }
+    }
+
+    if statements.len() > POLICY_MAX_STATEMENTS {
+        errors.push(PolicyDiagnostic::error(
+            "too_many_statements",
+            "statements",
+            None,
+            format!("Policy exceeds max {POLICY_MAX_STATEMENTS} baseline statements."),
+        ));
+    }
+
+    let mut grants = BTreeMap::new();
+    if let Some(val) = map.get("grants") {
+        match val.as_object() {
+            Some(grant_map) => {
+                if grant_map.len() > POLICY_MAX_GRANTS {
+                    errors.push(PolicyDiagnostic::error(
+                        "too_many_grants",
+                        "grants",
+                        None,
+                        format!("Policy exceeds max {POLICY_MAX_GRANTS} grants."),
+                    ));
+                }
+                for (key, entry_val) in grant_map {
+                    let grant_path = format!("grants.{key}");
+                    if !valid_grant_key(key) {
+                        errors.push(PolicyDiagnostic::error(
+                            "invalid_grant_key",
+                            &grant_path,
+                            None,
+                            format!("Policy grant key `{key}` must match `(group|user|token|connector):<id>`."),
+                        ));
+                    }
+                    let Some(items) = entry_val.as_array() else {
+                        errors.push(PolicyDiagnostic::error(
+                            "invalid_field_type",
+                            &grant_path,
+                            None,
+                            format!("Grant `{key}` must be an array of rule objects or shorthand strings."),
+                        ));
+                        continue;
+                    };
+                    if items.len() > POLICY_MAX_STATEMENTS {
+                        errors.push(PolicyDiagnostic::error(
+                            "too_many_statements",
+                            &grant_path,
+                            None,
+                            format!(
+                                "Policy grant `{key}` exceeds max {POLICY_MAX_STATEMENTS} statements."
+                            ),
+                        ));
+                    }
+                    if items.iter().all(|v| v.is_string()) {
+                        let mut parsed_stmts = Vec::new();
+                        for (idx, line_val) in items.iter().enumerate() {
+                            let line_path = format!("{grant_path}[{idx}]");
+                            let line = line_val.as_str().unwrap_or_default();
+                            match parse_shorthand_statement(PolicyEffect::Allow, line) {
+                                Ok(stmt) => {
+                                    validate_typed_statement(&stmt, &line_path, None, errors);
+                                    parsed_stmts.push(stmt);
+                                }
+                                Err(msg) => errors.push(PolicyDiagnostic::error(
+                                    "invalid_shorthand",
+                                    line_path,
+                                    None,
+                                    msg,
+                                )),
+                            }
+                        }
+                        grants.insert(key.clone(), GrantEntry::Statements(parsed_stmts));
+                    } else if items
+                        .first()
+                        .and_then(|v| v.as_object())
+                        .is_some_and(|o| o.contains_key("methods") && !o.contains_key("effect"))
+                    {
+                        let mut parsed_stmts = Vec::new();
+                        for (idx, item) in items.iter().enumerate() {
+                            let rule_path = format!("{grant_path}[{idx}]");
+                            match serde_json::from_value::<LegacyPolicyRule>(item.clone()) {
+                                Ok(rule) => match statement_from_legacy(&rule) {
+                                    Ok(stmt) => {
+                                        validate_typed_statement(&stmt, &rule_path, None, errors);
+                                        parsed_stmts.push(stmt);
+                                    }
+                                    Err(msg) => errors.push(PolicyDiagnostic::error(
+                                        "invalid_legacy_rule",
+                                        rule_path,
+                                        None,
+                                        msg,
+                                    )),
+                                },
+                                Err(err) => errors.push(PolicyDiagnostic::error(
+                                    "invalid_legacy_rule",
+                                    rule_path,
+                                    None,
+                                    format!("Invalid legacy grant rule: {err}"),
+                                )),
+                            }
+                        }
+                        grants.insert(key.clone(), GrantEntry::Statements(parsed_stmts));
+                    } else {
+                        let parsed_stmts =
+                            validate_json_statement_array(items, &grant_path, None, false, errors);
+                        grants.insert(key.clone(), GrantEntry::Statements(parsed_stmts));
+                    }
+                }
+            }
+            None => errors.push(PolicyDiagnostic::error(
+                "invalid_field_type",
+                "grants",
+                None,
+                "`grants` must be an object keyed by `(group|user|token|connector):<id>`.",
+            )),
+        }
+    }
+
+    SourcePolicy {
+        statements,
+        allow: Vec::new(),
+        deny: Vec::new(),
+        rules: Vec::new(),
+        grants,
+    }
+}
+
+fn validate_json_statement_array(
+    items: &[serde_json::Value],
+    prefix: &str,
+    stmt_index_base: Option<usize>,
+    enforce_limit: bool,
+    errors: &mut Vec<PolicyDiagnostic>,
+) -> Vec<PolicyStatement> {
+    if enforce_limit && items.len() > POLICY_MAX_STATEMENTS {
+        errors.push(PolicyDiagnostic::error(
+            "too_many_statements",
+            prefix,
+            None,
+            format!("Policy exceeds max {POLICY_MAX_STATEMENTS} baseline statements."),
+        ));
+    }
+
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let path = format!("{prefix}[{idx}]");
+        let stmt_idx = stmt_index_base.map_or(Some(idx), |base| Some(base + idx));
+        if let Some(stmt) = validate_json_statement(item, &path, stmt_idx, errors) {
+            out.push(stmt);
+        }
+    }
+    out
+}
+
+fn unknown_field_hint(field: &str) -> Option<&'static str> {
+    match field {
+        "action" | "methods" | "verbs" => Some("Did you mean `actions`?"),
+        "resource" | "path" | "paths" => Some("Did you mean `resources`?"),
+        "condition" | "conditions" | "where" => Some("Did you mean `when`?"),
+        "note" | "comment" => Some("Did you mean `description`?"),
+        "sid" => Some("Did you mean `id`?"),
+        _ => None,
+    }
+}
+
+fn validate_json_statement(
+    val: &serde_json::Value,
+    path: &str,
+    stmt_idx: Option<usize>,
+    errors: &mut Vec<PolicyDiagnostic>,
+) -> Option<PolicyStatement> {
+    let Some(obj) = val.as_object() else {
+        errors.push(PolicyDiagnostic::error(
+            "invalid_statement",
+            path,
+            stmt_idx,
+            "Each rule must be a JSON object.",
+        ));
+        return None;
+    };
+
+    for key in obj.keys() {
+        if !VALID_STATEMENT_FIELDS.contains(&key.as_str()) {
+            let hint = unknown_field_hint(key)
+                .map(|h| format!(" {h}"))
+                .unwrap_or_default();
+            errors.push(PolicyDiagnostic::error(
+                "unknown_field",
+                format!("{path}.{key}"),
+                stmt_idx,
+                format!(
+                    "Unknown rule field `{key}`.{hint} Allowed fields: {}.",
+                    VALID_STATEMENT_FIELDS.join(", ")
+                ),
+            ));
+        }
+    }
+
+    let id = match obj.get("id") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            errors.push(PolicyDiagnostic::error(
+                "invalid_field_type",
+                format!("{path}.id"),
+                stmt_idx,
+                "`id` must be a string.",
+            ));
+            None
+        }
+    };
+
+    let description = match obj.get("description") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            errors.push(PolicyDiagnostic::error(
+                "invalid_field_type",
+                format!("{path}.description"),
+                stmt_idx,
+                "`description` must be a string.",
+            ));
+            None
+        }
+    };
+
+    let effect = match obj.get("effect") {
+        None => {
+            errors.push(PolicyDiagnostic::error(
+                "missing_field",
+                format!("{path}.effect"),
+                stmt_idx,
+                "Rule is missing required `effect` (\"allow\" or \"deny\").",
+            ));
+            None
+        }
+        Some(serde_json::Value::String(s)) if s == "allow" => Some(PolicyEffect::Allow),
+        Some(serde_json::Value::String(s)) if s == "deny" => Some(PolicyEffect::Deny),
+        Some(other) => {
+            errors.push(PolicyDiagnostic::error(
+                "invalid_effect",
+                format!("{path}.effect"),
+                stmt_idx,
+                format!("`effect` must be \"allow\" or \"deny\" (got {other})."),
+            ));
+            None
+        }
+    };
+
+    let mut actions = Vec::new();
+    match obj.get("actions") {
+        None => errors.push(PolicyDiagnostic::error(
+            "missing_field",
+            format!("{path}.actions"),
+            stmt_idx,
+            "Rule is missing required `actions` array.",
+        )),
+        Some(serde_json::Value::Array(arr)) => {
+            if arr.is_empty() {
+                errors.push(PolicyDiagnostic::error(
+                    "empty_actions",
+                    format!("{path}.actions"),
+                    stmt_idx,
+                    "Policy statement needs at least one action.",
+                ));
+            }
+            if arr.len() > POLICY_MAX_ACTIONS {
+                errors.push(PolicyDiagnostic::error(
+                    "too_many_actions",
+                    format!("{path}.actions"),
+                    stmt_idx,
+                    format!("Policy statement exceeds max {POLICY_MAX_ACTIONS} actions."),
+                ));
+            }
+            for (idx, elem) in arr.iter().enumerate() {
+                let elem_path = format!("{path}.actions[{idx}]");
+                match elem.as_str() {
+                    Some(raw) => {
+                        if let Err(msg) = compile_action(raw) {
+                            errors.push(PolicyDiagnostic::error(
+                                "invalid_action",
+                                elem_path,
+                                stmt_idx,
+                                msg,
+                            ));
+                        } else {
+                            actions.push(raw.to_owned());
+                        }
+                    }
+                    None => errors.push(PolicyDiagnostic::error(
+                        "invalid_field_type",
+                        elem_path,
+                        stmt_idx,
+                        "Each action must be a string (e.g. \"http:GET\" or \"sql:select\").",
+                    )),
+                }
+            }
+        }
+        Some(_) => errors.push(PolicyDiagnostic::error(
+            "invalid_field_type",
+            format!("{path}.actions"),
+            stmt_idx,
+            "`actions` must be an array of action strings.",
+        )),
+    }
+
+    let mut resources = Vec::new();
+    match obj.get("resources") {
+        None => errors.push(PolicyDiagnostic::error(
+            "missing_field",
+            format!("{path}.resources"),
+            stmt_idx,
+            "Rule is missing required `resources` array.",
+        )),
+        Some(serde_json::Value::Array(arr)) => {
+            if arr.is_empty() {
+                errors.push(PolicyDiagnostic::error(
+                    "empty_resources",
+                    format!("{path}.resources"),
+                    stmt_idx,
+                    "Policy statement needs at least one resource.",
+                ));
+            }
+            if arr.len() > POLICY_MAX_RESOURCES {
+                errors.push(PolicyDiagnostic::error(
+                    "too_many_resources",
+                    format!("{path}.resources"),
+                    stmt_idx,
+                    format!("Policy statement exceeds max {POLICY_MAX_RESOURCES} resources."),
+                ));
+            }
+            for (idx, elem) in arr.iter().enumerate() {
+                let elem_path = format!("{path}.resources[{idx}]");
+                match elem.as_str() {
+                    Some(raw) => {
+                        if let Err(msg) = compile_resource(raw) {
+                            errors.push(PolicyDiagnostic::error(
+                                "invalid_resource",
+                                elem_path,
+                                stmt_idx,
+                                msg,
+                            ));
+                        } else {
+                            resources.push(raw.to_owned());
+                        }
+                    }
+                    None => errors.push(PolicyDiagnostic::error(
+                        "invalid_field_type",
+                        elem_path,
+                        stmt_idx,
+                        "Each resource must be a string (e.g. \"/v1/**\" or \"public.*\").",
+                    )),
+                }
+            }
+        }
+        Some(_) => errors.push(PolicyDiagnostic::error(
+            "invalid_field_type",
+            format!("{path}.resources"),
+            stmt_idx,
+            "`resources` must be an array of resource strings.",
+        )),
+    }
+
+    let mut when = BTreeMap::new();
+    match obj.get("when") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Object(cond_map)) => {
+            if cond_map.len() > POLICY_MAX_CONDITIONS {
+                errors.push(PolicyDiagnostic::error(
+                    "too_many_conditions",
+                    format!("{path}.when"),
+                    stmt_idx,
+                    format!("Policy statement exceeds max {POLICY_MAX_CONDITIONS} conditions."),
+                ));
+            }
+            for (attr, op_val) in cond_map {
+                let cond_path = format!("{path}.when.{attr}");
+                if attr.trim().is_empty() {
+                    errors.push(PolicyDiagnostic::error(
+                        "empty_condition_key",
+                        format!("{path}.when"),
+                        stmt_idx,
+                        "Condition attribute name cannot be empty.",
+                    ));
+                    continue;
+                }
+                if let Some(op) =
+                    validate_json_condition_op(attr, op_val, &cond_path, stmt_idx, errors)
+                {
+                    when.insert(attr.clone(), op);
+                }
+            }
+        }
+        Some(_) => errors.push(PolicyDiagnostic::error(
+            "invalid_field_type",
+            format!("{path}.when"),
+            stmt_idx,
+            "`when` must be an object mapping attribute names to condition operators.",
+        )),
+    }
+
+    effect.map(|eff| PolicyStatement {
+        id,
+        description,
+        effect: eff,
+        actions,
+        resources,
+        when,
+    })
+}
+
+fn validate_json_condition_op(
+    attr: &str,
+    val: &serde_json::Value,
+    path: &str,
+    stmt_idx: Option<usize>,
+    errors: &mut Vec<PolicyDiagnostic>,
+) -> Option<ConditionOp> {
+    let Some(map) = val.as_object() else {
+        errors.push(PolicyDiagnostic::error(
+            "invalid_condition",
+            path,
+            stmt_idx,
+            format!(
+                "Condition for `{attr}` must be an object with one operator (e.g. `{{\"eq\": ...}}`)."
+            ),
+        ));
+        return None;
+    };
+
+    if map.len() != 1 {
+        errors.push(PolicyDiagnostic::error(
+            "invalid_condition",
+            path,
+            stmt_idx,
+            format!(
+                "Condition for `{attr}` must specify exactly one operator (got {}).",
+                map.len()
+            ),
+        ));
+        return None;
+    }
+
+    let op_name = map.keys().next().map(String::as_str).unwrap_or_default();
+    if !VALID_CONDITION_OPERATORS.contains(&op_name) {
+        errors.push(PolicyDiagnostic::error(
+            "invalid_condition_operator",
+            format!("{path}.{op_name}"),
+            stmt_idx,
+            format!(
+                "Unknown condition operator `{op_name}` on `{attr}`. Valid operators: {}.",
+                VALID_CONDITION_OPERATORS.join(", ")
+            ),
+        ));
+        return None;
+    }
+
+    let op: ConditionOp = match serde_json::from_value(val.clone()) {
+        Ok(op) => op,
+        Err(err) => {
+            errors.push(PolicyDiagnostic::error(
+                "invalid_condition",
+                format!("{path}.{op_name}"),
+                stmt_idx,
+                format!("Invalid `{op_name}` condition value on `{attr}`: {err}"),
+            ));
+            return None;
+        }
+    };
+
+    if let Err(msg) = compile_condition(&op) {
+        errors.push(PolicyDiagnostic::error(
+            "invalid_condition",
+            format!("{path}.{op_name}"),
+            stmt_idx,
+            msg,
+        ));
+        return None;
+    }
+
+    Some(op)
+}
+
+fn validate_typed_statement(
+    stmt: &PolicyStatement,
+    path: &str,
+    stmt_idx: Option<usize>,
+    errors: &mut Vec<PolicyDiagnostic>,
+) {
+    if stmt.actions.is_empty() {
+        errors.push(PolicyDiagnostic::error(
+            "empty_actions",
+            format!("{path}.actions"),
+            stmt_idx,
+            "Policy statement needs at least one action.",
+        ));
+    } else if stmt.actions.len() > POLICY_MAX_ACTIONS {
+        errors.push(PolicyDiagnostic::error(
+            "too_many_actions",
+            format!("{path}.actions"),
+            stmt_idx,
+            format!("Policy statement exceeds max {POLICY_MAX_ACTIONS} actions."),
+        ));
+    }
+
+    for (idx, raw) in stmt.actions.iter().enumerate() {
+        if let Err(msg) = compile_action(raw) {
+            errors.push(PolicyDiagnostic::error(
+                "invalid_action",
+                format!("{path}.actions[{idx}]"),
+                stmt_idx,
+                msg,
+            ));
+        }
+    }
+
+    if stmt.resources.is_empty() {
+        errors.push(PolicyDiagnostic::error(
+            "empty_resources",
+            format!("{path}.resources"),
+            stmt_idx,
+            "Policy statement needs at least one resource.",
+        ));
+    } else if stmt.resources.len() > POLICY_MAX_RESOURCES {
+        errors.push(PolicyDiagnostic::error(
+            "too_many_resources",
+            format!("{path}.resources"),
+            stmt_idx,
+            format!("Policy statement exceeds max {POLICY_MAX_RESOURCES} resources."),
+        ));
+    }
+
+    for (idx, raw) in stmt.resources.iter().enumerate() {
+        if let Err(msg) = compile_resource(raw) {
+            errors.push(PolicyDiagnostic::error(
+                "invalid_resource",
+                format!("{path}.resources[{idx}]"),
+                stmt_idx,
+                msg,
+            ));
+        }
+    }
+
+    if stmt.when.len() > POLICY_MAX_CONDITIONS {
+        errors.push(PolicyDiagnostic::error(
+            "too_many_conditions",
+            format!("{path}.when"),
+            stmt_idx,
+            format!("Policy statement exceeds max {POLICY_MAX_CONDITIONS} conditions."),
+        ));
+    }
+
+    for (attr, op) in &stmt.when {
+        let cond_path = format!("{path}.when.{attr}");
+        if attr.trim().is_empty() {
+            errors.push(PolicyDiagnostic::error(
+                "empty_condition_key",
+                format!("{path}.when"),
+                stmt_idx,
+                "Condition attribute name cannot be empty.",
+            ));
+            continue;
+        }
+        if let Err(msg) = compile_condition(op) {
+            errors.push(PolicyDiagnostic::error(
+                "invalid_condition",
+                cond_path,
+                stmt_idx,
+                msg,
+            ));
+        }
+    }
+}
+
+fn collect_policy_warnings(
+    statements: &[PolicyStatement],
+    protocol_hint: Option<&str>,
+    warnings: &mut Vec<PolicyDiagnostic>,
+) {
+    let normalized_hint = protocol_hint
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "any");
+
+    let mut seen_fingerprints: HashMap<String, usize> = HashMap::new();
+    let mut unconditional_denies: Vec<(usize, Vec<CompiledAction>, Vec<CompiledResource>)> =
+        Vec::new();
+    let mut compiled_allows: Vec<(usize, Vec<CompiledAction>, Vec<String>)> = Vec::new();
+
+    for (idx, stmt) in statements.iter().enumerate() {
+        let stmt_path = format!("statements[{idx}]");
+        let norm_actions: Vec<String> = stmt.actions.iter().map(|a| normalize_action(a)).collect();
+        let all_http_actions =
+            !norm_actions.is_empty() && norm_actions.iter().all(|a| a.starts_with("http:"));
+
+        if let Some(hint) = normalized_hint.as_deref() {
+            for (a_idx, action) in norm_actions.iter().enumerate() {
+                if let Some((proto, _)) = action.split_once(':')
+                    && proto != "*"
+                    && proto != hint
+                {
+                    warnings.push(PolicyDiagnostic::warning(
+                        "protocol_mismatch",
+                        format!("{stmt_path}.actions[{a_idx}]"),
+                        Some(idx),
+                        format!(
+                            "Action `{action}` targets `{proto}`, while this policy is scoped to `{hint}`."
+                        ),
+                    ));
+                }
+            }
+        }
+
+        if all_http_actions {
+            for (r_idx, res) in stmt.resources.iter().enumerate() {
+                let trimmed = res.trim();
+                if trimmed != "*" && !trimmed.starts_with('/') {
+                    warnings.push(PolicyDiagnostic::warning(
+                        "http_resource_missing_slash",
+                        format!("{stmt_path}.resources[{r_idx}]"),
+                        Some(idx),
+                        format!(
+                            "HTTP resource `{trimmed}` does not start with `/`; HTTP paths typically look like `/v1/**`."
+                        ),
+                    ));
+                }
+            }
+        }
+
+        for (key, op) in &stmt.when {
+            if let ConditionOp::In(list) = op
+                && list.is_empty()
+            {
+                warnings.push(PolicyDiagnostic::warning(
+                    "empty_in_condition",
+                    format!("{stmt_path}.when.{key}"),
+                    Some(idx),
+                    format!("Condition `{key}` uses an empty `in` list and will never match."),
+                ));
+            }
+        }
+
+        if stmt.effect == PolicyEffect::Allow && stmt.when.is_empty() {
+            let has_broad_action = norm_actions
+                .iter()
+                .any(|a| a == "*" || a == "*:*" || a.ends_with(":*"));
+            let has_broad_resource = stmt
+                .resources
+                .iter()
+                .any(|r| matches!(r.trim(), "*" | "/**"));
+            if has_broad_action && has_broad_resource {
+                warnings.push(PolicyDiagnostic::warning(
+                    "overly_broad_allow",
+                    &stmt_path,
+                    Some(idx),
+                    "Unconditional wildcard allow (`*` / `/**`) grants broad access across resources.",
+                ));
+            }
+        }
+
+        let fp = format!(
+            "{:?}|{}|{}|{:?}",
+            stmt.effect,
+            norm_actions.join(","),
+            stmt.resources
+                .iter()
+                .map(|r| r.trim())
+                .collect::<Vec<_>>()
+                .join(","),
+            stmt.when
+        );
+        if let Some(first_idx) = seen_fingerprints.get(&fp) {
+            warnings.push(PolicyDiagnostic::warning(
+                "duplicate_statement",
+                &stmt_path,
+                Some(idx),
+                format!(
+                    "Rule #{idx_1} duplicates rule #{first_1} with identical effect, actions, resources, and conditions.",
+                    idx_1 = idx + 1,
+                    first_1 = first_idx + 1,
+                ),
+            ));
+        } else {
+            seen_fingerprints.insert(fp, idx);
+        }
+
+        let compiled_actions: Vec<CompiledAction> = stmt
+            .actions
+            .iter()
+            .filter_map(|a| compile_action(a).ok())
+            .collect();
+        let compiled_resources: Vec<CompiledResource> = stmt
+            .resources
+            .iter()
+            .filter_map(|r| compile_resource(r).ok())
+            .collect();
+
+        if stmt.effect == PolicyEffect::Deny && stmt.when.is_empty() {
+            unconditional_denies.push((idx, compiled_actions, compiled_resources));
+        } else if stmt.effect == PolicyEffect::Allow {
+            compiled_allows.push((
+                idx,
+                compiled_actions,
+                stmt.resources.iter().map(|r| r.trim().to_owned()).collect(),
+            ));
+        }
+    }
+
+    for (allow_idx, allow_actions, allow_resources) in compiled_allows {
+        if allow_actions.is_empty() || allow_resources.is_empty() {
+            continue;
+        }
+        if let Some((deny_idx, _, _)) =
+            unconditional_denies
+                .iter()
+                .find(|(_, deny_actions, deny_resources)| {
+                    allow_actions
+                        .iter()
+                        .all(|aa| deny_actions.iter().any(|da| compiled_action_covers(da, aa)))
+                        && allow_resources.iter().all(|ar| {
+                            deny_resources
+                                .iter()
+                                .any(|dr| compiled_resource_covers(dr, ar))
+                        })
+                })
+        {
+            warnings.push(PolicyDiagnostic::warning(
+                "shadowed_allow",
+                format!("statements[{allow_idx}]"),
+                Some(allow_idx),
+                format!(
+                    "Allow rule #{allow_num} is completely shadowed by unconditional deny rule #{deny_num}.",
+                    allow_num = allow_idx + 1,
+                    deny_num = deny_idx + 1,
+                ),
+            ));
+        }
+    }
+}
+
+fn compiled_action_covers(deny: &CompiledAction, allow: &CompiledAction) -> bool {
+    match (deny, allow) {
+        (CompiledAction::Any, _) => true,
+        (CompiledAction::ProtocolAny(dp), CompiledAction::ProtocolAny(ap)) => dp == ap,
+        (CompiledAction::ProtocolAny(dp), CompiledAction::Exact(ae)) => {
+            ae.split_once(':').is_some_and(|(ap, _)| ap == dp)
+        }
+        (CompiledAction::Exact(de), CompiledAction::Exact(ae)) => de == ae,
+        _ => false,
+    }
+}
+
+fn compiled_resource_covers(deny: &CompiledResource, allow_raw: &str) -> bool {
+    match deny {
+        CompiledResource::Any => true,
+        CompiledResource::HttpPath {
+            segments: deny_segs,
+            rest: deny_rest,
+        } => {
+            if !allow_raw.starts_with('/') {
+                return false;
+            }
+            if *deny_rest && deny_segs.is_empty() {
+                return true;
+            }
+            if !allow_raw.contains('*') {
+                return resource_matches(deny, allow_raw, false);
+            }
+            let Ok(CompiledResource::HttpPath {
+                segments: allow_segs,
+                rest: allow_rest,
+            }) = compile_resource(allow_raw)
+            else {
+                return false;
+            };
+            if *deny_rest {
+                allow_segs.len() >= deny_segs.len()
+                    && deny_segs
+                        .iter()
+                        .zip(allow_segs.iter())
+                        .all(|(ds, asg)| ds == "*" || ds == asg)
+            } else {
+                !allow_rest
+                    && allow_segs.len() == deny_segs.len()
+                    && deny_segs
+                        .iter()
+                        .zip(allow_segs.iter())
+                        .all(|(ds, asg)| ds == "*" || ds == asg)
+            }
+        }
+        CompiledResource::Glob(pat) => {
+            pat == allow_raw || (!allow_raw.contains('*') && dotted_glob_matches(pat, allow_raw))
+        }
+    }
 }
 
 impl CompiledPolicy {
@@ -2103,5 +3344,188 @@ mod tests {
             ..Default::default()
         };
         assert!(canonicalize_source_policy(&bad_grant).is_err());
+    }
+
+    #[test]
+    fn validator_accepts_valid_arrays_and_source_policies() {
+        let array_json = r#"[
+            {
+                "effect": "allow",
+                "actions": ["get", "http:post"],
+                "resources": ["/v1/orders/**"],
+                "when": { "http.json.amount": { "lte": 500 } }
+            }
+        ]"#;
+        let report = validate_policy_json(array_json, Some("http"));
+        assert!(report.valid, "expected valid: {:?}", report.errors);
+        assert!(
+            report.warnings.is_empty(),
+            "warnings: {:?}",
+            report.warnings
+        );
+        let canon = report.canonical.expect("canonical policy");
+        assert_eq!(canon.statements[0].actions, vec!["get", "http:post"]);
+
+        let obj_json = r#"{
+            "allow": ["get post /v1/**"],
+            "deny": ["DELETE /v1/**"],
+            "grants": {
+                "group:ops": ["POST /v1/jobs"]
+            }
+        }"#;
+        let obj_report = validate_policy_json(obj_json, Some("http"));
+        assert!(obj_report.valid, "expected valid: {:?}", obj_report.errors);
+        let obj_canon = obj_report.canonical.expect("canonical object policy");
+        assert_eq!(obj_canon.statements.len(), 2);
+        assert_eq!(
+            obj_canon.statements[0].actions,
+            vec!["http:GET", "http:POST"]
+        );
+        assert!(obj_canon.grants.contains_key("group:ops"));
+    }
+
+    #[test]
+    fn validator_collects_multiple_errors_with_paths_and_hints() {
+        let bad_json = r#"[
+            {
+                "effect": "maybe",
+                "action": ["http:GET"],
+                "actions": ["http:GET", "bad action"],
+                "resources": ["/v1/**/tail"],
+                "when": {
+                    "caller.ip": { "cidr": "not-a-cidr" },
+                    "jwt.role": { "eq_typo": "admin" },
+                    "http.header.x": { "regex": "[unclosed" }
+                }
+            }
+        ]"#;
+        let report = validate_policy_json(bad_json, Some("http"));
+        assert!(!report.valid);
+        assert!(report.canonical.is_none());
+
+        let codes: Vec<&str> = report.errors.iter().map(|e| e.code.as_str()).collect();
+        assert!(
+            codes.contains(&"unknown_field"),
+            "errors: {:?}",
+            report.errors
+        );
+        assert!(
+            codes.contains(&"invalid_effect"),
+            "errors: {:?}",
+            report.errors
+        );
+        assert!(
+            codes.contains(&"invalid_action"),
+            "errors: {:?}",
+            report.errors
+        );
+        assert!(
+            codes.contains(&"invalid_resource"),
+            "errors: {:?}",
+            report.errors
+        );
+        assert!(
+            codes.contains(&"invalid_condition"),
+            "errors: {:?}",
+            report.errors
+        );
+        assert!(
+            codes.contains(&"invalid_condition_operator"),
+            "errors: {:?}",
+            report.errors
+        );
+
+        let unknown = report
+            .errors
+            .iter()
+            .find(|e| e.code == "unknown_field")
+            .unwrap();
+        assert_eq!(unknown.path, "statements[0].action");
+        assert!(unknown.message.contains("actions"));
+
+        let syntax = validate_policy_json("{not json", None);
+        assert!(!syntax.valid);
+        assert_eq!(syntax.errors[0].code, "json_syntax");
+        assert_eq!(syntax.errors[0].path, "$");
+    }
+
+    #[test]
+    fn validator_emits_semantic_warnings_without_failing() {
+        let json = r#"[
+            {
+                "effect": "deny",
+                "actions": ["http:DELETE"],
+                "resources": ["/v1/**"]
+            },
+            {
+                "effect": "allow",
+                "actions": ["http:DELETE"],
+                "resources": ["/v1/orders/*"]
+            },
+            {
+                "effect": "allow",
+                "actions": ["sql:select"],
+                "resources": ["public.*"],
+                "when": { "jwt.env": { "in": [] } }
+            },
+            {
+                "effect": "allow",
+                "actions": ["http:*"],
+                "resources": ["/**"]
+            },
+            {
+                "effect": "allow",
+                "actions": ["http:GET"],
+                "resources": ["public_missing_slash"]
+            }
+        ]"#;
+        let report = validate_policy_json(json, Some("http"));
+        assert!(
+            report.valid,
+            "warnings must not fail validation: {:?}",
+            report.errors
+        );
+        let warn_codes: Vec<&str> = report.warnings.iter().map(|w| w.code.as_str()).collect();
+        assert!(
+            warn_codes.contains(&"shadowed_allow"),
+            "warnings: {:?}",
+            report.warnings
+        );
+        assert!(
+            warn_codes.contains(&"protocol_mismatch"),
+            "warnings: {:?}",
+            report.warnings
+        );
+        assert!(
+            warn_codes.contains(&"empty_in_condition"),
+            "warnings: {:?}",
+            report.warnings
+        );
+        assert!(
+            warn_codes.contains(&"overly_broad_allow"),
+            "warnings: {:?}",
+            report.warnings
+        );
+        assert!(
+            warn_codes.contains(&"http_resource_missing_slash"),
+            "warnings: {:?}",
+            report.warnings
+        );
+    }
+
+    #[test]
+    fn validate_source_policy_agrees_with_compile_on_invalid_input() {
+        let invalid = SourcePolicy {
+            allow: vec!["GET,POST /v1/items".into()],
+            grants: BTreeMap::from([(
+                "bad:key".into(),
+                GrantEntry::Shorthands(vec!["GET /**".into()]),
+            )]),
+            ..Default::default()
+        };
+        assert!(CompiledPolicy::compile(&invalid).is_err());
+        let report = validate_source_policy(&invalid, Some("http"));
+        assert!(!report.valid);
+        assert!(report.errors.len() >= 2);
     }
 }
