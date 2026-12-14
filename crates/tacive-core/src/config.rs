@@ -116,7 +116,7 @@ fn default_listen() -> String {
 /// Build tacive's hardened outbound HTTP client:
 /// - Never follows upstream `3xx` redirects automatically (prevents credential leaks and SSRF hops)
 /// - Enforces a 10-second TCP connect timeout
-/// - Validates resolved DNS IPs via [`net_guard::SsrfGuardDnsResolver`].
+/// - Validates resolved DNS IPs via [`crate::net_guard::SsrfGuardDnsResolver`].
 pub fn hardened_http_client(block_private: bool) -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
