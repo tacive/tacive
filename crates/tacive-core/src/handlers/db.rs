@@ -1,9 +1,9 @@
 //! Shared database handler primitives, TLS mode, request/result envelopes, and cancel guards.
 
-#[cfg(any(feature = "postgres", feature = "mysql"))]
-use std::collections::HashSet;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
 use std::collections::HashMap;
+#[cfg(feature = "postgres")]
+use std::collections::HashSet;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 use std::error::Error as StdError;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
@@ -16,7 +16,7 @@ use http::StatusCode;
 use http::{HeaderMap, HeaderName, HeaderValue};
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 use openssl::x509::X509;
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(feature = "postgres")]
 use openssl::x509::store::X509StoreBuilderRef;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
 use serde::Deserialize;
@@ -395,7 +395,7 @@ pub(crate) fn is_aws_rds_host(host: &str) -> bool {
     false
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(feature = "postgres")]
 pub(crate) fn add_pem_certs_to_store(
     store: &mut X509StoreBuilderRef,
     pem: &str,
@@ -415,8 +415,7 @@ pub(crate) fn add_pem_certs_to_store(
             Err(err_stack) => {
                 let all_duplicates = !err_stack.errors().is_empty()
                     && err_stack.errors().iter().all(|e| {
-                        e.reason() == Some("cert already in hash table")
-                            || e.reason_code() == 101
+                        e.reason() == Some("cert already in hash table") || e.reason_code() == 101
                     });
                 if !all_duplicates {
                     return Err(format!("failed to add CA cert: {err_stack}"));
@@ -474,7 +473,9 @@ mod tests {
 
     impl StdError for ChainErr {
         fn source(&self) -> Option<&(dyn StdError + 'static)> {
-            self.inner.as_deref().map(|e| e as &(dyn StdError + 'static))
+            self.inner
+                .as_deref()
+                .map(|e| e as &(dyn StdError + 'static))
         }
     }
 

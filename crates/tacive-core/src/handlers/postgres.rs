@@ -26,8 +26,8 @@ use tokio_postgres::{NoTls, Row};
 use uuid::Uuid;
 
 use crate::handlers::db::{
-    AWS_RDS_GLOBAL_CA_BUNDLE_PEM, ActiveCancelEntry, CancelRegistrationGuard, ColumnMeta,
-    DbSecret, DbSslMode, MAX_DB_BODY_BYTES, QueryRequestBody, QueryResultPayload, RowFormat,
+    AWS_RDS_GLOBAL_CA_BUNDLE_PEM, ActiveCancelEntry, CancelRegistrationGuard, ColumnMeta, DbSecret,
+    DbSslMode, MAX_DB_BODY_BYTES, QueryRequestBody, QueryResultPayload, RowFormat,
     STRUCTURE_MAX_BYTES, STRUCTURE_MAX_ROWS, add_governor_headers, add_pem_certs_to_store,
     caller_owner_key, format_error_chain, is_aws_rds_host, parse_cancel_request,
     parse_local_cancel_payload, register_cancel, scoped_cancel_key, structure_table_allowed,
@@ -513,8 +513,8 @@ impl PostgresHandler {
                 let ca_pem = self.config.ca_cert_pem.clone();
                 let host = self.config.host.clone();
                 tokio::spawn(async move {
-                    let _ = send_cancel_token(&cancel_token, ssl_mode, ca_pem.as_deref(), &host)
-                        .await;
+                    let _ =
+                        send_cancel_token(&cancel_token, ssl_mode, ca_pem.as_deref(), &host).await;
                 });
                 guard.set_outcome(ReleaseOutcome {
                     status: Some(504),
@@ -1647,8 +1647,16 @@ fn decode_pg_range_str(elem_ty: &Type, raw: &[u8]) -> Option<String> {
     if offset != raw.len() {
         return None;
     }
-    let open = if (flags & RANGE_LB_INC) != 0 { '[' } else { '(' };
-    let close = if (flags & RANGE_UB_INC) != 0 { ']' } else { ')' };
+    let open = if (flags & RANGE_LB_INC) != 0 {
+        '['
+    } else {
+        '('
+    };
+    let close = if (flags & RANGE_UB_INC) != 0 {
+        ']'
+    } else {
+        ')'
+    };
     Some(format!("{open}{lb},{ub}{close}"))
 }
 
@@ -1673,10 +1681,7 @@ fn build_openssl_connector(
                     .set_default_verify_paths()
                     .map_err(|e| format!("failed to load system CA bundle: {e}"))?;
                 if is_aws_rds_host(host) {
-                    add_pem_certs_to_store(
-                        builder.cert_store_mut(),
-                        AWS_RDS_GLOBAL_CA_BUNDLE_PEM,
-                    )?;
+                    add_pem_certs_to_store(builder.cert_store_mut(), AWS_RDS_GLOBAL_CA_BUNDLE_PEM)?;
                 }
             }
         }
@@ -2008,10 +2013,7 @@ mod tests {
             serde_json::json!("-0.00005")
         );
         assert_eq!(
-            decode_pg_raw(
-                &Type::NUMERIC,
-                &encode_pg_numeric(1, 1, 0x0000, 0, &[100])
-            ),
+            decode_pg_raw(&Type::NUMERIC, &encode_pg_numeric(1, 1, 0x0000, 0, &[100])),
             serde_json::json!("1000000")
         );
         assert_eq!(
@@ -2052,10 +2054,7 @@ mod tests {
             decode_pg_raw(&Type::FLOAT8, &3.5f64.to_be_bytes()),
             serde_json::json!(3.5)
         );
-        assert_eq!(
-            decode_pg_raw(&Type::CHAR, b"r"),
-            serde_json::json!("r")
-        );
+        assert_eq!(decode_pg_raw(&Type::CHAR, b"r"), serde_json::json!("r"));
 
         // INET / CIDR / MACADDR / MACADDR8 / BIT
         assert_eq!(
@@ -2069,7 +2068,9 @@ mod tests {
         assert_eq!(
             decode_pg_raw(
                 &Type::INET,
-                &[3, 64, 0, 16, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+                &[
+                    3, 64, 0, 16, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+                ]
             ),
             serde_json::json!("2001:db8::1/64")
         );
@@ -2153,7 +2154,10 @@ mod tests {
             decode_pg_raw(&enum_ty, b"happy"),
             serde_json::json!("happy")
         );
-        assert_eq!(decode_pg_raw(&Type::INT4_RANGE, &[0x01]), serde_json::json!("empty"));
+        assert_eq!(
+            decode_pg_raw(&Type::INT4_RANGE, &[0x01]),
+            serde_json::json!("empty")
+        );
         let mut range = vec![0x02]; // [lb, ub)
         range.extend_from_slice(&4i32.to_be_bytes());
         range.extend_from_slice(&1i32.to_be_bytes());

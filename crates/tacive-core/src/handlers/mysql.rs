@@ -22,8 +22,8 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use crate::handlers::db::{
-    AWS_RDS_GLOBAL_CA_BUNDLE_PEM, ActiveCancelEntry, CancelRegistrationGuard, ColumnMeta,
-    DbSecret, DbSslMode, MAX_DB_BODY_BYTES, QueryRequestBody, QueryResultPayload, RowFormat,
+    AWS_RDS_GLOBAL_CA_BUNDLE_PEM, ActiveCancelEntry, CancelRegistrationGuard, ColumnMeta, DbSecret,
+    DbSslMode, MAX_DB_BODY_BYTES, QueryRequestBody, QueryResultPayload, RowFormat,
     STRUCTURE_MAX_BYTES, STRUCTURE_MAX_ROWS, add_governor_headers, caller_owner_key,
     format_error_chain, is_aws_rds_host, parse_cancel_request, parse_local_cancel_payload,
     register_cancel, scoped_cancel_key, structure_table_allowed, validate_pem_certs,
@@ -911,11 +911,9 @@ fn build_mysql_ssl_opts(
         DbSslMode::VerifyFull => {
             let has_custom = ca_cert_pem.map(str::trim).is_some_and(|s| !s.is_empty());
             if !has_custom && is_aws_rds_host(host) {
-                Some(
-                    SslOpts::default().with_root_certs(vec![
-                        AWS_RDS_GLOBAL_CA_BUNDLE_PEM.as_bytes().to_vec().into(),
-                    ]),
-                )
+                Some(SslOpts::default().with_root_certs(vec![
+                    AWS_RDS_GLOBAL_CA_BUNDLE_PEM.as_bytes().to_vec().into(),
+                ]))
             } else {
                 Some(apply_custom_certs(SslOpts::default()))
             }
