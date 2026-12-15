@@ -25,12 +25,13 @@ use crate::handlers::db::{
     AWS_RDS_GLOBAL_CA_BUNDLE_PEM, ActiveCancelEntry, CancelRegistrationGuard, ColumnMeta, DbSecret,
     DbSslMode, MAX_DB_BODY_BYTES, QueryRequestBody, QueryResultPayload, RowFormat,
     STRUCTURE_MAX_BYTES, STRUCTURE_MAX_ROWS, add_governor_headers, caller_owner_key,
-    format_error_chain, is_aws_rds_host, parse_cancel_request, parse_local_cancel_payload,
-    register_cancel, scoped_cancel_key, structure_table_allowed, validate_pem_certs,
-    validate_query_id,
+    format_error_chain, is_aws_rds_host, json_encoded_len, parse_cancel_request,
+    parse_local_cancel_payload, register_cancel, scoped_cancel_key, structure_table_allowed,
+    validate_pem_certs, validate_query_id,
 };
 use crate::handlers::http::acquire_options_from_headers;
 use crate::handlers::sql_policy::{SqlDialectKind, analyze_sql, build_sql_policy_input};
+use crate::net_guard::PinnedHost;
 use crate::vault::Vault;
 
 /// Source `settings` configuration for [`MysqlHandler`].
@@ -142,7 +143,7 @@ pub struct MysqlHandler {
     config: MysqlSourceConfig,
     vault: Arc<Vault>,
     max_pool_size: usize,
-    block_private: bool,
+    pinned: Option<PinnedHost>,
     pool: OnceCell<mysql_async::Pool>,
     cancels: Arc<Mutex<HashMap<String, ActiveCancelEntry<u32>>>>,
 }
@@ -177,20 +178,22 @@ impl MysqlHandler {
         block_private: bool,
     ) -> Result<Self, String> {
         config.validate_with_policy(block_private)?;
+        let pinned = block_private.then(|| PinnedHost::new(&config.host, config.port));
         Ok(Self {
             source_id,
             config,
             vault,
             max_pool_size: max_concurrent.max(1) as usize,
-            block_private,
+            pinned,
             pool: OnceCell::new(),
             cancels: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
     async fn get_or_init_pool(&self) -> Result<&mysql_async::Pool, HandlerError> {
-        if self.block_private {
-            crate::net_guard::resolve_and_validate_host(&self.config.host, self.config.port, true)
+        if let Some(pinned) = &self.pinned {
+            pinned
+                .validated_ips()
                 .await
                 .map_err(|msg| HandlerError::new(StatusCode::FORBIDDEN, "blocked_upstream", msg))?;
         }
@@ -410,7 +413,7 @@ impl MysqlHandler {
                                 break;
                             }
                             let encoded = encode_mysql_row(row, &raw_cols, row_format);
-                            let row_bytes = serde_json::to_vec(&encoded).map_or(64, |b| b.len());
+                            let row_bytes = json_encoded_len(&encoded);
                             if batch_total_bytes.saturating_add(row_bytes) > max_bytes {
                                 if rows.is_empty() && results.is_empty() {
                                     return Err(HandlerError::new(

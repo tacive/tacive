@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error as StdError;
 use std::fmt::Write as _;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use futures_util::TryStreamExt;
+use futures_util::future::{BoxFuture, try_join};
 use http::{Method, StatusCode};
 use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
 use postgres_openssl::MakeTlsConnector;
@@ -21,6 +22,8 @@ use tacive_sdk::{
     ControlCtx, Handler, HandlerError, HandlerManifest, PolicyInput, ReleaseOutcome, RequestCtx,
 };
 use tokio::sync::OnceCell;
+use tokio_postgres::Socket;
+use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
 use tokio_postgres::types::{Format, FromSql, IsNull, Json as PgJson, Kind, ToSql, Type};
 use tokio_postgres::{NoTls, Row};
 use uuid::Uuid;
@@ -29,12 +32,13 @@ use crate::handlers::db::{
     AWS_RDS_GLOBAL_CA_BUNDLE_PEM, ActiveCancelEntry, CancelRegistrationGuard, ColumnMeta, DbSecret,
     DbSslMode, MAX_DB_BODY_BYTES, QueryRequestBody, QueryResultPayload, RowFormat,
     STRUCTURE_MAX_BYTES, STRUCTURE_MAX_ROWS, add_governor_headers, add_pem_certs_to_store,
-    caller_owner_key, format_error_chain, is_aws_rds_host, parse_cancel_request,
+    caller_owner_key, format_error_chain, is_aws_rds_host, json_encoded_len, parse_cancel_request,
     parse_local_cancel_payload, register_cancel, scoped_cancel_key, structure_table_allowed,
     validate_pem_certs, validate_query_id,
 };
 use crate::handlers::http::acquire_options_from_headers;
 use crate::handlers::sql_policy::{SqlDialectKind, analyze_sql, build_sql_policy_input};
+use crate::net_guard::PinnedHost;
 use crate::vault::Vault;
 
 /// PostgreSQL TLS verification mode (alias of [`DbSslMode`]).
@@ -164,13 +168,98 @@ impl PgPoolKind {
     }
 }
 
+fn build_pinned_pg_config(
+    base: &tokio_postgres::Config,
+    host: &str,
+    ips: &[IpAddr],
+) -> tokio_postgres::Config {
+    let mut cfg = base.clone();
+    for ip in ips {
+        cfg.host(host);
+        cfg.hostaddr(*ip);
+    }
+    cfg
+}
+
+struct PinnedPgConnect<T> {
+    pinned: Arc<PinnedHost>,
+    tls: T,
+}
+
+impl<T> deadpool_postgres::Connect for PinnedPgConnect<T>
+where
+    T: MakeTlsConnect<Socket> + Clone + Sync + Send + 'static,
+    T::Stream: Sync + Send,
+    T::TlsConnect: Sync + Send,
+    <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
+{
+    fn connect(
+        &self,
+        pg_config: &tokio_postgres::Config,
+    ) -> BoxFuture<
+        '_,
+        Result<(tokio_postgres::Client, tokio::task::JoinHandle<()>), tokio_postgres::Error>,
+    > {
+        let pinned = Arc::clone(&self.pinned);
+        let tls = self.tls.clone();
+        let base_cfg = pg_config.clone();
+        Box::pin(async move {
+            // Re-resolve and validate on every new TCP connection to block DNS rebinding
+            // between pool init and reconnects while still picking up failover IPs.
+            let Ok(ips) = pinned.resolve().await else {
+                match tokio_postgres::Config::new().connect(NoTls).await {
+                    Ok(_) => unreachable!("empty tokio_postgres config fails without network I/O"),
+                    Err(err) => return Err(err),
+                }
+            };
+            let cfg = build_pinned_pg_config(&base_cfg, pinned.host(), &ips);
+            let (client, connection) = cfg.connect(tls).await?;
+            let conn_task = tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            Ok((client, conn_task))
+        })
+    }
+}
+
+fn build_pinned_pg_pool<T>(
+    pg_config: tokio_postgres::Config,
+    pinned: Arc<PinnedHost>,
+    tls: T,
+    manager_cfg: deadpool_postgres::ManagerConfig,
+    pool_cfg: deadpool_postgres::PoolConfig,
+) -> Result<deadpool_postgres::Pool, HandlerError>
+where
+    T: MakeTlsConnect<Socket> + Clone + Sync + Send + 'static,
+    T::Stream: Sync + Send,
+    T::TlsConnect: Sync + Send,
+    <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
+{
+    let manager = deadpool_postgres::Manager::from_connect(
+        pg_config,
+        PinnedPgConnect { pinned, tls },
+        manager_cfg,
+    );
+    deadpool_postgres::Pool::builder(manager)
+        .config(pool_cfg)
+        .runtime(deadpool_postgres::Runtime::Tokio1)
+        .build()
+        .map_err(|e| {
+            HandlerError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "pg_pool_init_failed",
+                e.to_string(),
+            )
+        })
+}
+
 /// Built-in Postgres handler supporting `/query`, `/`, `/structure`, `/cancel`, and `preflight`.
 pub struct PostgresHandler {
     source_id: String,
     config: PostgresSourceConfig,
     vault: Arc<Vault>,
     max_pool_size: usize,
-    block_private: bool,
+    pinned: Option<Arc<PinnedHost>>,
     pool: OnceCell<PgPoolKind>,
     cancels: Arc<Mutex<HashMap<String, ActiveCancelEntry<tokio_postgres::CancelToken>>>>,
 }
@@ -193,25 +282,36 @@ impl PostgresHandler {
         block_private: bool,
     ) -> Result<Self, String> {
         config.validate_with_policy(block_private)?;
+        let pinned = block_private.then(|| Arc::new(PinnedHost::new(&config.host, config.port)));
         Ok(Self {
             source_id,
             config,
             vault,
             max_pool_size: max_concurrent.max(1) as usize,
-            block_private,
+            pinned,
             pool: OnceCell::new(),
             cancels: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
-    async fn get_or_init_pool(&self) -> Result<&PgPoolKind, HandlerError> {
-        if self.block_private {
-            crate::net_guard::resolve_and_validate_host(&self.config.host, self.config.port, true)
-                .await
-                .map_err(|msg| HandlerError::new(StatusCode::FORBIDDEN, "blocked_upstream", msg))?;
+    fn map_pool_error(&self, err: deadpool_postgres::PoolError) -> HandlerError {
+        if let deadpool_postgres::PoolError::Backend(_) = &err
+            && let Some(reason) = self.pinned.as_ref().and_then(|p| p.blocked_reason())
+        {
+            return HandlerError::new(StatusCode::FORBIDDEN, "blocked_upstream", reason);
         }
+        map_pool_error(err)
+    }
+
+    async fn get_or_init_pool(&self) -> Result<&PgPoolKind, HandlerError> {
         self.pool
             .get_or_try_init(|| async {
+                if let Some(pinned) = &self.pinned {
+                    pinned.resolve().await.map_err(|msg| {
+                        HandlerError::new(StatusCode::FORBIDDEN, "blocked_upstream", msg)
+                    })?;
+                }
+
                 let raw_secret = self.vault.get_secret(&self.source_id).await?;
                 let parsed_secret: Option<DbSecret> = raw_secret
                     .map(serde_json::from_value)
@@ -244,73 +344,132 @@ impl PostgresHandler {
                     .and_then(|s| s.password.as_deref().or(s.token.as_deref()))
                     .map(str::to_owned);
 
-                let mut cfg = deadpool_postgres::Config::new();
-                cfg.host = Some(self.config.host.trim().to_owned());
-                cfg.port = Some(self.config.port);
-                cfg.dbname = Some(self.config.database.trim().to_owned());
-                cfg.user = username;
-                cfg.password = password;
-                cfg.application_name = Some(
-                    self.config
-                        .application_name
-                        .clone()
-                        .unwrap_or_else(|| "tacive".to_owned()),
-                );
-                cfg.connect_timeout = Some(Duration::from_millis(self.config.connect_timeout_ms));
-                cfg.ssl_mode = Some(match self.config.ssl_mode {
-                    PgSslMode::Disable => deadpool_postgres::SslMode::Disable,
-                    PgSslMode::Prefer => deadpool_postgres::SslMode::Prefer,
-                    PgSslMode::Require | PgSslMode::VerifyCa | PgSslMode::VerifyFull => {
-                        deadpool_postgres::SslMode::Require
-                    }
-                });
-                cfg.manager = Some(deadpool_postgres::ManagerConfig {
+                let app_name = self
+                    .config
+                    .application_name
+                    .clone()
+                    .unwrap_or_else(|| "tacive".to_owned());
+                let connect_timeout = Duration::from_millis(self.config.connect_timeout_ms);
+                let manager_cfg = deadpool_postgres::ManagerConfig {
                     recycling_method: deadpool_postgres::RecyclingMethod::Clean,
-                });
-                cfg.pool = Some(deadpool_postgres::PoolConfig {
+                };
+                let pool_cfg = deadpool_postgres::PoolConfig {
                     max_size: self.max_pool_size,
                     timeouts: deadpool_postgres::Timeouts {
-                        wait: Some(Duration::from_millis(self.config.connect_timeout_ms)),
-                        create: Some(Duration::from_millis(self.config.connect_timeout_ms)),
+                        wait: Some(connect_timeout),
+                        create: Some(connect_timeout),
                         recycle: Some(Duration::from_secs(5)),
                     },
                     ..Default::default()
-                });
+                };
 
-                if self.config.ssl_mode == PgSslMode::Disable {
-                    let pool = cfg
-                        .create_pool(Some(deadpool_postgres::Runtime::Tokio1), NoTls)
-                        .map_err(|e| {
-                            HandlerError::new(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "pg_pool_init_failed",
-                                e.to_string(),
-                            )
-                        })?;
-                    Ok(PgPoolKind::NoTls(pool))
-                } else {
-                    let connector = build_openssl_connector(
-                        self.config.ssl_mode,
-                        self.config.ca_cert_pem.as_deref(),
-                        &self.config.host,
-                    )
-                    .map_err(|e| {
-                        HandlerError::new(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "pg_tls_config_error",
-                            e,
+                if let Some(pinned) = &self.pinned {
+                    // Build base tokio_postgres::Config with no `host` so PinnedPgConnect
+                    // injects paired `(host, hostaddr)` per connection.
+                    let mut pg_cfg = tokio_postgres::Config::new();
+                    pg_cfg.port(self.config.port);
+                    pg_cfg.dbname(self.config.database.trim());
+                    if let Some(u) = username.as_deref().filter(|s| !s.is_empty()) {
+                        pg_cfg.user(u);
+                    }
+                    if let Some(p) = password.as_deref() {
+                        pg_cfg.password(p);
+                    }
+                    pg_cfg.application_name(&app_name);
+                    pg_cfg.connect_timeout(connect_timeout);
+                    pg_cfg.ssl_mode(match self.config.ssl_mode {
+                        PgSslMode::Disable => tokio_postgres::config::SslMode::Disable,
+                        PgSslMode::Prefer => tokio_postgres::config::SslMode::Prefer,
+                        PgSslMode::Require | PgSslMode::VerifyCa | PgSslMode::VerifyFull => {
+                            tokio_postgres::config::SslMode::Require
+                        }
+                    });
+
+                    if self.config.ssl_mode == PgSslMode::Disable {
+                        let pool = build_pinned_pg_pool(
+                            pg_cfg,
+                            Arc::clone(pinned),
+                            NoTls,
+                            manager_cfg,
+                            pool_cfg,
+                        )?;
+                        Ok(PgPoolKind::NoTls(pool))
+                    } else {
+                        let connector = build_openssl_connector(
+                            self.config.ssl_mode,
+                            self.config.ca_cert_pem.as_deref(),
+                            &self.config.host,
                         )
-                    })?;
-                    let pool = cfg
-                        .create_pool(Some(deadpool_postgres::Runtime::Tokio1), connector)
                         .map_err(|e| {
                             HandlerError::new(
                                 StatusCode::INTERNAL_SERVER_ERROR,
-                                "pg_pool_init_failed",
-                                e.to_string(),
+                                "pg_tls_config_error",
+                                e,
                             )
                         })?;
-                    Ok(PgPoolKind::Tls(pool))
+                        let pool = build_pinned_pg_pool(
+                            pg_cfg,
+                            Arc::clone(pinned),
+                            connector,
+                            manager_cfg,
+                            pool_cfg,
+                        )?;
+                        Ok(PgPoolKind::Tls(pool))
+                    }
+                } else {
+                    let mut cfg = deadpool_postgres::Config::new();
+                    cfg.host = Some(self.config.host.trim().to_owned());
+                    cfg.port = Some(self.config.port);
+                    cfg.dbname = Some(self.config.database.trim().to_owned());
+                    cfg.user = username;
+                    cfg.password = password;
+                    cfg.application_name = Some(app_name);
+                    cfg.connect_timeout = Some(connect_timeout);
+                    cfg.ssl_mode = Some(match self.config.ssl_mode {
+                        PgSslMode::Disable => deadpool_postgres::SslMode::Disable,
+                        PgSslMode::Prefer => deadpool_postgres::SslMode::Prefer,
+                        PgSslMode::Require | PgSslMode::VerifyCa | PgSslMode::VerifyFull => {
+                            deadpool_postgres::SslMode::Require
+                        }
+                    });
+                    cfg.manager = Some(manager_cfg);
+                    cfg.pool = Some(pool_cfg);
+
+                    if self.config.ssl_mode == PgSslMode::Disable {
+                        let pool = cfg
+                            .create_pool(Some(deadpool_postgres::Runtime::Tokio1), NoTls)
+                            .map_err(|e| {
+                                HandlerError::new(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "pg_pool_init_failed",
+                                    e.to_string(),
+                                )
+                            })?;
+                        Ok(PgPoolKind::NoTls(pool))
+                    } else {
+                        let connector = build_openssl_connector(
+                            self.config.ssl_mode,
+                            self.config.ca_cert_pem.as_deref(),
+                            &self.config.host,
+                        )
+                        .map_err(|e| {
+                            HandlerError::new(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "pg_tls_config_error",
+                                e,
+                            )
+                        })?;
+                        let pool = cfg
+                            .create_pool(Some(deadpool_postgres::Runtime::Tokio1), connector)
+                            .map_err(|e| {
+                                HandlerError::new(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "pg_pool_init_failed",
+                                    e.to_string(),
+                                )
+                            })?;
+                        Ok(PgPoolKind::Tls(pool))
+                    }
                 }
             })
             .await
@@ -395,7 +554,7 @@ impl PostgresHandler {
                     "timed out waiting for postgres connection",
                 )
             })?
-            .map_err(map_pool_error)?;
+            .map_err(|e| self.map_pool_error(e))?;
 
         let cancel_token = client.cancel_token();
         let owner = caller_owner_key(&ctx.caller);
@@ -419,16 +578,22 @@ impl PostgresHandler {
                 .start()
                 .await
                 .map_err(map_pg_error)?;
-            tx.batch_execute(&format!(
-                "SET LOCAL statement_timeout = '{stmt_timeout_ms}'"
-            ))
-            .await
-            .map_err(map_pg_error)?;
+            let timeout_sql = format!("SET LOCAL statement_timeout = '{stmt_timeout_ms}'");
+            // Pipeline SET LOCAL before the first Parse in one round trip (try_join polls left-first).
+            let (_, first_prepared) =
+                try_join(tx.batch_execute(&timeout_sql), tx.prepare(&items[0].sql))
+                    .await
+                    .map_err(map_pg_error)?;
+            let mut first_prepared = Some(first_prepared);
 
             let mut results = Vec::with_capacity(items.len());
             let mut batch_total_bytes = 0usize;
-            for item in &items {
-                let prepared = tx.prepare(&item.sql).await.map_err(map_pg_error)?;
+            for (idx, item) in items.iter().enumerate() {
+                let prepared = if idx == 0 {
+                    first_prepared.take().expect("first statement prepared")
+                } else {
+                    tx.prepare(&item.sql).await.map_err(map_pg_error)?
+                };
                 let param_types = prepared.params();
                 if item.params.len() != param_types.len() {
                     return Err(HandlerError::new(
@@ -470,7 +635,7 @@ impl PostgresHandler {
                         break;
                     }
                     let encoded = encode_pg_row(&row, &columns, row_format);
-                    let row_bytes = serde_json::to_vec(&encoded).map_or(64, |b| b.len());
+                    let row_bytes = json_encoded_len(&encoded);
                     if batch_total_bytes.saturating_add(row_bytes) > max_bytes {
                         if rows.is_empty() && results.is_empty() {
                             return Err(HandlerError::new(
@@ -615,7 +780,7 @@ impl PostgresHandler {
                     "timed out waiting for postgres connection",
                 )
             })?
-            .map_err(map_pool_error)?;
+            .map_err(|e| self.map_pool_error(e))?;
 
         let stmt_timeout_ms = self.config.statement_timeout_ms;
         let default_schema = self.config.default_schema.clone();
@@ -626,10 +791,7 @@ impl PostgresHandler {
                 .start()
                 .await
                 .map_err(map_pg_error)?;
-            tx.batch_execute(&format!("SET LOCAL statement_timeout = '{stmt_timeout_ms}'"))
-                .await
-                .map_err(map_pg_error)?;
-
+            let timeout_sql = format!("SET LOCAL statement_timeout = '{stmt_timeout_ms}'");
             let tables_sql = "SELECT table_schema, table_name, table_type \
                               FROM information_schema.tables \
                               WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
@@ -638,13 +800,12 @@ impl PostgresHandler {
                               ORDER BY table_schema, table_name \
                               LIMIT $3";
             let limit_i64 = (STRUCTURE_MAX_ROWS + 1) as i64;
-            let t_rows = tx
-                .query(
-                    tables_sql,
-                    &[&schema_filter, &table_filter, &limit_i64],
-                )
-                .await
-                .map_err(map_pg_error)?;
+            let (_, t_rows) = try_join(
+                tx.batch_execute(&timeout_sql),
+                tx.query(tables_sql, &[&schema_filter, &table_filter, &limit_i64]),
+            )
+            .await
+            .map_err(map_pg_error)?;
 
             let mut truncated = t_rows.len() > STRUCTURE_MAX_ROWS;
             let mut tables = Vec::new();
@@ -868,7 +1029,7 @@ impl Handler for PostgresHandler {
         let pool = self.get_or_init_pool().await?;
 
         let probe = tokio::time::timeout(timeout, async {
-            let client = pool.get().await.map_err(map_pool_error)?;
+            let client = pool.get().await.map_err(|e| self.map_pool_error(e))?;
             let row = client
                 .query_one("SELECT version(), current_database(), current_user", &[])
                 .await
@@ -2175,5 +2336,35 @@ mod tests {
             decode_pg_raw(&Type::UNKNOWN, &[0xff, 0x00]),
             serde_json::json!("/wA=")
         );
+    }
+
+    #[test]
+    fn build_pinned_pg_config_pairs_host_and_hostaddr_counts() {
+        let mut base = tokio_postgres::Config::new();
+        base.dbname("app").port(5432);
+        let ips: Vec<IpAddr> = vec![
+            "203.0.113.10".parse().unwrap(),
+            "203.0.113.11".parse().unwrap(),
+        ];
+        let cfg = build_pinned_pg_config(&base, "db.example.com", &ips);
+        assert_eq!(cfg.get_hosts().len(), 2);
+        assert_eq!(cfg.get_hostaddrs().len(), 2);
+        assert_eq!(cfg.get_hostaddrs(), ips.as_slice());
+    }
+
+    #[tokio::test]
+    async fn pinned_pg_connect_fails_closed_on_loopback_without_connecting() {
+        use deadpool_postgres::Connect as _;
+
+        let pinned = Arc::new(PinnedHost::new("127.0.0.1", 5432));
+        let connector = PinnedPgConnect {
+            pinned: Arc::clone(&pinned),
+            tls: NoTls,
+        };
+        let mut base = tokio_postgres::Config::new();
+        base.dbname("app").port(5432);
+        assert!(connector.connect(&base).await.is_err());
+        let reason = pinned.blocked_reason().expect("blocked reason recorded");
+        assert!(reason.contains("127.0.0.1"), "unexpected reason: {reason}");
     }
 }

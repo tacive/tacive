@@ -198,6 +198,105 @@ pub async fn resolve_and_validate_host(
     Ok(resolved)
 }
 
+/// How long a successful request-path validation of a database host is reused before re-resolving.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub(crate) const PINNED_HOST_CHECK_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[derive(Default)]
+struct PinnedHostState {
+    validated: Option<(Vec<IpAddr>, std::time::Instant)>,
+    last_error: Option<String>,
+}
+
+/// SSRF guard for a database host under `block_private`: resolves and validates its addresses so
+/// connections can be pinned to them, caching the last successful validation for the request path.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub(crate) struct PinnedHost {
+    host: String,
+    port: u16,
+    ttl: std::time::Duration,
+    state: std::sync::RwLock<PinnedHostState>,
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+impl PinnedHost {
+    pub(crate) fn new(host: &str, port: u16) -> Self {
+        Self {
+            host: host.trim().to_owned(),
+            port,
+            ttl: PINNED_HOST_CHECK_TTL,
+            state: std::sync::RwLock::new(PinnedHostState::default()),
+        }
+    }
+
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// Resolve the host now, validate every address, and record the outcome.
+    pub(crate) async fn resolve(&self) -> Result<Vec<IpAddr>, String> {
+        let result = resolve_and_validate_host(&self.host, self.port, true)
+            .await
+            .map(|addrs| {
+                let mut ips: Vec<IpAddr> = Vec::with_capacity(addrs.len());
+                for addr in addrs {
+                    if !ips.contains(&addr.ip()) {
+                        ips.push(addr.ip());
+                    }
+                }
+                ips
+            });
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &result {
+            Ok(ips) => {
+                state.validated = Some((ips.clone(), std::time::Instant::now()));
+                state.last_error = None;
+            }
+            Err(msg) => {
+                state.validated = None;
+                state.last_error = Some(msg.clone());
+            }
+        }
+        result
+    }
+
+    /// Validated addresses, reusing the last successful validation while it is younger than the TTL.
+    #[cfg_attr(not(feature = "mysql"), allow(dead_code))]
+    pub(crate) async fn validated_ips(&self) -> Result<Vec<IpAddr>, String> {
+        if let Some(ips) = self.cached_fresh() {
+            return Ok(ips);
+        }
+        self.resolve().await
+    }
+
+    /// Message of the most recent failed validation, cleared by the next successful one.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) fn blocked_reason(&self) -> Option<String> {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last_error
+            .clone()
+    }
+
+    fn cached_fresh(&self) -> Option<Vec<IpAddr>> {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .validated
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < self.ttl)
+            .map(|(ips, _)| ips.clone())
+    }
+}
+
 /// `reqwest::dns::Resolve` implementation that rejects DNS responses resolving to blocked IPs.
 #[derive(Debug, Clone, Copy)]
 pub struct SsrfGuardDnsResolver {
@@ -308,5 +407,41 @@ mod tests {
         let resolver = SsrfGuardDnsResolver::new(true);
         let name: Name = "localhost".parse().unwrap();
         assert!(resolver.resolve(name).await.is_err());
+    }
+
+    #[cfg(any(feature = "postgres", feature = "mysql"))]
+    #[tokio::test]
+    async fn pinned_host_fails_closed_and_records_the_reason() {
+        let guard = PinnedHost::new("127.0.0.1", 5432);
+        let err = guard.validated_ips().await.unwrap_err();
+        assert!(err.contains("127.0.0.1"));
+        assert_eq!(guard.blocked_reason().as_deref(), Some(err.as_str()));
+        assert!(guard.cached_fresh().is_none());
+
+        let public = PinnedHost::new(" 203.0.113.7 ", 5432);
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        assert_eq!(public.validated_ips().await.unwrap(), vec![ip]);
+        assert_eq!(public.cached_fresh(), Some(vec![ip]));
+        assert!(public.blocked_reason().is_none());
+    }
+
+    #[cfg(any(feature = "postgres", feature = "mysql"))]
+    #[tokio::test]
+    async fn pinned_host_reuses_validation_within_ttl_and_revalidates_when_stale() {
+        // Seed a cached validation for a host that fails validation if actually resolved,
+        // so a passing check proves the cache answered without resolving.
+        let guard = PinnedHost::new("127.0.0.1", 5432);
+        let seeded: IpAddr = "203.0.113.9".parse().unwrap();
+        guard.state.write().unwrap().validated = Some((vec![seeded], std::time::Instant::now()));
+        assert_eq!(guard.validated_ips().await.unwrap(), vec![seeded]);
+        assert_eq!(guard.validated_ips().await.unwrap(), vec![seeded]);
+
+        let stale = std::time::Instant::now()
+            .checked_sub(PINNED_HOST_CHECK_TTL + std::time::Duration::from_secs(1))
+            .unwrap();
+        guard.state.write().unwrap().validated = Some((vec![seeded], stale));
+        assert!(guard.validated_ips().await.is_err());
+        assert!(guard.cached_fresh().is_none());
+        assert!(guard.blocked_reason().is_some());
     }
 }

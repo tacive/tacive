@@ -555,21 +555,16 @@ pub async fn handle_jsonrpc_value_with_headers(
     Some(resp)
 }
 
-async fn handle_tools_call(
+/// Invoke a built-in MCP tool directly and return its structured `(is_error, body)` payload
+/// without JSON-RPC text-encoding round-trips. Returns `None` for unknown tool names.
+pub async fn call_tool_with_headers(
     state: &AppState,
     caller: &McpCaller,
     peer_ip: Option<IpAddr>,
     inbound_headers: &HeaderMap,
-    req_id: Value,
-    params: &Value,
-) -> Value {
-    let Some(name) = params.get("name").and_then(Value::as_str) else {
-        return jsonrpc_error(req_id, -32602, "tools/call requires string `name`");
-    };
-    let args = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    name: &str,
+    args: Value,
+) -> Option<(bool, Value)> {
     let started = Instant::now();
 
     let (is_error, body) = match name {
@@ -630,7 +625,7 @@ async fn handle_tools_call(
                 tool_connect_source(state, &args).await
             }
         }
-        _ => return jsonrpc_error(req_id, -32602, format!("unknown tool `{name}`")),
+        _ => return None,
     };
 
     state
@@ -674,6 +669,31 @@ async fn handle_tools_call(
             },
         );
     }
+
+    Some((is_error, body))
+}
+
+async fn handle_tools_call(
+    state: &AppState,
+    caller: &McpCaller,
+    peer_ip: Option<IpAddr>,
+    inbound_headers: &HeaderMap,
+    req_id: Value,
+    params: &Value,
+) -> Value {
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return jsonrpc_error(req_id, -32602, "tools/call requires string `name`");
+    };
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let Some((is_error, body)) =
+        call_tool_with_headers(state, caller, peer_ip, inbound_headers, name, args).await
+    else {
+        return jsonrpc_error(req_id, -32602, format!("unknown tool `{name}`"));
+    };
 
     let compact = serde_json::to_string(&body).unwrap_or_else(|_| body.to_string());
     let text = if compact.len() <= COMPACT_JSON_THRESHOLD_BYTES {
@@ -2502,5 +2522,78 @@ mod tests {
         )
         .expect_err("rejects unallowlisted operator");
         assert!(err_op.contains("unsupported operator"));
+    }
+
+    #[tokio::test]
+    async fn call_tool_with_headers_matches_jsonrpc_and_returns_none_for_unknown() {
+        use crate::auth_providers::AuthProviderRegistry;
+        use crate::cache::MemoryResponseCache;
+        use crate::capacity::MemoryCapacityCoordinator;
+        use crate::connectors::ConnectorRegistry;
+        use crate::envelope::ResolverMode;
+        use crate::logs::LiveMetricsHub;
+        use crate::oauth_connect::OAuthConnectEngine;
+        use crate::registry::{MemoryAccessLogSink, SourceRegistry};
+        use crate::sidecars::SidecarRegistry;
+        use crate::vault::Vault;
+
+        let http_client = reqwest::Client::new();
+        let state = AppState {
+            resolver: ResolverMode::Path,
+            sources: SourceRegistry::new(),
+            connectors: Arc::new(ConnectorRegistry::with_official()),
+            auth_providers: Arc::new(AuthProviderRegistry::with_official()),
+            sidecars: Arc::new(SidecarRegistry::new()),
+            vault: Arc::new(Vault::ephemeral(http_client.clone()).unwrap()),
+            response_cache: Arc::new(MemoryResponseCache::new()),
+            capacity: Arc::new(MemoryCapacityCoordinator::new()),
+            http_client,
+            oauth_connect: Arc::new(OAuthConnectEngine::new()),
+            public_base_url: None,
+            log_sink: Arc::new(MemoryAccessLogSink::default()),
+            log_batcher: None,
+            log_store: None,
+            live_hub: Arc::new(LiveMetricsHub::new()),
+            admin_token: None,
+            mcp_auth: Arc::new(TokenMcpAuthVerifier::default()),
+            mcp_metrics: Arc::new(McpServerMetrics::default()),
+        };
+        let caller = McpCaller {
+            subject: "test-user".to_owned(),
+            is_admin: false,
+            allowed_sources: None,
+            identity: CallerIdentity::default(),
+        };
+        let headers = HeaderMap::new();
+
+        assert!(
+            call_tool_with_headers(&state, &caller, None, &headers, "no_such_tool", json!({}))
+                .await
+                .is_none()
+        );
+
+        let (is_error, direct_body) =
+            call_tool_with_headers(&state, &caller, None, &headers, "list_sources", json!({}))
+                .await
+                .expect("list_sources exists");
+        assert!(!is_error);
+
+        let rpc = handle_jsonrpc_value_with_headers(
+            &state,
+            &caller,
+            None,
+            &headers,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "list_sources", "arguments": {} }
+            }),
+        )
+        .await
+        .expect("jsonrpc response");
+        let text = rpc["result"]["content"][0]["text"].as_str().unwrap();
+        let rpc_body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(direct_body, rpc_body);
     }
 }

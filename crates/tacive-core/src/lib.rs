@@ -50,7 +50,7 @@ pub use logs::{
 };
 pub use mcp_server::{
     McpAuthError, McpAuthVerifier, McpCaller, McpMetricsSnapshot, McpServerConfig,
-    McpServerMetrics, TokenMcpAuthVerifier, handle_jsonrpc_value,
+    McpServerMetrics, TokenMcpAuthVerifier, call_tool_with_headers, handle_jsonrpc_value,
 };
 pub use oauth_connect::{ConnectStartParams, OAuthConnectEngine};
 pub use policy::{

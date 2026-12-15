@@ -455,6 +455,32 @@ pub(crate) fn validate_pem_certs(pem: &str, field_name: &str) -> Result<(), Stri
     Ok(())
 }
 
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+struct JsonByteCounter(usize);
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+impl std::io::Write for JsonByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Exact compact-JSON byte length without allocating an intermediate `Vec<u8>`.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub(crate) fn json_encoded_len(value: &serde_json::Value) -> usize {
+    let mut counter = JsonByteCounter(0);
+    if serde_json::to_writer(&mut counter, value).is_ok() {
+        counter.0
+    } else {
+        64
+    }
+}
+
 #[cfg(all(test, any(feature = "postgres", feature = "mysql")))]
 mod tests {
     use super::*;
@@ -538,6 +564,20 @@ mod tests {
         assert_eq!(
             format_error_chain(&err),
             "error performing TLS handshake: certificate verify failed: self-signed certificate in certificate chain"
+        );
+    }
+
+    #[test]
+    fn json_encoded_len_matches_serde_json_to_vec() {
+        let row = serde_json::json!({
+            "id": 42,
+            "name": "Ada \"Lovelace\"\n",
+            "tags": ["math", "code", null, true],
+            "nested": { "score": 99.5 }
+        });
+        assert_eq!(
+            json_encoded_len(&row),
+            serde_json::to_vec(&row).unwrap().len()
         );
     }
 }
