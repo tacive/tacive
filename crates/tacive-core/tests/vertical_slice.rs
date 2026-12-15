@@ -5085,6 +5085,7 @@ async fn tacive_mcp_server_http_auth_scoping_envelope_and_pluggable_oauth() {
         allow_admin_token: true,
         read_only: false,
         allowed_sources: Vec::new(),
+        ..Default::default()
     };
     let http_client = tacive_core::default_http_client().unwrap();
     let vault = Arc::new(Vault::ephemeral(http_client.clone()).unwrap());
@@ -6073,6 +6074,7 @@ async fn security_regressions_http_admin_mcp_and_sidecar() {
         allow_admin_token: true,
         read_only: true,
         allowed_sources: vec!["ok-api".to_owned()],
+        ..Default::default()
     };
 
     let state = Arc::new(AppState {
@@ -6279,4 +6281,166 @@ async fn security_regressions_http_admin_mcp_and_sidecar() {
             .unwrap();
         assert_eq!(sc_internal.status(), 403);
     }
+}
+
+#[tokio::test]
+async fn mcp_supports_large_responses_and_per_source_max_response_bytes() {
+    use tacive_core::mcp_server::McpServerConfig;
+
+    let large_payload = serde_json::json!({
+        "items": vec!["x".repeat(400); 1_000],
+    });
+    let large_payload_bytes = serde_json::to_vec(&large_payload).unwrap().len();
+    assert!(
+        large_payload_bytes > 256 * 1024 && large_payload_bytes < 4 * 1024 * 1024,
+        "expected ~400 KiB payload, got {large_payload_bytes} bytes"
+    );
+
+    let upstream_app = Router::new().route(
+        "/catalog",
+        get({
+            let payload = large_payload.clone();
+            move || {
+                let payload = payload.clone();
+                async move { Json(payload) }
+            }
+        }),
+    );
+    let upstream = spawn_app(upstream_app).await;
+
+    let mcp_cfg = McpServerConfig {
+        enabled: true,
+        token: Some("mcp-tok".to_owned()),
+        allow_admin_token: true,
+        max_response_bytes: 32 * 1024,
+        ..Default::default()
+    };
+    let http_client = tacive_core::default_http_client().unwrap();
+    let vault = Arc::new(Vault::ephemeral(http_client.clone()).unwrap());
+    let state = Arc::new(AppState {
+        resolver: ResolverMode::Path,
+        sources: SourceRegistry::new(),
+        connectors: Arc::new(ConnectorRegistry::with_official()),
+        auth_providers: Arc::new(AuthProviderRegistry::with_official()),
+        sidecars: Arc::new(SidecarRegistry::new()),
+        vault,
+        response_cache: Arc::new(MemoryResponseCache::new()),
+        capacity: Arc::new(MemoryCapacityCoordinator::new()),
+        http_client,
+        oauth_connect: Arc::new(OAuthConnectEngine::new()),
+        public_base_url: None,
+        log_sink: Arc::new(MemoryAccessLogSink::default()),
+        log_batcher: None,
+        log_store: None,
+        live_hub: Arc::new(LiveMetricsHub::new()),
+        admin_token: Some("adm".to_owned()),
+        mcp_auth: Arc::new(TokenMcpAuthVerifier::from_config(&mcp_cfg)),
+        mcp_metrics: Arc::new(
+            McpServerMetrics::new(mcp_cfg.enabled)
+                .with_max_response_bytes(mcp_cfg.max_response_bytes),
+        ),
+    });
+    let gateway = spawn_app(build_router(state)).await;
+    let client = reqwest::Client::new();
+
+    // 1. Source with raised per-source `settings.max_response_bytes` overrides smaller `[mcp]` cap.
+    assert_eq!(
+        client
+            .put(format!("{gateway}/__admin/sources/catalog-big"))
+            .header("authorization", "Bearer adm")
+            .json(&serde_json::json!({
+                "origin": upstream,
+                "allow_anonymous": true,
+                "settings": { "max_response_bytes": 1024 * 1024 }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let big_res: serde_json::Value = client
+        .post(format!("{gateway}/mcp"))
+        .bearer_auth("mcp-tok")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "source_read_request",
+                "arguments": {
+                    "source_id": "catalog-big",
+                    "path": "/catalog"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(big_res["result"]["isError"], serde_json::json!(false));
+    let big_text = big_res["result"]["content"][0]["text"].as_str().unwrap();
+    let big_body: serde_json::Value = serde_json::from_str(big_text).unwrap();
+    assert_eq!(big_body["status"], serde_json::json!(200));
+    assert_eq!(
+        big_body["body"]["items"].as_array().unwrap().len(),
+        1_000,
+        "expected full ~400 KiB catalog to pass"
+    );
+
+    // 2. Source with lowered `settings.max_response_bytes` triggers truncation with `maxResponseBytes`.
+    assert_eq!(
+        client
+            .put(format!("{gateway}/__admin/sources/catalog-small"))
+            .header("authorization", "Bearer adm")
+            .json(&serde_json::json!({
+                "origin": upstream,
+                "allow_anonymous": true,
+                "settings": { "max_response_bytes": 4096 }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let small_res: serde_json::Value = client
+        .post(format!("{gateway}/mcp"))
+        .bearer_auth("mcp-tok")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "source_read_request",
+                "arguments": {
+                    "source_id": "catalog-small",
+                    "path": "/catalog"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(small_res["result"]["isError"], serde_json::json!(false));
+    let small_text = small_res["result"]["content"][0]["text"].as_str().unwrap();
+    let small_body: serde_json::Value = serde_json::from_str(small_text).unwrap();
+    assert_eq!(small_body["body"]["truncated"], serde_json::json!(true));
+    assert_eq!(
+        small_body["body"]["maxResponseBytes"],
+        serde_json::json!(4096)
+    );
+
+    // 3. Default `McpServerMetrics` (4 MiB) also allows the ~400 KiB response without per-source override.
+    let default_mcp_cfg = McpServerConfig::default();
+    assert_eq!(default_mcp_cfg.max_response_bytes, 4 * 1024 * 1024);
+    let default_metrics = McpServerMetrics::new(true);
+    assert_eq!(default_metrics.max_response_bytes(), 4 * 1024 * 1024);
 }

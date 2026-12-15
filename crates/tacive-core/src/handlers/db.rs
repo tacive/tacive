@@ -1,7 +1,11 @@
 //! Shared database handler primitives, TLS mode, request/result envelopes, and cancel guards.
 
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+use std::collections::HashSet;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
 use std::collections::HashMap;
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+use std::error::Error as StdError;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
 use std::sync::{Arc, Mutex};
 
@@ -12,6 +16,8 @@ use http::StatusCode;
 use http::{HeaderMap, HeaderName, HeaderValue};
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 use openssl::x509::X509;
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+use openssl::x509::store::X509StoreBuilderRef;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
 use serde::Deserialize;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
@@ -366,6 +372,77 @@ pub(crate) fn add_governor_headers(headers: &mut HeaderMap, queued_ms: u64, rema
 }
 
 #[cfg(any(feature = "postgres", feature = "mysql"))]
+/// Official AWS RDS global CA certificate bundle (`https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem`).
+pub(crate) const AWS_RDS_GLOBAL_CA_BUNDLE_PEM: &str =
+    include_str!("../../certs/aws-rds-global-bundle.pem");
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub(crate) fn is_aws_rds_host(host: &str) -> bool {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if normalized.ends_with(".rds.amazonaws.com")
+        || normalized.ends_with(".rds.amazonaws.com.cn")
+        || normalized.ends_with(".rds.amazonaws.eu")
+    {
+        return true;
+    }
+    if let Some(prefix) = normalized.strip_suffix(".amazonaws.com.cn")
+        && let Some((before_region, region)) = prefix.rsplit_once('.')
+        && !region.is_empty()
+        && before_region.ends_with(".rds")
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub(crate) fn add_pem_certs_to_store(
+    store: &mut X509StoreBuilderRef,
+    pem: &str,
+) -> Result<usize, String> {
+    let certs = X509::stack_from_pem(pem.as_bytes())
+        .map_err(|e| format!("invalid CA certificate PEM: {e}"))?;
+    let mut seen_der = HashSet::with_capacity(certs.len());
+    let mut added = 0usize;
+    for cert in certs {
+        if let Ok(der) = cert.to_der()
+            && !seen_der.insert(der)
+        {
+            continue;
+        }
+        match store.add_cert(cert) {
+            Ok(()) => added += 1,
+            Err(err_stack) => {
+                let all_duplicates = !err_stack.errors().is_empty()
+                    && err_stack.errors().iter().all(|e| {
+                        e.reason() == Some("cert already in hash table")
+                            || e.reason_code() == 101
+                    });
+                if !all_duplicates {
+                    return Err(format!("failed to add CA cert: {err_stack}"));
+                }
+            }
+        }
+    }
+    Ok(added)
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub(crate) fn format_error_chain(err: &(dyn StdError + 'static)) -> String {
+    let mut out = err.to_string();
+    let mut current: Option<&(dyn StdError + 'static)> = err.source();
+    while let Some(cause) = current {
+        let part = cause.to_string();
+        if !part.is_empty() && !out.contains(&part) {
+            out.push_str(": ");
+            out.push_str(&part);
+        }
+        current = cause.source();
+    }
+    out
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
 pub(crate) fn validate_pem_certs(pem: &str, field_name: &str) -> Result<(), String> {
     let trimmed = pem.trim();
     if trimmed.is_empty() {
@@ -377,4 +454,89 @@ pub(crate) fn validate_pem_certs(pem: &str, field_name: &str) -> Result<(), Stri
         return Err(format!("{field_name} contained no X.509 certificates"));
     }
     Ok(())
+}
+
+#[cfg(all(test, any(feature = "postgres", feature = "mysql")))]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct ChainErr {
+        msg: &'static str,
+        inner: Option<Box<ChainErr>>,
+    }
+
+    impl std::fmt::Display for ChainErr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.msg)
+        }
+    }
+
+    impl StdError for ChainErr {
+        fn source(&self) -> Option<&(dyn StdError + 'static)> {
+            self.inner.as_deref().map(|e| e as &(dyn StdError + 'static))
+        }
+    }
+
+    #[test]
+    fn detects_aws_rds_hosts_and_rejects_lookalikes() {
+        for host in [
+            "mydb.abc123.us-east-1.rds.amazonaws.com",
+            "mydb.cluster-abc123.eu-west-1.rds.amazonaws.com",
+            "mydb.cluster-ro-abc123.us-west-2.rds.amazonaws.com.",
+            "MYDB.PROXY-ABC123.AP-SOUTH-1.RDS.AMAZONAWS.COM",
+            "mydb.abc123.us-gov-west-1.rds.amazonaws.com",
+            "mydb.abc123.eusc-de-east-1.rds.amazonaws.eu",
+            "mydb.abc123.rds.cn-north-1.amazonaws.com.cn",
+            "mydb.abc123.cn-northwest-1.rds.amazonaws.com.cn",
+        ] {
+            assert!(is_aws_rds_host(host), "expected RDS host match for {host}");
+        }
+
+        for non_rds in [
+            "rds.amazonaws.com",
+            "evil-rds.amazonaws.com",
+            "foo.rds.amazonaws.com.evil.com",
+            "db.example.com",
+            "127.0.0.1",
+            "",
+        ] {
+            assert!(
+                !is_aws_rds_host(non_rds),
+                "expected non-RDS host for {non_rds}"
+            );
+        }
+    }
+
+    #[test]
+    fn bundled_aws_rds_ca_pem_parses_cleanly() {
+        let certs = X509::stack_from_pem(AWS_RDS_GLOBAL_CA_BUNDLE_PEM.as_bytes())
+            .expect("bundled AWS RDS CA PEM must parse");
+        assert!(
+            certs.len() > 50,
+            "expected > 50 certificates in AWS RDS global bundle, got {}",
+            certs.len()
+        );
+    }
+
+    #[test]
+    fn format_error_chain_appends_nested_causes_without_duplication() {
+        let err = ChainErr {
+            msg: "error performing TLS handshake",
+            inner: Some(Box::new(ChainErr {
+                msg: "certificate verify failed",
+                inner: Some(Box::new(ChainErr {
+                    msg: "certificate verify failed",
+                    inner: Some(Box::new(ChainErr {
+                        msg: "self-signed certificate in certificate chain",
+                        inner: None,
+                    })),
+                })),
+            })),
+        };
+        assert_eq!(
+            format_error_chain(&err),
+            "error performing TLS handshake: certificate verify failed: self-signed certificate in certificate chain"
+        );
+    }
 }

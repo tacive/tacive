@@ -37,7 +37,10 @@ use crate::logs::{
     BatchingLogSink, LiveMetricsHub, LogQueryFilter, NoopJsonlExporter, RECENT_LOGS_CAPACITY,
     RotatingFileJsonlExporter, RotatingJsonlLogStore, StdoutJsonlExporter,
 };
-use crate::mcp_server::{McpAuthVerifier, McpServerConfig, McpServerMetrics, TokenMcpAuthVerifier};
+use crate::mcp_server::{
+    MAX_MCP_RESPONSE_BYTES_LIMIT, MIN_MCP_RESPONSE_BYTES, McpAuthVerifier, McpServerConfig,
+    McpServerMetrics, TokenMcpAuthVerifier,
+};
 use crate::oauth_connect::OAuthConnectEngine;
 use crate::policy::CompiledPolicy;
 use crate::registry::{AccessLogSink, SourceEntry, SourceRegistry};
@@ -555,6 +558,14 @@ impl TaciveConfig {
             sources.upsert(Arc::new(entry));
         }
 
+        if !(MIN_MCP_RESPONSE_BYTES..=MAX_MCP_RESPONSE_BYTES_LIMIT)
+            .contains(&self.mcp.max_response_bytes)
+        {
+            anyhow::bail!(
+                "mcp.max_response_bytes must be between {MIN_MCP_RESPONSE_BYTES} and {MAX_MCP_RESPONSE_BYTES_LIMIT}"
+            );
+        }
+
         Ok(Arc::new(AppState {
             resolver: self.resolver.clone(),
             sources,
@@ -574,7 +585,10 @@ impl TaciveConfig {
             admin_token,
             mcp_auth: Arc::new(TokenMcpAuthVerifier::from_config(&self.mcp))
                 as Arc<dyn McpAuthVerifier>,
-            mcp_metrics: Arc::new(McpServerMetrics::new(self.mcp.enabled)),
+            mcp_metrics: Arc::new(
+                McpServerMetrics::new(self.mcp.enabled)
+                    .with_max_response_bytes(self.mcp.max_response_bytes),
+            ),
         }))
     }
 }
@@ -721,16 +735,36 @@ pub async fn build_source_entry_with_policy(
     }
 
     let handler: Arc<dyn Handler> = match handler_kind.as_str() {
-        "http" => Arc::new(
-            HttpHandler::new_with_policy(
-                http_client.clone(),
-                origins,
-                retry_max,
-                http_hooks.clone(),
-                block_private_upstreams,
+        "http" => {
+            if let Some(raw_cap) = cfg
+                .settings
+                .get("max_response_bytes")
+                .filter(|v| !v.is_null())
+            {
+                let Some(n) = raw_cap.as_u64() else {
+                    return Err(SourceBuildError::Validation(format!(
+                        "http.max_response_bytes must be an integer between {MIN_MCP_RESPONSE_BYTES} and {MAX_MCP_RESPONSE_BYTES_LIMIT}"
+                    )));
+                };
+                if !(MIN_MCP_RESPONSE_BYTES as u64..=MAX_MCP_RESPONSE_BYTES_LIMIT as u64)
+                    .contains(&n)
+                {
+                    return Err(SourceBuildError::Validation(format!(
+                        "http.max_response_bytes must be between {MIN_MCP_RESPONSE_BYTES} and {MAX_MCP_RESPONSE_BYTES_LIMIT}"
+                    )));
+                }
+            }
+            Arc::new(
+                HttpHandler::new_with_policy(
+                    http_client.clone(),
+                    origins,
+                    retry_max,
+                    http_hooks.clone(),
+                    block_private_upstreams,
+                )
+                .map_err(|e| SourceBuildError::Validation(e.to_string()))?,
             )
-            .map_err(|e| SourceBuildError::Validation(e.to_string()))?,
-        ),
+        }
         #[cfg(feature = "postgres")]
         "postgres" => {
             let settings = if cfg.settings.is_null() {

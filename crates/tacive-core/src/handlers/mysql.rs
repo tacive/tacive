@@ -22,9 +22,10 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use crate::handlers::db::{
-    ActiveCancelEntry, CancelRegistrationGuard, ColumnMeta, DbSecret, DbSslMode, MAX_DB_BODY_BYTES,
-    QueryRequestBody, QueryResultPayload, RowFormat, STRUCTURE_MAX_BYTES, STRUCTURE_MAX_ROWS,
-    add_governor_headers, caller_owner_key, parse_cancel_request, parse_local_cancel_payload,
+    AWS_RDS_GLOBAL_CA_BUNDLE_PEM, ActiveCancelEntry, CancelRegistrationGuard, ColumnMeta,
+    DbSecret, DbSslMode, MAX_DB_BODY_BYTES, QueryRequestBody, QueryResultPayload, RowFormat,
+    STRUCTURE_MAX_BYTES, STRUCTURE_MAX_ROWS, add_governor_headers, caller_owner_key,
+    format_error_chain, is_aws_rds_host, parse_cancel_request, parse_local_cancel_payload,
     register_cancel, scoped_cancel_key, structure_table_allowed, validate_pem_certs,
     validate_query_id,
 };
@@ -237,8 +238,11 @@ impl MysqlHandler {
                 let pool_opts = PoolOpts::default()
                     .with_constraints(constraints)
                     .with_inactive_connection_ttl(Duration::from_secs(60));
-                let ssl_opts =
-                    build_mysql_ssl_opts(self.config.ssl_mode, self.config.ca_cert_pem.as_deref());
+                let ssl_opts = build_mysql_ssl_opts(
+                    self.config.ssl_mode,
+                    self.config.ca_cert_pem.as_deref(),
+                    &self.config.host,
+                );
 
                 let opts = OptsBuilder::default()
                     .ip_or_hostname(self.config.host.trim())
@@ -880,7 +884,11 @@ impl Handler for MysqlHandler {
     }
 }
 
-fn build_mysql_ssl_opts(ssl_mode: DbSslMode, ca_cert_pem: Option<&str>) -> Option<SslOpts> {
+fn build_mysql_ssl_opts(
+    ssl_mode: DbSslMode,
+    ca_cert_pem: Option<&str>,
+    host: &str,
+) -> Option<SslOpts> {
     let apply_custom_certs = |opts: SslOpts| -> SslOpts {
         match ca_cert_pem.map(str::trim).filter(|s| !s.is_empty()) {
             Some(pem) => opts
@@ -900,7 +908,18 @@ fn build_mysql_ssl_opts(ssl_mode: DbSslMode, ca_cert_pem: Option<&str>) -> Optio
         DbSslMode::VerifyCa => Some(apply_custom_certs(
             SslOpts::default().with_danger_skip_domain_validation(true),
         )),
-        DbSslMode::VerifyFull => Some(apply_custom_certs(SslOpts::default())),
+        DbSslMode::VerifyFull => {
+            let has_custom = ca_cert_pem.map(str::trim).is_some_and(|s| !s.is_empty());
+            if !has_custom && is_aws_rds_host(host) {
+                Some(
+                    SslOpts::default().with_root_certs(vec![
+                        AWS_RDS_GLOBAL_CA_BUNDLE_PEM.as_bytes().to_vec().into(),
+                    ]),
+                )
+            } else {
+                Some(apply_custom_certs(SslOpts::default()))
+            }
+        }
     }
 }
 
@@ -1036,7 +1055,7 @@ fn map_mysql_error(err: mysql_async::Error) -> HandlerError {
         other => HandlerError::new(
             StatusCode::BAD_GATEWAY,
             "mysql_upstream_error",
-            format!("mysql error: {other}"),
+            format!("mysql error: {}", format_error_chain(&other)),
         ),
     }
 }
@@ -1094,10 +1113,18 @@ mod tests {
         verify_ca_missing.ca_cert_pem = None;
         assert!(verify_ca_missing.validate().is_err());
 
-        assert!(build_mysql_ssl_opts(DbSslMode::Disable, None).is_none());
-        assert!(build_mysql_ssl_opts(DbSslMode::Require, None).is_some());
-        assert!(build_mysql_ssl_opts(DbSslMode::VerifyCa, None).is_some());
-        assert!(build_mysql_ssl_opts(DbSslMode::VerifyFull, None).is_some());
+        assert!(build_mysql_ssl_opts(DbSslMode::Disable, None, "127.0.0.1").is_none());
+        assert!(build_mysql_ssl_opts(DbSslMode::Require, None, "127.0.0.1").is_some());
+        assert!(build_mysql_ssl_opts(DbSslMode::VerifyCa, None, "127.0.0.1").is_some());
+        assert!(build_mysql_ssl_opts(DbSslMode::VerifyFull, None, "127.0.0.1").is_some());
+        assert!(
+            build_mysql_ssl_opts(
+                DbSslMode::VerifyFull,
+                None,
+                "my-dw.abc123.us-east-1.rds.amazonaws.com"
+            )
+            .is_some()
+        );
     }
 
     #[test]

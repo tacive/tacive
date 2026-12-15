@@ -13,6 +13,7 @@ tacive.toml
 .tacive-vault.json*
 .tacive-logs/
 *.pem
+!crates/tacive-core/certs/*.pem
 *.key
 
 # OS & editor files

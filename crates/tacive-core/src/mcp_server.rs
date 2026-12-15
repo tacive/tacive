@@ -44,7 +44,10 @@ use crate::server::AppState;
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_MCP_REQUEST_BYTES: usize = 2 * 1024 * 1024;
-const MAX_MCP_RESPONSE_BYTES: usize = 256 * 1024;
+pub const DEFAULT_MAX_MCP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub const MIN_MCP_RESPONSE_BYTES: usize = 1_024;
+pub const MAX_MCP_RESPONSE_BYTES_LIMIT: usize = 16 * 1024 * 1024;
+const COMPACT_JSON_THRESHOLD_BYTES: usize = 64 * 1024;
 const MAX_SQL_IDENTIFIER_LEN: usize = 128;
 
 /// Live runtime counters and last-call metadata for `tacive`'s native `/mcp` server.
@@ -61,6 +64,7 @@ pub struct McpMetricsSnapshot {
 /// Thread-safe runtime telemetry for `POST /mcp` and standalone MCP servers.
 pub struct McpServerMetrics {
     enabled: bool,
+    max_response_bytes: usize,
     calls: AtomicU64,
     errors: AtomicU64,
     last: Mutex<Option<(String, String)>>,
@@ -76,10 +80,21 @@ impl McpServerMetrics {
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
+            max_response_bytes: DEFAULT_MAX_MCP_RESPONSE_BYTES,
             calls: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             last: Mutex::new(None),
         }
+    }
+
+    pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_response_bytes =
+            max_bytes.clamp(MIN_MCP_RESPONSE_BYTES, MAX_MCP_RESPONSE_BYTES_LIMIT);
+        self
+    }
+
+    pub fn max_response_bytes(&self) -> usize {
+        self.max_response_bytes
     }
 
     pub fn record_call(&self, tool: &str, caller: &str, is_error: bool) {
@@ -136,6 +151,8 @@ pub struct McpServerConfig {
     pub read_only: bool,
     #[serde(default)]
     pub allowed_sources: Vec<String>,
+    #[serde(default = "default_mcp_max_response_bytes")]
+    pub max_response_bytes: usize,
 }
 
 impl std::fmt::Debug for McpServerConfig {
@@ -147,6 +164,7 @@ impl std::fmt::Debug for McpServerConfig {
             .field("allow_admin_token", &self.allow_admin_token)
             .field("read_only", &self.read_only)
             .field("allowed_sources", &self.allowed_sources)
+            .field("max_response_bytes", &self.max_response_bytes)
             .finish()
     }
 }
@@ -159,6 +177,10 @@ fn default_allow_admin_token() -> bool {
     true
 }
 
+fn default_mcp_max_response_bytes() -> usize {
+    DEFAULT_MAX_MCP_RESPONSE_BYTES
+}
+
 impl Default for McpServerConfig {
     fn default() -> Self {
         Self {
@@ -168,6 +190,7 @@ impl Default for McpServerConfig {
             allow_admin_token: true,
             read_only: false,
             allowed_sources: Vec::new(),
+            max_response_bytes: DEFAULT_MAX_MCP_RESPONSE_BYTES,
         }
     }
 }
@@ -652,7 +675,12 @@ async fn handle_tools_call(
         );
     }
 
-    let text = serde_json::to_string_pretty(&body).unwrap_or_else(|_| body.to_string());
+    let compact = serde_json::to_string(&body).unwrap_or_else(|_| body.to_string());
+    let text = if compact.len() <= COMPACT_JSON_THRESHOLD_BYTES {
+        serde_json::to_string_pretty(&body).unwrap_or(compact)
+    } else {
+        compact
+    };
     jsonrpc_ok(
         req_id,
         json!({
@@ -1593,6 +1621,8 @@ async fn invoke_source_request(
         identity.claims.insert(k, v);
     }
 
+    let max_response_bytes = effective_mcp_response_bytes(state, &source);
+
     let res = dispatch_to_source(
         state,
         source_id.to_owned(),
@@ -1627,7 +1657,7 @@ async fn invoke_source_request(
         }
     }
 
-    let body_val = match to_bytes(res.into_body(), MAX_MCP_RESPONSE_BYTES).await {
+    let body_val = match to_bytes(res.into_body(), max_response_bytes).await {
         Ok(bytes) if bytes.is_empty() => Value::Null,
         Ok(bytes) => {
             if is_json {
@@ -1639,7 +1669,10 @@ async fn invoke_source_request(
         }
         Err(_) => json!({
             "truncated": true,
-            "message": format!("upstream response exceeded {MAX_MCP_RESPONSE_BYTES} byte MCP cap"),
+            "maxResponseBytes": max_response_bytes,
+            "message": format!(
+                "upstream response exceeded {max_response_bytes} byte MCP cap (increase source `settings.max_response_bytes` or `[mcp].max_response_bytes`, up to {MAX_MCP_RESPONSE_BYTES_LIMIT} bytes)"
+            ),
         }),
     };
 
@@ -1651,6 +1684,27 @@ async fn invoke_source_request(
             "body": body_val,
         }),
     )
+}
+
+fn effective_mcp_response_bytes(state: &AppState, source: &crate::registry::SourceEntry) -> usize {
+    if let Some(raw) = source
+        .config
+        .get("max_response_bytes")
+        .or_else(|| source.config.get("max_body_bytes"))
+        .and_then(Value::as_u64)
+    {
+        return (raw.min(usize::MAX as u64) as usize)
+            .clamp(MIN_MCP_RESPONSE_BYTES, MAX_MCP_RESPONSE_BYTES_LIMIT);
+    }
+    if source.handler.manifest().kind == "sidecar"
+        && let Some(sc_name) = source.config.get("sidecar").and_then(Value::as_str)
+        && let Some(sc) = state.sidecars.get(sc_name)
+    {
+        return sc
+            .max_body_bytes
+            .clamp(MIN_MCP_RESPONSE_BYTES, MAX_MCP_RESPONSE_BYTES_LIMIT);
+    }
+    state.mcp_metrics.max_response_bytes()
 }
 
 fn mcp_attrs_for_caller(

@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error as StdError;
+use std::fmt::Write as _;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,23 +15,23 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use futures_util::TryStreamExt;
 use http::{Method, StatusCode};
 use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
-use openssl::x509::X509;
 use postgres_openssl::MakeTlsConnector;
 use serde::{Deserialize, Serialize};
 use tacive_sdk::{
     ControlCtx, Handler, HandlerError, HandlerManifest, PolicyInput, ReleaseOutcome, RequestCtx,
 };
 use tokio::sync::OnceCell;
-use tokio_postgres::types::{IsNull, Json as PgJson, ToSql, Type};
+use tokio_postgres::types::{Format, FromSql, IsNull, Json as PgJson, Kind, ToSql, Type};
 use tokio_postgres::{NoTls, Row};
 use uuid::Uuid;
 
 use crate::handlers::db::{
-    ActiveCancelEntry, CancelRegistrationGuard, ColumnMeta, DbSecret, DbSslMode, MAX_DB_BODY_BYTES,
-    QueryRequestBody, QueryResultPayload, RowFormat, STRUCTURE_MAX_BYTES, STRUCTURE_MAX_ROWS,
-    add_governor_headers, caller_owner_key, parse_cancel_request, parse_local_cancel_payload,
-    register_cancel, scoped_cancel_key, structure_table_allowed, validate_pem_certs,
-    validate_query_id,
+    AWS_RDS_GLOBAL_CA_BUNDLE_PEM, ActiveCancelEntry, CancelRegistrationGuard, ColumnMeta,
+    DbSecret, DbSslMode, MAX_DB_BODY_BYTES, QueryRequestBody, QueryResultPayload, RowFormat,
+    STRUCTURE_MAX_BYTES, STRUCTURE_MAX_ROWS, add_governor_headers, add_pem_certs_to_store,
+    caller_owner_key, format_error_chain, is_aws_rds_host, parse_cancel_request,
+    parse_local_cancel_payload, register_cancel, scoped_cancel_key, structure_table_allowed,
+    validate_pem_certs, validate_query_id,
 };
 use crate::handlers::http::acquire_options_from_headers;
 use crate::handlers::sql_policy::{SqlDialectKind, analyze_sql, build_sql_policy_input};
@@ -290,6 +292,7 @@ impl PostgresHandler {
                     let connector = build_openssl_connector(
                         self.config.ssl_mode,
                         self.config.ca_cert_pem.as_deref(),
+                        &self.config.host,
                     )
                     .map_err(|e| {
                         HandlerError::new(
@@ -508,8 +511,10 @@ impl PostgresHandler {
             Err(_) => {
                 let ssl_mode = self.config.ssl_mode;
                 let ca_pem = self.config.ca_cert_pem.clone();
+                let host = self.config.host.clone();
                 tokio::spawn(async move {
-                    let _ = send_cancel_token(&cancel_token, ssl_mode, ca_pem.as_deref()).await;
+                    let _ = send_cancel_token(&cancel_token, ssl_mode, ca_pem.as_deref(), &host)
+                        .await;
                 });
                 guard.set_outcome(ReleaseOutcome {
                     status: Some(504),
@@ -758,6 +763,7 @@ impl PostgresHandler {
             &token,
             self.config.ssl_mode,
             self.config.ca_cert_pem.as_deref(),
+            &self.config.host,
         )
         .await
         .map_err(|msg| HandlerError::new(StatusCode::BAD_GATEWAY, "pg_cancel_failed", msg))?;
@@ -931,7 +937,10 @@ impl ToSql for PgParam {
             PgParam::I64(v) => v.to_sql(ty, out),
             PgParam::F32(v) => v.to_sql(ty, out),
             PgParam::F64(v) => v.to_sql(ty, out),
-            PgParam::Text(v) => v.to_sql(ty, out),
+            PgParam::Text(v) => {
+                out.extend_from_slice(v.as_bytes());
+                Ok(IsNull::No)
+            }
             PgParam::Uuid(v) => v.to_sql(ty, out),
             PgParam::Json(v) => PgJson(v).to_sql(ty, out),
         }
@@ -939,6 +948,13 @@ impl ToSql for PgParam {
 
     fn accepts(_ty: &Type) -> bool {
         true
+    }
+
+    fn encode_format(&self, _ty: &Type) -> Format {
+        match self {
+            PgParam::Text(_) => Format::Text,
+            _ => Format::Binary,
+        }
     }
 
     tokio_postgres::types::to_sql_checked!();
@@ -1019,69 +1035,627 @@ fn encode_pg_row(row: &Row, columns: &[ColumnMeta], format: RowFormat) -> serde_
     }
 }
 
-fn decode_pg_value(row: &Row, idx: usize) -> serde_json::Value {
-    let ty = row.columns()[idx].type_();
-    match *ty {
-        Type::BOOL => row
-            .try_get::<_, Option<bool>>(idx)
-            .ok()
-            .flatten()
-            .map_or(serde_json::Value::Null, serde_json::Value::Bool),
-        Type::INT2 => row
-            .try_get::<_, Option<i16>>(idx)
-            .ok()
-            .flatten()
-            .map_or(serde_json::Value::Null, |v| serde_json::json!(v)),
-        Type::INT4 => row
-            .try_get::<_, Option<i32>>(idx)
-            .ok()
-            .flatten()
-            .map_or(serde_json::Value::Null, |v| serde_json::json!(v)),
-        Type::INT8 => row
-            .try_get::<_, Option<i64>>(idx)
-            .ok()
-            .flatten()
-            .map_or(serde_json::Value::Null, |v| serde_json::json!(v)),
-        Type::FLOAT4 => row
-            .try_get::<_, Option<f32>>(idx)
-            .ok()
-            .flatten()
-            .map_or(serde_json::Value::Null, |v| serde_json::json!(v)),
-        Type::FLOAT8 => row
-            .try_get::<_, Option<f64>>(idx)
-            .ok()
-            .flatten()
-            .map_or(serde_json::Value::Null, |v| serde_json::json!(v)),
-        Type::UUID => row
-            .try_get::<_, Option<Uuid>>(idx)
-            .ok()
-            .flatten()
-            .map_or(serde_json::Value::Null, |u| {
-                serde_json::Value::String(u.to_string())
-            }),
-        Type::JSON | Type::JSONB => row
-            .try_get::<_, Option<serde_json::Value>>(idx)
-            .ok()
-            .flatten()
-            .unwrap_or(serde_json::Value::Null),
-        Type::BYTEA => row
-            .try_get::<_, Option<Vec<u8>>>(idx)
-            .ok()
-            .flatten()
-            .map_or(serde_json::Value::Null, |b| {
-                serde_json::Value::String(BASE64_STD.encode(b))
-            }),
-        _ => row
-            .try_get::<_, Option<String>>(idx)
-            .ok()
-            .flatten()
-            .map_or(serde_json::Value::Null, serde_json::Value::String),
+struct PgJsonValue(serde_json::Value);
+
+impl<'a> FromSql<'a> for PgJsonValue {
+    fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
+        Ok(Self(decode_pg_raw(ty, raw)))
     }
+
+    fn from_sql_null(_ty: &Type) -> Result<Self, Box<dyn StdError + Sync + Send>> {
+        Ok(Self(serde_json::Value::Null))
+    }
+
+    fn accepts(_ty: &Type) -> bool {
+        true
+    }
+}
+
+fn decode_pg_value(row: &Row, idx: usize) -> serde_json::Value {
+    row.try_get::<_, PgJsonValue>(idx)
+        .map(|v| v.0)
+        .unwrap_or(serde_json::Value::Null)
+}
+
+fn fallback_pg_bytes(raw: &[u8]) -> serde_json::Value {
+    match std::str::from_utf8(raw) {
+        Ok(s) => serde_json::Value::String(s.to_owned()),
+        Err(_) => serde_json::Value::String(BASE64_STD.encode(raw)),
+    }
+}
+
+fn decode_pg_raw(ty: &Type, raw: &[u8]) -> serde_json::Value {
+    match *ty {
+        Type::BOOL => bool::from_sql(ty, raw)
+            .map(serde_json::Value::Bool)
+            .unwrap_or_else(|_| fallback_pg_bytes(raw)),
+        Type::INT2 => i16::from_sql(ty, raw)
+            .map(|v| serde_json::json!(v))
+            .unwrap_or_else(|_| fallback_pg_bytes(raw)),
+        Type::INT4 => i32::from_sql(ty, raw)
+            .map(|v| serde_json::json!(v))
+            .unwrap_or_else(|_| fallback_pg_bytes(raw)),
+        Type::INT8 => i64::from_sql(ty, raw)
+            .map(|v| serde_json::json!(v))
+            .unwrap_or_else(|_| fallback_pg_bytes(raw)),
+        Type::OID
+        | Type::XID
+        | Type::CID
+        | Type::REGPROC
+        | Type::REGTYPE
+        | Type::REGPROCEDURE
+        | Type::REGOPER
+        | Type::REGOPERATOR
+        | Type::REGCLASS
+        | Type::REGCONFIG
+        | Type::REGDICTIONARY
+        | Type::REGNAMESPACE
+        | Type::REGROLE
+        | Type::REGCOLLATION => read_be_u32(raw)
+            .map(|v| serde_json::json!(v))
+            .unwrap_or_else(|| fallback_pg_bytes(raw)),
+        Type::FLOAT4 => f32::from_sql(ty, raw)
+            .map(encode_f32_json)
+            .unwrap_or_else(|_| fallback_pg_bytes(raw)),
+        Type::FLOAT8 => f64::from_sql(ty, raw)
+            .map(encode_f64_json)
+            .unwrap_or_else(|_| fallback_pg_bytes(raw)),
+        Type::UUID => Uuid::from_sql(ty, raw)
+            .map(|u| serde_json::Value::String(u.to_string()))
+            .unwrap_or_else(|_| fallback_pg_bytes(raw)),
+        Type::JSON | Type::JSONB => {
+            serde_json::Value::from_sql(ty, raw).unwrap_or_else(|_| fallback_pg_bytes(raw))
+        }
+        Type::BYTEA => serde_json::Value::String(BASE64_STD.encode(raw)),
+        Type::CHAR => {
+            if raw.len() == 1 {
+                if raw[0] == 0 {
+                    serde_json::Value::String(String::new())
+                } else {
+                    serde_json::Value::String(String::from(raw[0] as char))
+                }
+            } else {
+                fallback_pg_bytes(raw)
+            }
+        }
+        Type::TIMESTAMPTZ => decode_pg_timestamp_str(raw, true)
+            .map(serde_json::Value::String)
+            .unwrap_or_else(|| fallback_pg_bytes(raw)),
+        Type::TIMESTAMP => decode_pg_timestamp_str(raw, false)
+            .map(serde_json::Value::String)
+            .unwrap_or_else(|| fallback_pg_bytes(raw)),
+        Type::DATE => decode_pg_date_str(raw)
+            .map(serde_json::Value::String)
+            .unwrap_or_else(|| fallback_pg_bytes(raw)),
+        Type::TIME => decode_pg_time_str(raw)
+            .map(serde_json::Value::String)
+            .unwrap_or_else(|| fallback_pg_bytes(raw)),
+        Type::TIMETZ => decode_pg_timetz_str(raw)
+            .map(serde_json::Value::String)
+            .unwrap_or_else(|| fallback_pg_bytes(raw)),
+        Type::INTERVAL => decode_pg_interval_str(raw)
+            .map(serde_json::Value::String)
+            .unwrap_or_else(|| fallback_pg_bytes(raw)),
+        Type::NUMERIC => decode_pg_numeric_str(raw)
+            .map(serde_json::Value::String)
+            .unwrap_or_else(|| fallback_pg_bytes(raw)),
+        Type::MONEY => decode_pg_money_str(raw)
+            .map(serde_json::Value::String)
+            .unwrap_or_else(|| fallback_pg_bytes(raw)),
+        Type::INET | Type::CIDR => decode_pg_inet_str(raw)
+            .map(serde_json::Value::String)
+            .unwrap_or_else(|| fallback_pg_bytes(raw)),
+        Type::MACADDR => decode_pg_macaddr_str(raw, 6)
+            .map(serde_json::Value::String)
+            .unwrap_or_else(|| fallback_pg_bytes(raw)),
+        Type::MACADDR8 => decode_pg_macaddr_str(raw, 8)
+            .map(serde_json::Value::String)
+            .unwrap_or_else(|| fallback_pg_bytes(raw)),
+        Type::BIT | Type::VARBIT => decode_pg_bit_str(raw)
+            .map(serde_json::Value::String)
+            .unwrap_or_else(|| fallback_pg_bytes(raw)),
+        _ => match ty.kind() {
+            Kind::Domain(inner) => decode_pg_raw(inner, raw),
+            Kind::Enum(_) => fallback_pg_bytes(raw),
+            Kind::Array(elem_ty) => {
+                decode_pg_array(elem_ty, raw).unwrap_or_else(|| fallback_pg_bytes(raw))
+            }
+            Kind::Range(elem_ty) => decode_pg_range_str(elem_ty, raw)
+                .map(serde_json::Value::String)
+                .unwrap_or_else(|| fallback_pg_bytes(raw)),
+            _ => fallback_pg_bytes(raw),
+        },
+    }
+}
+
+fn read_be_u16(raw: &[u8]) -> Option<u16> {
+    let arr: [u8; 2] = raw.try_into().ok()?;
+    Some(u16::from_be_bytes(arr))
+}
+
+fn read_be_i16(raw: &[u8]) -> Option<i16> {
+    let arr: [u8; 2] = raw.try_into().ok()?;
+    Some(i16::from_be_bytes(arr))
+}
+
+fn read_be_u32(raw: &[u8]) -> Option<u32> {
+    let arr: [u8; 4] = raw.try_into().ok()?;
+    Some(u32::from_be_bytes(arr))
+}
+
+fn read_be_i32(raw: &[u8]) -> Option<i32> {
+    let arr: [u8; 4] = raw.try_into().ok()?;
+    Some(i32::from_be_bytes(arr))
+}
+
+fn read_be_i64(raw: &[u8]) -> Option<i64> {
+    let arr: [u8; 8] = raw.try_into().ok()?;
+    Some(i64::from_be_bytes(arr))
+}
+
+fn encode_f32_json(v: f32) -> serde_json::Value {
+    if v.is_nan() {
+        serde_json::Value::String("NaN".to_owned())
+    } else if v.is_infinite() {
+        serde_json::Value::String(if v.is_sign_negative() {
+            "-Infinity".to_owned()
+        } else {
+            "Infinity".to_owned()
+        })
+    } else {
+        serde_json::json!(v)
+    }
+}
+
+fn encode_f64_json(v: f64) -> serde_json::Value {
+    if v.is_nan() {
+        serde_json::Value::String("NaN".to_owned())
+    } else if v.is_infinite() {
+        serde_json::Value::String(if v.is_sign_negative() {
+            "-Infinity".to_owned()
+        } else {
+            "Infinity".to_owned()
+        })
+    } else {
+        serde_json::json!(v)
+    }
+}
+
+const PG_EPOCH_UNIX_DAYS: i64 = 10_957;
+const US_PER_DAY: i64 = 86_400_000_000;
+
+fn civil_from_unix_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m, d)
+}
+
+fn format_hms_us(time_us: i64) -> String {
+    let total_secs = time_us / 1_000_000;
+    let subsec_us = time_us % 1_000_000;
+    let hour = total_secs / 3600;
+    let minute = (total_secs % 3600) / 60;
+    let second = total_secs % 60;
+    if subsec_us == 0 {
+        format!("{hour:02}:{minute:02}:{second:02}")
+    } else {
+        format!("{hour:02}:{minute:02}:{second:02}.{subsec_us:06}")
+    }
+}
+
+fn decode_pg_timestamp_str(raw: &[u8], with_utc_z: bool) -> Option<String> {
+    let us = read_be_i64(raw)?;
+    if us == i64::MAX {
+        return Some("infinity".to_owned());
+    }
+    if us == i64::MIN {
+        return Some("-infinity".to_owned());
+    }
+    let days_since_2000 = us.div_euclid(US_PER_DAY);
+    let time_us = us.rem_euclid(US_PER_DAY);
+    let (year, month, day) = civil_from_unix_days(days_since_2000.checked_add(PG_EPOCH_UNIX_DAYS)?);
+    let time_part = format_hms_us(time_us);
+    let tz_suffix = if with_utc_z { "Z" } else { "" };
+    if year <= 0 {
+        let bc_year = 1 - year;
+        Some(format!(
+            "{bc_year:04}-{month:02}-{day:02}T{time_part}{tz_suffix} BC"
+        ))
+    } else {
+        Some(format!(
+            "{year:04}-{month:02}-{day:02}T{time_part}{tz_suffix}"
+        ))
+    }
+}
+
+fn decode_pg_date_str(raw: &[u8]) -> Option<String> {
+    let days = read_be_i32(raw)?;
+    if days == i32::MAX {
+        return Some("infinity".to_owned());
+    }
+    if days == i32::MIN {
+        return Some("-infinity".to_owned());
+    }
+    let (year, month, day) = civil_from_unix_days(i64::from(days) + PG_EPOCH_UNIX_DAYS);
+    if year <= 0 {
+        let bc_year = 1 - year;
+        Some(format!("{bc_year:04}-{month:02}-{day:02} BC"))
+    } else {
+        Some(format!("{year:04}-{month:02}-{day:02}"))
+    }
+}
+
+fn decode_pg_time_str(raw: &[u8]) -> Option<String> {
+    let us = read_be_i64(raw)?;
+    if !(0..=US_PER_DAY).contains(&us) {
+        return None;
+    }
+    Some(format_hms_us(us))
+}
+
+fn decode_pg_timetz_str(raw: &[u8]) -> Option<String> {
+    if raw.len() != 12 {
+        return None;
+    }
+    let us = read_be_i64(&raw[0..8])?;
+    let zone_west_secs = read_be_i32(&raw[8..12])?;
+    if !(0..=US_PER_DAY).contains(&us) {
+        return None;
+    }
+    let time_part = format_hms_us(us);
+    let east_secs = -i64::from(zone_west_secs);
+    if east_secs == 0 {
+        return Some(format!("{time_part}Z"));
+    }
+    let sign = if east_secs >= 0 { '+' } else { '-' };
+    let abs_secs = east_secs.unsigned_abs();
+    let oh = abs_secs / 3600;
+    let om = (abs_secs % 3600) / 60;
+    let os = abs_secs % 60;
+    if os == 0 {
+        Some(format!("{time_part}{sign}{oh:02}:{om:02}"))
+    } else {
+        Some(format!("{time_part}{sign}{oh:02}:{om:02}:{os:02}"))
+    }
+}
+
+fn decode_pg_interval_str(raw: &[u8]) -> Option<String> {
+    if raw.len() != 16 {
+        return None;
+    }
+    let us = read_be_i64(&raw[0..8])?;
+    let days = read_be_i32(&raw[8..12])?;
+    let months = read_be_i32(&raw[12..16])?;
+
+    let mut parts = Vec::new();
+    let years = months / 12;
+    let rem_months = months % 12;
+    if years != 0 {
+        parts.push(format!(
+            "{years} {}",
+            if years.abs() == 1 { "year" } else { "years" }
+        ));
+    }
+    if rem_months != 0 {
+        parts.push(format!(
+            "{rem_months} {}",
+            if rem_months.abs() == 1 { "mon" } else { "mons" }
+        ));
+    }
+    if days != 0 {
+        parts.push(format!(
+            "{days} {}",
+            if days.abs() == 1 { "day" } else { "days" }
+        ));
+    }
+    if us != 0 || parts.is_empty() {
+        let sign = if us < 0 { "-" } else { "" };
+        let abs_us = us.unsigned_abs();
+        let total_secs = abs_us / 1_000_000;
+        let subsec_us = abs_us % 1_000_000;
+        let h = total_secs / 3600;
+        let m = (total_secs % 3600) / 60;
+        let s = total_secs % 60;
+        if subsec_us == 0 {
+            parts.push(format!("{sign}{h:02}:{m:02}:{s:02}"));
+        } else {
+            parts.push(format!("{sign}{h:02}:{m:02}:{s:02}.{subsec_us:06}"));
+        }
+    }
+    Some(parts.join(" "))
+}
+
+fn decode_pg_numeric_str(raw: &[u8]) -> Option<String> {
+    if raw.len() < 8 {
+        return None;
+    }
+    let ndigits = read_be_u16(&raw[0..2])?;
+    let weight = read_be_i16(&raw[2..4])?;
+    let sign = read_be_u16(&raw[4..6])?;
+    let dscale = read_be_u16(&raw[6..8])?;
+    let expected_len = 8usize.checked_add(usize::from(ndigits).checked_mul(2)?)?;
+    if raw.len() != expected_len || weight.unsigned_abs() > 4096 || dscale > 16_384 {
+        return None;
+    }
+
+    match sign {
+        0xC000 => return Some("NaN".to_owned()),
+        0xD000 => return Some("Infinity".to_owned()),
+        0xF000 => return Some("-Infinity".to_owned()),
+        0x0000 | 0x4000 => {}
+        _ => return None,
+    }
+
+    let mut digits = Vec::with_capacity(usize::from(ndigits));
+    for idx in 0..usize::from(ndigits) {
+        let d = read_be_u16(&raw[8 + idx * 2..10 + idx * 2])?;
+        if d >= 10_000 {
+            return None;
+        }
+        digits.push(d);
+    }
+
+    let mut int_str = String::new();
+    if ndigits == 0 || weight < 0 {
+        int_str.push('0');
+    } else {
+        let int_groups = (weight as usize) + 1;
+        for g in 0..int_groups {
+            let d = digits.get(g).copied().unwrap_or(0);
+            if int_str.is_empty() {
+                if d != 0 || g + 1 == int_groups {
+                    let _ = write!(int_str, "{d}");
+                }
+            } else {
+                let _ = write!(int_str, "{d:04}");
+            }
+        }
+    }
+
+    let mut frac_str = String::new();
+    if dscale > 0 {
+        let frac_groups = usize::from(dscale).div_ceil(4);
+        for fg in 1..=frac_groups {
+            let g = i32::from(weight) + (fg as i32);
+            let d = if g < 0 {
+                0
+            } else {
+                digits.get(g as usize).copied().unwrap_or(0)
+            };
+            let _ = write!(frac_str, "{d:04}");
+        }
+        frac_str.truncate(usize::from(dscale));
+    }
+
+    let is_non_zero = int_str != "0" || frac_str.bytes().any(|b| b != b'0');
+    let mut out = String::new();
+    if sign == 0x4000 && is_non_zero {
+        out.push('-');
+    }
+    out.push_str(&int_str);
+    if dscale > 0 {
+        out.push('.');
+        out.push_str(&frac_str);
+    }
+    Some(out)
+}
+
+fn decode_pg_money_str(raw: &[u8]) -> Option<String> {
+    let v = read_be_i64(raw)?;
+    let abs = i128::from(v).unsigned_abs();
+    let whole = abs / 100;
+    let cents = abs % 100;
+    let sign = if v < 0 { "-" } else { "" };
+    Some(format!("{sign}{whole}.{cents:02}"))
+}
+
+fn decode_pg_inet_str(raw: &[u8]) -> Option<String> {
+    if raw.len() < 4 {
+        return None;
+    }
+    let family = raw[0];
+    let bits = raw[1];
+    let is_cidr = raw[2];
+    let nb = raw[3];
+    if raw.len() != 4 + usize::from(nb) {
+        return None;
+    }
+    let (ip_str, max_bits) = match (family, nb) {
+        (2, 4) => (
+            Ipv4Addr::new(raw[4], raw[5], raw[6], raw[7]).to_string(),
+            32u8,
+        ),
+        (3, 16) => {
+            let octets: [u8; 16] = raw[4..20].try_into().ok()?;
+            (Ipv6Addr::from(octets).to_string(), 128u8)
+        }
+        _ => return None,
+    };
+    if bits > max_bits {
+        return None;
+    }
+    if is_cidr != 0 || bits != max_bits {
+        Some(format!("{ip_str}/{bits}"))
+    } else {
+        Some(ip_str)
+    }
+}
+
+fn decode_pg_macaddr_str(raw: &[u8], expected_len: usize) -> Option<String> {
+    if raw.len() != expected_len {
+        return None;
+    }
+    let mut out = String::with_capacity(expected_len * 3);
+    for (idx, b) in raw.iter().enumerate() {
+        if idx > 0 {
+            out.push(':');
+        }
+        let _ = write!(out, "{b:02x}");
+    }
+    Some(out)
+}
+
+fn decode_pg_bit_str(raw: &[u8]) -> Option<String> {
+    if raw.len() < 4 {
+        return None;
+    }
+    let bit_len = read_be_i32(&raw[0..4])?;
+    if bit_len < 0 {
+        return None;
+    }
+    let bit_len = bit_len as usize;
+    let needed_bytes = bit_len.div_ceil(8);
+    if raw.len() != 4 + needed_bytes {
+        return None;
+    }
+    let mut out = String::with_capacity(bit_len);
+    for i in 0..bit_len {
+        let bit = (raw[4 + i / 8] >> (7 - (i % 8))) & 1;
+        out.push(if bit == 1 { '1' } else { '0' });
+    }
+    Some(out)
+}
+
+fn decode_pg_array(elem_ty: &Type, raw: &[u8]) -> Option<serde_json::Value> {
+    if raw.len() < 12 {
+        return None;
+    }
+    let ndim = read_be_i32(&raw[0..4])?;
+    let _has_null = read_be_i32(&raw[4..8])?;
+    let _elem_oid = read_be_u32(&raw[8..12])?;
+    if ndim == 0 {
+        return (raw.len() == 12).then(|| serde_json::Value::Array(Vec::new()));
+    }
+    if !(1..=6).contains(&ndim) {
+        return None;
+    }
+    let header_end = 12usize.checked_add((ndim as usize).checked_mul(8)?)?;
+    if raw.len() < header_end {
+        return None;
+    }
+    let mut dims = Vec::with_capacity(ndim as usize);
+    let mut total_elems = 1usize;
+    for d in 0..(ndim as usize) {
+        let base = 12 + d * 8;
+        let dim = read_be_i32(&raw[base..base + 4])?;
+        let _lbound = read_be_i32(&raw[base + 4..base + 8])?;
+        if dim < 0 {
+            return None;
+        }
+        let dim_usize = dim as usize;
+        total_elems = total_elems.checked_mul(dim_usize)?;
+        if total_elems > 100_000 {
+            return None;
+        }
+        dims.push(dim_usize);
+    }
+
+    let mut offset = header_end;
+    let arr = decode_pg_array_dim(elem_ty, &dims, raw, &mut offset)?;
+    if offset != raw.len() {
+        return None;
+    }
+    Some(arr)
+}
+
+fn decode_pg_array_dim(
+    elem_ty: &Type,
+    dims: &[usize],
+    raw: &[u8],
+    offset: &mut usize,
+) -> Option<serde_json::Value> {
+    let count = dims[0];
+    let mut out = Vec::with_capacity(count.min(1024));
+    if dims.len() == 1 {
+        for _ in 0..count {
+            let len_end = offset.checked_add(4)?;
+            if len_end > raw.len() {
+                return None;
+            }
+            let len = read_be_i32(&raw[*offset..len_end])?;
+            *offset = len_end;
+            if len == -1 {
+                out.push(serde_json::Value::Null);
+            } else if len < -1 {
+                return None;
+            } else {
+                let end = offset.checked_add(len as usize)?;
+                if end > raw.len() {
+                    return None;
+                }
+                let val = decode_pg_raw(elem_ty, &raw[*offset..end]);
+                *offset = end;
+                out.push(val);
+            }
+        }
+    } else {
+        for _ in 0..count {
+            out.push(decode_pg_array_dim(elem_ty, &dims[1..], raw, offset)?);
+        }
+    }
+    Some(serde_json::Value::Array(out))
+}
+
+fn decode_pg_range_str(elem_ty: &Type, raw: &[u8]) -> Option<String> {
+    const RANGE_EMPTY: u8 = 0x01;
+    const RANGE_LB_INC: u8 = 0x02;
+    const RANGE_UB_INC: u8 = 0x04;
+    const RANGE_LB_INF: u8 = 0x08;
+    const RANGE_UB_INF: u8 = 0x10;
+
+    let &flags = raw.first()?;
+    if (flags & RANGE_EMPTY) != 0 {
+        return (raw.len() == 1).then(|| "empty".to_owned());
+    }
+
+    let mut offset = 1usize;
+    let mut read_bound = |is_inf: bool| -> Option<String> {
+        if is_inf {
+            return Some(String::new());
+        }
+        let len_end = offset.checked_add(4)?;
+        if len_end > raw.len() {
+            return None;
+        }
+        let len = read_be_i32(&raw[offset..len_end])?;
+        if len < 0 {
+            return None;
+        }
+        offset = len_end;
+        let val_end = offset.checked_add(len as usize)?;
+        if val_end > raw.len() {
+            return None;
+        }
+        let val = decode_pg_raw(elem_ty, &raw[offset..val_end]);
+        offset = val_end;
+        Some(match val {
+            serde_json::Value::String(s) => s,
+            other => other.to_string(),
+        })
+    };
+
+    let lb = read_bound((flags & RANGE_LB_INF) != 0)?;
+    let ub = read_bound((flags & RANGE_UB_INF) != 0)?;
+    if offset != raw.len() {
+        return None;
+    }
+    let open = if (flags & RANGE_LB_INC) != 0 { '[' } else { '(' };
+    let close = if (flags & RANGE_UB_INC) != 0 { ']' } else { ')' };
+    Some(format!("{open}{lb},{ub}{close}"))
 }
 
 fn build_openssl_connector(
     ssl_mode: PgSslMode,
     ca_cert_pem: Option<&str>,
+    host: &str,
 ) -> Result<MakeTlsConnector, String> {
     let mut builder = SslConnector::builder(SslMethod::tls())
         .map_err(|e| format!("failed to initialize OpenSSL builder: {e}"))?;
@@ -1093,24 +1667,23 @@ fn build_openssl_connector(
         PgSslMode::VerifyCa | PgSslMode::VerifyFull => {
             builder.set_verify(SslVerifyMode::PEER);
             if let Some(pem) = ca_cert_pem.map(str::trim).filter(|s| !s.is_empty()) {
-                let certs = X509::stack_from_pem(pem.as_bytes())
-                    .map_err(|e| format!("invalid CA certificate PEM: {e}"))?;
-                let store = builder.cert_store_mut();
-                for cert in certs {
-                    store
-                        .add_cert(cert)
-                        .map_err(|e| format!("failed to add CA cert: {e}"))?;
-                }
+                add_pem_certs_to_store(builder.cert_store_mut(), pem)?;
             } else {
                 builder
                     .set_default_verify_paths()
                     .map_err(|e| format!("failed to load system CA bundle: {e}"))?;
+                if is_aws_rds_host(host) {
+                    add_pem_certs_to_store(
+                        builder.cert_store_mut(),
+                        AWS_RDS_GLOBAL_CA_BUNDLE_PEM,
+                    )?;
+                }
             }
         }
     }
 
     let mut connector = MakeTlsConnector::new(builder.build());
-    if ssl_mode == PgSslMode::VerifyCa {
+    if ssl_mode != PgSslMode::VerifyFull {
         connector.set_callback(|cfg, _| {
             cfg.set_verify_hostname(false);
             Ok(())
@@ -1123,11 +1696,12 @@ async fn send_cancel_token(
     token: &tokio_postgres::CancelToken,
     ssl_mode: PgSslMode,
     ca_cert_pem: Option<&str>,
+    host: &str,
 ) -> Result<(), String> {
     if ssl_mode == PgSslMode::Disable {
         token.cancel_query(NoTls).await.map_err(|e| e.to_string())
     } else {
-        let connector = build_openssl_connector(ssl_mode, ca_cert_pem)?;
+        let connector = build_openssl_connector(ssl_mode, ca_cert_pem, host)?;
         token
             .cancel_query(connector)
             .await
@@ -1176,7 +1750,7 @@ fn map_pg_error(err: tokio_postgres::Error) -> HandlerError {
     HandlerError::new(
         StatusCode::BAD_GATEWAY,
         "pg_upstream_error",
-        format!("postgres error: {err}"),
+        format!("postgres error: {}", format_error_chain(&err)),
     )
 }
 
@@ -1239,8 +1813,16 @@ mod tests {
         verify_ca_missing.ca_cert_pem = None;
         assert!(verify_ca_missing.validate().is_err());
 
-        assert!(build_openssl_connector(PgSslMode::VerifyCa, None).is_ok());
-        assert!(build_openssl_connector(PgSslMode::VerifyFull, None).is_ok());
+        assert!(build_openssl_connector(PgSslMode::VerifyCa, None, "127.0.0.1").is_ok());
+        assert!(build_openssl_connector(PgSslMode::VerifyFull, None, "127.0.0.1").is_ok());
+        assert!(
+            build_openssl_connector(
+                PgSslMode::VerifyFull,
+                None,
+                "my-dw.abc123.us-east-1.rds.amazonaws.com"
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -1264,5 +1846,330 @@ mod tests {
             coerce_json_param(&serde_json::json!(uid), &Type::UUID).unwrap(),
             PgParam::Uuid(_)
         ));
+    }
+
+    #[test]
+    fn encodes_text_params_as_text_format_and_typed_params_as_binary() {
+        assert!(matches!(
+            PgParam::Text("2026-12-14T12:00:00Z".to_owned()).encode_format(&Type::TIMESTAMPTZ),
+            Format::Text
+        ));
+        assert!(matches!(
+            PgParam::I32(42).encode_format(&Type::INT4),
+            Format::Binary
+        ));
+        assert!(matches!(
+            PgParam::Bool(true).encode_format(&Type::BOOL),
+            Format::Binary
+        ));
+        assert!(matches!(
+            PgParam::Null.encode_format(&Type::TEXT),
+            Format::Binary
+        ));
+
+        let mut buf = bytes::BytesMut::new();
+        PgParam::Text("2026-12-14".to_owned())
+            .to_sql(&Type::DATE, &mut buf)
+            .unwrap();
+        assert_eq!(&buf[..], b"2026-12-14");
+    }
+
+    fn encode_pg_numeric(
+        ndigits: u16,
+        weight: i16,
+        sign: u16,
+        dscale: u16,
+        digits: &[u16],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&ndigits.to_be_bytes());
+        out.extend_from_slice(&weight.to_be_bytes());
+        out.extend_from_slice(&sign.to_be_bytes());
+        out.extend_from_slice(&dscale.to_be_bytes());
+        for d in digits {
+            out.extend_from_slice(&d.to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn decodes_postgres_binary_values_across_types() {
+        // TIMESTAMPTZ: 2026-12-14T22:24:57.123456Z
+        // Days from 2000-01-01 to 2026-12-14:
+        // 2000..2025 = 26 years with 7 leap years (2000,04,08,12,16,20,24) = 26*365 + 7 = 9497
+        // + Jan(31)+Feb(28)+Mar(31)+Apr(30)+May(31)+Jun(30)+Jul(31)+Aug(31)+Sep(30)+Oct(31)+Nov(30)+13 = 347
+        // Total = 9844 days.
+        let ts_2026 = 9844i64 * US_PER_DAY + (22 * 3600 + 24 * 60 + 57) * 1_000_000 + 123_456;
+        assert_eq!(
+            decode_pg_raw(&Type::TIMESTAMPTZ, &ts_2026.to_be_bytes()),
+            serde_json::json!("2026-12-14T22:24:57.123456Z")
+        );
+        assert_eq!(
+            decode_pg_raw(&Type::TIMESTAMP, &ts_2026.to_be_bytes()),
+            serde_json::json!("2026-12-14T22:24:57.123456")
+        );
+        // Unix epoch 1970-01-01T00:00:00Z = -10957 days
+        let unix_epoch = (-PG_EPOCH_UNIX_DAYS) * US_PER_DAY;
+        assert_eq!(
+            decode_pg_raw(&Type::TIMESTAMPTZ, &unix_epoch.to_be_bytes()),
+            serde_json::json!("1970-01-01T00:00:00Z")
+        );
+        // Pre-2000 negative microseconds: 1999-12-31T23:59:59.500000Z = -500_000 us
+        assert_eq!(
+            decode_pg_raw(&Type::TIMESTAMPTZ, &(-500_000i64).to_be_bytes()),
+            serde_json::json!("1999-12-31T23:59:59.500000Z")
+        );
+        assert_eq!(
+            decode_pg_raw(&Type::TIMESTAMPTZ, &i64::MAX.to_be_bytes()),
+            serde_json::json!("infinity")
+        );
+        assert_eq!(
+            decode_pg_raw(&Type::TIMESTAMPTZ, &i64::MIN.to_be_bytes()),
+            serde_json::json!("-infinity")
+        );
+
+        // DATE: 2000-01-01, leap day 2000-02-29, 1970-01-01, infinity
+        assert_eq!(
+            decode_pg_raw(&Type::DATE, &0i32.to_be_bytes()),
+            serde_json::json!("2000-01-01")
+        );
+        assert_eq!(
+            decode_pg_raw(&Type::DATE, &59i32.to_be_bytes()),
+            serde_json::json!("2000-02-29")
+        );
+        assert_eq!(
+            decode_pg_raw(&Type::DATE, &(-10_957i32).to_be_bytes()),
+            serde_json::json!("1970-01-01")
+        );
+        assert_eq!(
+            decode_pg_raw(&Type::DATE, &i32::MAX.to_be_bytes()),
+            serde_json::json!("infinity")
+        );
+
+        // TIME & TIMETZ
+        let time_us = (14 * 3600 + 5 * 60 + 9) * 1_000_000i64;
+        assert_eq!(
+            decode_pg_raw(&Type::TIME, &time_us.to_be_bytes()),
+            serde_json::json!("14:05:09")
+        );
+        let mut timetz_p2 = Vec::new();
+        timetz_p2.extend_from_slice(&time_us.to_be_bytes());
+        timetz_p2.extend_from_slice(&(-7_200i32).to_be_bytes()); // west = -7200 => +02:00
+        assert_eq!(
+            decode_pg_raw(&Type::TIMETZ, &timetz_p2),
+            serde_json::json!("14:05:09+02:00")
+        );
+        let mut timetz_m5 = Vec::new();
+        timetz_m5.extend_from_slice(&time_us.to_be_bytes());
+        timetz_m5.extend_from_slice(&(18_000i32).to_be_bytes()); // west = +18000 => -05:00
+        assert_eq!(
+            decode_pg_raw(&Type::TIMETZ, &timetz_m5),
+            serde_json::json!("14:05:09-05:00")
+        );
+        let mut timetz_z = Vec::new();
+        timetz_z.extend_from_slice(&time_us.to_be_bytes());
+        timetz_z.extend_from_slice(&0i32.to_be_bytes());
+        assert_eq!(
+            decode_pg_raw(&Type::TIMETZ, &timetz_z),
+            serde_json::json!("14:05:09Z")
+        );
+
+        // INTERVAL: 1 year 2 mons 3 days 04:05:06.000007
+        let mut interval = Vec::new();
+        interval.extend_from_slice(&((4 * 3600 + 5 * 60 + 6) * 1_000_000i64 + 7).to_be_bytes());
+        interval.extend_from_slice(&3i32.to_be_bytes());
+        interval.extend_from_slice(&14i32.to_be_bytes());
+        assert_eq!(
+            decode_pg_raw(&Type::INTERVAL, &interval),
+            serde_json::json!("1 year 2 mons 3 days 04:05:06.000007")
+        );
+
+        // NUMERIC
+        assert_eq!(
+            decode_pg_raw(&Type::NUMERIC, &encode_pg_numeric(0, 0, 0x0000, 0, &[])),
+            serde_json::json!("0")
+        );
+        assert_eq!(
+            decode_pg_raw(&Type::NUMERIC, &encode_pg_numeric(0, 0, 0x0000, 2, &[])),
+            serde_json::json!("0.00")
+        );
+        assert_eq!(
+            decode_pg_raw(
+                &Type::NUMERIC,
+                &encode_pg_numeric(4, 1, 0x0000, 5, &[1, 2345, 6789, 0])
+            ),
+            serde_json::json!("12345.67890")
+        );
+        assert_eq!(
+            decode_pg_raw(
+                &Type::NUMERIC,
+                &encode_pg_numeric(1, -2, 0x4000, 5, &[5000])
+            ),
+            serde_json::json!("-0.00005")
+        );
+        assert_eq!(
+            decode_pg_raw(
+                &Type::NUMERIC,
+                &encode_pg_numeric(1, 1, 0x0000, 0, &[100])
+            ),
+            serde_json::json!("1000000")
+        );
+        assert_eq!(
+            decode_pg_raw(&Type::NUMERIC, &encode_pg_numeric(0, 0, 0xC000, 0, &[])),
+            serde_json::json!("NaN")
+        );
+        assert_eq!(
+            decode_pg_raw(&Type::NUMERIC, &encode_pg_numeric(0, 0, 0xD000, 0, &[])),
+            serde_json::json!("Infinity")
+        );
+        assert_eq!(
+            decode_pg_raw(&Type::NUMERIC, &encode_pg_numeric(0, 0, 0xF000, 0, &[])),
+            serde_json::json!("-Infinity")
+        );
+
+        // OID, MONEY, FLOAT4/FLOAT8, CHAR
+        assert_eq!(
+            decode_pg_raw(&Type::OID, &16384u32.to_be_bytes()),
+            serde_json::json!(16384)
+        );
+        assert_eq!(
+            decode_pg_raw(&Type::MONEY, &(-12345i64).to_be_bytes()),
+            serde_json::json!("-123.45")
+        );
+        assert_eq!(
+            decode_pg_raw(&Type::FLOAT4, &f32::NAN.to_be_bytes()),
+            serde_json::json!("NaN")
+        );
+        assert_eq!(
+            decode_pg_raw(&Type::FLOAT8, &f64::INFINITY.to_be_bytes()),
+            serde_json::json!("Infinity")
+        );
+        assert_eq!(
+            decode_pg_raw(&Type::FLOAT8, &f64::NEG_INFINITY.to_be_bytes()),
+            serde_json::json!("-Infinity")
+        );
+        assert_eq!(
+            decode_pg_raw(&Type::FLOAT8, &3.5f64.to_be_bytes()),
+            serde_json::json!(3.5)
+        );
+        assert_eq!(
+            decode_pg_raw(&Type::CHAR, b"r"),
+            serde_json::json!("r")
+        );
+
+        // INET / CIDR / MACADDR / MACADDR8 / BIT
+        assert_eq!(
+            decode_pg_raw(&Type::INET, &[2, 32, 0, 4, 192, 168, 1, 10]),
+            serde_json::json!("192.168.1.10")
+        );
+        assert_eq!(
+            decode_pg_raw(&Type::CIDR, &[2, 24, 1, 4, 10, 0, 0, 0]),
+            serde_json::json!("10.0.0.0/24")
+        );
+        assert_eq!(
+            decode_pg_raw(
+                &Type::INET,
+                &[3, 64, 0, 16, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+            ),
+            serde_json::json!("2001:db8::1/64")
+        );
+        assert_eq!(
+            decode_pg_raw(&Type::MACADDR, &[0x08, 0x00, 0x2b, 0x01, 0x02, 0x03]),
+            serde_json::json!("08:00:2b:01:02:03")
+        );
+        assert_eq!(
+            decode_pg_raw(
+                &Type::MACADDR8,
+                &[0x08, 0x00, 0x2b, 0x01, 0x02, 0x03, 0x04, 0x05]
+            ),
+            serde_json::json!("08:00:2b:01:02:03:04:05")
+        );
+        assert_eq!(
+            decode_pg_raw(&Type::VARBIT, &[0, 0, 0, 5, 0b1011_0000]),
+            serde_json::json!("10110")
+        );
+
+        // INT4_ARRAY (with NULLs), empty array, 2D array
+        let mut int4_arr = Vec::new();
+        int4_arr.extend_from_slice(&1i32.to_be_bytes()); // ndim
+        int4_arr.extend_from_slice(&1i32.to_be_bytes()); // has_null
+        int4_arr.extend_from_slice(&23u32.to_be_bytes()); // int4 oid
+        int4_arr.extend_from_slice(&3i32.to_be_bytes()); // dim=3
+        int4_arr.extend_from_slice(&1i32.to_be_bytes()); // lbound=1
+        int4_arr.extend_from_slice(&4i32.to_be_bytes());
+        int4_arr.extend_from_slice(&10i32.to_be_bytes());
+        int4_arr.extend_from_slice(&(-1i32).to_be_bytes()); // NULL
+        int4_arr.extend_from_slice(&4i32.to_be_bytes());
+        int4_arr.extend_from_slice(&20i32.to_be_bytes());
+        assert_eq!(
+            decode_pg_raw(&Type::INT4_ARRAY, &int4_arr),
+            serde_json::json!([10, null, 20])
+        );
+
+        let mut empty_arr = Vec::new();
+        empty_arr.extend_from_slice(&0i32.to_be_bytes());
+        empty_arr.extend_from_slice(&0i32.to_be_bytes());
+        empty_arr.extend_from_slice(&25u32.to_be_bytes());
+        assert_eq!(
+            decode_pg_raw(&Type::TEXT_ARRAY, &empty_arr),
+            serde_json::json!([])
+        );
+
+        let mut arr_2d = Vec::new();
+        arr_2d.extend_from_slice(&2i32.to_be_bytes());
+        arr_2d.extend_from_slice(&0i32.to_be_bytes());
+        arr_2d.extend_from_slice(&23u32.to_be_bytes());
+        arr_2d.extend_from_slice(&2i32.to_be_bytes());
+        arr_2d.extend_from_slice(&1i32.to_be_bytes());
+        arr_2d.extend_from_slice(&2i32.to_be_bytes());
+        arr_2d.extend_from_slice(&1i32.to_be_bytes());
+        for n in [1i32, 2, 3, 4] {
+            arr_2d.extend_from_slice(&4i32.to_be_bytes());
+            arr_2d.extend_from_slice(&n.to_be_bytes());
+        }
+        assert_eq!(
+            decode_pg_raw(&Type::INT4_ARRAY, &arr_2d),
+            serde_json::json!([[1, 2], [3, 4]])
+        );
+
+        // Domain, Enum, Range, and fallback text/binary bytes
+        let domain_ty = Type::new(
+            "posint".to_owned(),
+            99901,
+            Kind::Domain(Type::INT4),
+            "public".to_owned(),
+        );
+        assert_eq!(
+            decode_pg_raw(&domain_ty, &7i32.to_be_bytes()),
+            serde_json::json!(7)
+        );
+        let enum_ty = Type::new(
+            "mood".to_owned(),
+            99902,
+            Kind::Enum(vec!["happy".to_owned()]),
+            "public".to_owned(),
+        );
+        assert_eq!(
+            decode_pg_raw(&enum_ty, b"happy"),
+            serde_json::json!("happy")
+        );
+        assert_eq!(decode_pg_raw(&Type::INT4_RANGE, &[0x01]), serde_json::json!("empty"));
+        let mut range = vec![0x02]; // [lb, ub)
+        range.extend_from_slice(&4i32.to_be_bytes());
+        range.extend_from_slice(&1i32.to_be_bytes());
+        range.extend_from_slice(&4i32.to_be_bytes());
+        range.extend_from_slice(&10i32.to_be_bytes());
+        assert_eq!(
+            decode_pg_raw(&Type::INT4_RANGE, &range),
+            serde_json::json!("[1,10)")
+        );
+        assert_eq!(
+            decode_pg_raw(&Type::TEXT, b"hello"),
+            serde_json::json!("hello")
+        );
+        assert_eq!(
+            decode_pg_raw(&Type::UNKNOWN, &[0xff, 0x00]),
+            serde_json::json!("/wA=")
+        );
     }
 }

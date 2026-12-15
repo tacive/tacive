@@ -172,7 +172,8 @@ impl Handler for HttpHandler {
                 "type": "object",
                 "properties": {
                     "origin": { "type": "string" },
-                    "retry_max": { "type": "integer", "minimum": 0, "maximum": 3 }
+                    "retry_max": { "type": "integer", "minimum": 0, "maximum": 3 },
+                    "max_response_bytes": { "type": "integer", "minimum": 1024, "maximum": 16777216 }
                 }
             }),
         }

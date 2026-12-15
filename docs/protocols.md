@@ -44,7 +44,7 @@ Before acquiring a Governor slot or touching a pooled connection:
 
 ### TLS Modes (`ssl_mode`)
 
-`disable`, `prefer`, `require` (TLS without CA hostname verify), `verify-ca` (requires custom `ca_cert_pem`), `verify-full` (default — strict CA + hostname/IP match), with optional custom `ca_cert_pem`.
+`disable`, `prefer`, `require` (TLS without CA hostname verify), `verify-ca` (requires custom `ca_cert_pem`), `verify-full` (default — strict CA + hostname/IP match), with optional custom `ca_cert_pem`. Under `verify-full` without a custom `ca_cert_pem`, AWS RDS endpoints (`*.rds.amazonaws.com`, `*.rds.amazonaws.com.cn`, `*.rds.amazonaws.eu`) automatically trust the bundled official AWS RDS global CA certificates alongside system root CAs.
 
 ---
 

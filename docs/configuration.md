@@ -87,6 +87,7 @@ token_env = "TACIVE_MCP_TOKEN"   # Optional scoped agent token
 allow_admin_token = true         # Admin token unlocks governor_stats, recent_logs, policy_explain, preflight
 read_only = false                # Restrict `token` / `token_env` callers to GET/HEAD/OPTIONS
 allowed_sources = []             # Empty = all sources; non-empty = restrict visible sources for `token_env`
+max_response_bytes = 4194304     # Default 4 MiB MCP response cap (1024..=16777216; overridable per source via settings.max_response_bytes)
 ```
 
 ---
@@ -143,7 +144,7 @@ Every source requires either `connector = "<slug>"` or `handler = "http" | "post
 | `allow_anonymous` | Boolean (`false` default). When `false`, callers must satisfy API keys, `tc_at_` tokens, or a configured `auth_providers` entry. |
 | `api_keys` / `api_keys_env` | Accepted static caller keys (literal list or comma-separated env var), checked in constant time via `x-tacive-key` or `Authorization: Bearer`. |
 | `allowed_ips` / `blocked_ips` | CIDR allow/block lists (IPv4 and IPv6). Blocks override allows. |
-| `settings` | Handler- or connector-specific configuration table (`postgres`, `mysql`, `mcp`, `sidecar`). |
+| `settings` | Handler- or connector-specific configuration table (`postgres`, `mysql`, `mcp`, `sidecar`, plus `max_response_bytes` for HTTP/MCP response caps). |
 
 ### Governor & Adaptive AIMD (`[sources.<id>.limits]`)
 
