@@ -40,6 +40,40 @@ pub fn validate_outbound_url(
     Ok(parsed)
 }
 
+/// Validate an outbound URL that carries credentials or secrets (e.g. OAuth2 `token_url`).
+///
+/// Requires `https://` for all non-loopback targets; plain `http://` is permitted only for
+/// loopback hosts (`127.0.0.0/8`, `::1`, `localhost`, `*.localhost`) when `block_private` is
+/// `false`.
+pub fn validate_secure_outbound_url(
+    raw: &str,
+    allow_query: bool,
+    block_private: bool,
+) -> Result<Url, String> {
+    let parsed = validate_outbound_url(raw, allow_query, block_private)?;
+    if parsed.scheme() != "https" && !is_loopback_url(&parsed) {
+        return Err(format!(
+            "URL `{}` must use https for non-loopback hosts",
+            raw.trim()
+        ));
+    }
+    Ok(parsed)
+}
+
+fn is_loopback_url(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(url::Host::Ipv6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Some(url::Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            lower == "localhost" || lower.ends_with(".localhost")
+        }
+        None => false,
+    }
+}
+
 /// Validate a parsed `Url`'s host against cloud-metadata / SSRF blocklists.
 pub fn validate_url_host(url: &Url, block_private: bool) -> Result<(), String> {
     let host = url
@@ -375,6 +409,25 @@ pub(crate) async fn read_reqwest_bytes_limited(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_secure_outbound_url_enforces_https_for_non_loopback() {
+        assert!(
+            validate_secure_outbound_url("https://oauth.example.com/token", true, false).is_ok()
+        );
+        assert!(
+            validate_secure_outbound_url("https://oauth.example.com/token", true, true).is_ok()
+        );
+        assert!(
+            validate_secure_outbound_url("http://oauth.example.com/token", true, false).is_err()
+        );
+        assert!(validate_secure_outbound_url("http://10.0.0.5/token", true, false).is_err());
+        assert!(validate_secure_outbound_url("http://127.0.0.1:8080/token", true, false).is_ok());
+        assert!(validate_secure_outbound_url("http://[::1]:8080/token", true, false).is_ok());
+        assert!(validate_secure_outbound_url("http://localhost:8080/token", true, false).is_ok());
+        assert!(validate_secure_outbound_url("http://127.0.0.1:8080/token", true, true).is_err());
+        assert!(validate_secure_outbound_url("http://localhost:8080/token", true, true).is_err());
+    }
 
     #[tokio::test]
     async fn resolve_and_validate_rejects_localhost_and_metadata_when_blocked() {

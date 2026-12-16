@@ -539,10 +539,10 @@ mod tests {
     fn bundled_aws_rds_ca_pem_parses_cleanly() {
         let certs = X509::stack_from_pem(AWS_RDS_GLOBAL_CA_BUNDLE_PEM.as_bytes())
             .expect("bundled AWS RDS CA PEM must parse");
+        let count = certs.len();
         assert!(
-            certs.len() > 50,
-            "expected > 50 certificates in AWS RDS global bundle, got {}",
-            certs.len()
+            count > 50,
+            "expected > 50 certificates in AWS RDS global bundle, got {count}"
         );
     }
 

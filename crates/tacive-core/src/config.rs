@@ -907,6 +907,13 @@ pub async fn build_source_entry_with_policy(
         }
     }
 
+    const MAX_TOKEN_KEYS_PER_SOURCE: usize = 64;
+    if cfg.token_keys.len() > MAX_TOKEN_KEYS_PER_SOURCE {
+        return Err(SourceBuildError::Validation(format!(
+            "source `{id}` defines {} token_keys (maximum {MAX_TOKEN_KEYS_PER_SOURCE})",
+            cfg.token_keys.len()
+        )));
+    }
     let mut token_keys = Vec::with_capacity(cfg.token_keys.len());
     for tk in &cfg.token_keys {
         let parsed = AccessTokenKey::from_base64url(&tk.kid, &tk.public_key).map_err(|e| {
@@ -925,6 +932,13 @@ pub async fn build_source_entry_with_policy(
         None => None,
     };
 
+    const MAX_AUTH_PROVIDERS_PER_SOURCE: usize = 32;
+    if cfg.auth_providers.len() > MAX_AUTH_PROVIDERS_PER_SOURCE {
+        return Err(SourceBuildError::Validation(format!(
+            "source `{id}` defines {} auth_providers (maximum {MAX_AUTH_PROVIDERS_PER_SOURCE})",
+            cfg.auth_providers.len()
+        )));
+    }
     let mut verifiers = Vec::with_capacity(cfg.auth_providers.len());
     for entry in &cfg.auth_providers {
         let factory = auth_providers.get(&entry.provider).ok_or_else(|| {
@@ -1003,10 +1017,12 @@ pub async fn build_source_entry_with_policy(
             .or(default_token_url)
             .unwrap_or_default();
         if !token_url.is_empty() {
-            crate::net_guard::validate_outbound_url(&token_url, true, block_private_upstreams)
-                .map_err(|e| {
-                    SourceBuildError::Validation(format!("invalid oauth2.token_url: {e}"))
-                })?;
+            crate::net_guard::validate_secure_outbound_url(
+                &token_url,
+                true,
+                block_private_upstreams,
+            )
+            .map_err(|e| SourceBuildError::Validation(format!("invalid oauth2.token_url: {e}")))?;
         }
         let client_id =
             resolve_optional_secret(oauth.client_id.as_deref(), oauth.client_id_env.as_deref())
@@ -1128,6 +1144,57 @@ fn disabled_builtin_feature(slug: &str) -> Option<&'static str> {
         #[cfg(not(feature = "sidecar"))]
         "sidecar" => Some("sidecar"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod config_limit_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_excessive_token_keys_and_auth_providers() {
+        let mut cfg = TaciveConfig::from_toml_str(
+            r#"
+            [sources.demo]
+            origin = "https://api.example.com"
+            "#,
+        )
+        .unwrap();
+        let src = cfg.sources.get_mut("demo").unwrap();
+        src.token_keys = (0..65)
+            .map(|i| TokenKeyConfig {
+                kid: format!("k{i}"),
+                public_key: "AAAA".to_owned(),
+            })
+            .collect();
+        let err = cfg
+            .build_state(None, None)
+            .await
+            .err()
+            .expect("expected validation error for >64 token_keys");
+        assert!(format!("{err:#}").contains("token_keys"));
+
+        let mut cfg2 = TaciveConfig::from_toml_str(
+            r#"
+            [sources.demo]
+            origin = "https://api.example.com"
+            "#,
+        )
+        .unwrap();
+        let src2 = cfg2.sources.get_mut("demo").unwrap();
+        src2.auth_providers = (0..33)
+            .map(|_| AuthProviderEntryConfig {
+                provider: "oidc_jwks".to_owned(),
+                mode: AuthProviderMode::default(),
+                settings: serde_json::json!({}),
+            })
+            .collect();
+        let err2 = cfg2
+            .build_state(None, None)
+            .await
+            .err()
+            .expect("expected validation error for >32 auth_providers");
+        assert!(format!("{err2:#}").contains("auth_providers"));
     }
 }
 

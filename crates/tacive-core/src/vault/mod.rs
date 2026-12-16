@@ -673,17 +673,18 @@ impl Vault {
         form: &[(String, String)],
         code_tag: &'static str,
     ) -> Result<serde_json::Value, HandlerError> {
-        crate::net_guard::validate_outbound_url(token_url, true, false).map_err(|_| {
-            HandlerError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                code_tag,
-                "invalid OAuth2 token_url",
-            )
-        })?;
+        let validated_url = crate::net_guard::validate_secure_outbound_url(token_url, true, false)
+            .map_err(|_| {
+                HandlerError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    code_tag,
+                    "invalid OAuth2 token_url",
+                )
+            })?;
         let deadline = tokio::time::Instant::now() + OAUTH2_TOKEN_TIMEOUT;
         let send_fut = self
             .http
-            .post(token_url)
+            .post(validated_url)
             .header(http::header::ACCEPT, "application/json")
             .form(form)
             .send();

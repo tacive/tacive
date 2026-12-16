@@ -930,10 +930,10 @@ config = { jdbcUrl = "jdbc:postgresql://secret-jdbc.internal:5432/analytics" }
             "127.0.0.1:18082",
             "secret-route-path",
         ];
-        for secret in forbidden {
+        for sentinel in forbidden {
             assert!(
-                !rendered.contains(secret),
-                "rendered instructions must not contain `{secret}`"
+                !rendered.contains(sentinel),
+                "rendered instructions must not contain `{sentinel}`"
             );
         }
     }

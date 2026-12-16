@@ -625,6 +625,15 @@ async fn admin_source_action(
         )
         .into_response();
     };
+    const MAX_ADMIN_ACTION_BODY_BYTES: usize = 1024 * 1024;
+    if body.len() > MAX_ADMIN_ACTION_BODY_BYTES {
+        return HandlerError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            format!("action JSON payload exceeds {MAX_ADMIN_ACTION_BODY_BYTES} bytes"),
+        )
+        .into_response();
+    }
     let payload: serde_json::Value = if body.is_empty() {
         serde_json::json!({})
     } else {
@@ -830,11 +839,11 @@ async fn admin_connect_start(
         )
         .into_response();
     }
-    if crate::net_guard::validate_outbound_url(&spec.token_url, true, false).is_err() {
+    if crate::net_guard::validate_secure_outbound_url(&spec.token_url, true, false).is_err() {
         return HandlerError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_token_url",
-            "token_url must be a valid http/https endpoint without userinfo, fragment, or blocked host",
+            "token_url must be a valid https endpoint (http is only allowed on loopback) without userinfo, fragment, or blocked host",
         )
         .into_response();
     }
