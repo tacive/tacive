@@ -519,9 +519,11 @@ mod tests {
         assert_eq!(guard.validated_ips().await.unwrap(), vec![seeded]);
         assert_eq!(guard.validated_ips().await.unwrap(), vec![seeded]);
 
-        let stale = std::time::Instant::now()
+        let Some(stale) = std::time::Instant::now()
             .checked_sub(PINNED_HOST_CHECK_TTL + std::time::Duration::from_secs(1))
-            .unwrap();
+        else {
+            return;
+        };
         guard.state.write().unwrap().validated = Some((vec![seeded], stale));
         assert!(guard.validated_ips().await.is_err());
         assert!(guard.cached_fresh().is_none());

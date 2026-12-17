@@ -14,7 +14,8 @@ pub use protocol::{
     MAX_CHUNK_BYTES, MAX_HEADER_BYTES, PROTOCOL_VERSION, TunnelFrame, decode_frame, encode_frame,
 };
 pub use secret_refs::{
-    SecretRef, SecretRefError, has_secret_refs, resolve_secret_value, validate_secret_refs_value,
+    SecretRef, SecretRefError, has_secret_refs, resolve_secret_value, resolve_secret_value_with,
+    validate_secret_refs_value,
 };
 pub use transport::{
     OutboundByteStream, OutboundHttpRequest, OutboundHttpResponse, OutboundHttpTransport,

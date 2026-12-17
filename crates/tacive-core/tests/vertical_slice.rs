@@ -49,6 +49,53 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tower::ServiceExt;
 
+struct TestServerGuard {
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl TestServerGuard {
+    async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for TestServerGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+async fn spawn_app_scoped(app: Router) -> (String, TestServerGuard) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = shutdown_rx.await;
+        })
+        .await;
+    });
+    (
+        format!("http://{addr}"),
+        TestServerGuard {
+            shutdown_tx: Some(shutdown_tx),
+            handle: Some(handle),
+        },
+    )
+}
+
 async fn spawn_app(app: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -172,9 +219,18 @@ async fn concurrency_cap_is_never_exceeded_under_burst() {
 
 #[tokio::test]
 async fn queue_overflow_and_timeout_return_429_and_504_with_retry_after() {
-    let origin = spawn_app(Router::new().fallback(any(|| async {
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        "ok"
+    let origin_entered = Arc::new(tokio::sync::Notify::new());
+    let origin_release = Arc::new(tokio::sync::Notify::new());
+    let origin_entered_handler = Arc::clone(&origin_entered);
+    let origin_release_handler = Arc::clone(&origin_release);
+    let origin = spawn_app(Router::new().fallback(any(move || {
+        let entered = Arc::clone(&origin_entered_handler);
+        let release = Arc::clone(&origin_release_handler);
+        async move {
+            entered.notify_one();
+            release.notified().await;
+            "ok"
+        }
     })))
     .await;
 
@@ -192,17 +248,18 @@ async fn queue_overflow_and_timeout_return_429_and_504_with_retry_after() {
         )
         .unwrap(),
     );
+    let gov = GovernorHandle::spawn(SourceLimitConfig {
+        max_concurrent: 1,
+        max_queue_depth: 1,
+        queue_timeout_ms: 120,
+        ..Default::default()
+    });
     state.sources.upsert(Arc::new(SourceEntry {
         query_cancel_forwarder: None,
         id: "busy".into(),
         handler,
         config: Arc::new(serde_json::json!({})),
-        governor: GovernorHandle::spawn(SourceLimitConfig {
-            max_concurrent: 1,
-            max_queue_depth: 1,
-            queue_timeout_ms: 40,
-            ..Default::default()
-        }),
+        governor: gov.clone(),
         auth: AuthConfig {
             allow_anonymous: true,
             ..Default::default()
@@ -229,13 +286,23 @@ async fn queue_overflow_and_timeout_return_429_and_504_with_retry_after() {
         let u = url.clone();
         async move { c.get(u).send().await.unwrap().status() }
     });
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    tokio::time::timeout(Duration::from_secs(2), origin_entered.notified())
+        .await
+        .expect("r1 reached origin");
+
     let r2 = tokio::spawn({
         let c = client.clone();
         let u = url.clone();
         async move { c.get(u).send().await.unwrap() }
     });
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while gov.snapshot().await.unwrap().queue_depth < 1 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("r2 entered queue");
+
     let r3 = client.get(&url).send().await.unwrap();
 
     assert_eq!(r3.status(), 429);
@@ -244,23 +311,39 @@ async fn queue_overflow_and_timeout_return_429_and_504_with_retry_after() {
     let res2 = r2.await.unwrap();
     assert_eq!(res2.status(), 504);
     assert!(res2.headers().contains_key("retry-after"));
+    origin_release.notify_one();
     assert_eq!(r1.await.unwrap(), 200);
 }
 
 #[tokio::test]
 async fn streaming_response_holds_slot_until_eof_and_releases_on_disconnect() {
-    let origin = spawn_app(Router::new().fallback(any(|| async {
-        let s = stream::unfold(0u8, |step| async move {
-            match step {
-                0 => Some((Ok::<_, std::io::Error>(Bytes::from_static(b"part1")), 1)),
-                1 => {
-                    tokio::time::sleep(Duration::from_millis(90)).await;
-                    Some((Ok(Bytes::from_static(b"part2")), 2))
+    let req_num = Arc::new(AtomicUsize::new(0));
+    let chunk2_release = Arc::new(tokio::sync::Notify::new());
+    let req_num_handler = Arc::clone(&req_num);
+    let chunk2_release_handler = Arc::clone(&chunk2_release);
+    let origin = spawn_app(Router::new().fallback(any(move || {
+        let idx = req_num_handler.fetch_add(1, Ordering::SeqCst);
+        let release = Arc::clone(&chunk2_release_handler);
+        async move {
+            let s = stream::unfold((0u8, idx, Some(release)), |(step, idx, rel)| async move {
+                match step {
+                    0 => Some((
+                        Ok::<_, std::io::Error>(Bytes::from_static(b"part1")),
+                        (1, idx, rel),
+                    )),
+                    1 => {
+                        if idx == 0
+                            && let Some(notify) = rel
+                        {
+                            notify.notified().await;
+                        }
+                        Some((Ok(Bytes::from_static(b"part2")), (2, idx, None)))
+                    }
+                    _ => None,
                 }
-                _ => None,
-            }
-        });
-        Response::new(Body::from_stream(s))
+            });
+            Response::new(Body::from_stream(s))
+        }
     })))
     .await;
 
@@ -278,16 +361,17 @@ async fn streaming_response_holds_slot_until_eof_and_releases_on_disconnect() {
         )
         .unwrap(),
     );
+    let gov = GovernorHandle::spawn(SourceLimitConfig {
+        max_concurrent: 1,
+        max_queue_depth: 0,
+        ..Default::default()
+    });
     state.sources.upsert(Arc::new(SourceEntry {
         query_cancel_forwarder: None,
         id: "stream".into(),
         handler,
         config: Arc::new(serde_json::json!({})),
-        governor: GovernorHandle::spawn(SourceLimitConfig {
-            max_concurrent: 1,
-            max_queue_depth: 0,
-            ..Default::default()
-        }),
+        governor: gov.clone(),
         auth: AuthConfig {
             allow_anonymous: true,
             ..Default::default()
@@ -307,7 +391,7 @@ async fn streaming_response_holds_slot_until_eof_and_releases_on_disconnect() {
 
     let gateway = spawn_app(build_router(state)).await;
 
-    // Start streaming response, read headers (body still streaming for 90ms).
+    // Start streaming response, read chunk 1 while chunk 2 is held by Notify.
     let mut resp = client
         .get(format!("{gateway}/stream/events"))
         .send()
@@ -324,9 +408,15 @@ async fn streaming_response_holds_slot_until_eof_and_releases_on_disconnect() {
         .unwrap();
     assert_eq!(blocked.status(), 429);
 
-    // Dropping the streaming response mid-flight must immediately release the slot.
+    // Dropping the streaming response mid-flight must release the slot immediately (even before chunk 2).
     drop(resp);
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while gov.snapshot().await.unwrap().active > 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("slot released after disconnect");
 
     let after_drop = client
         .get(format!("{gateway}/stream/events"))
@@ -336,6 +426,7 @@ async fn streaming_response_holds_slot_until_eof_and_releases_on_disconnect() {
     assert_eq!(after_drop.status(), 200);
     let full = after_drop.text().await.unwrap();
     assert_eq!(full, "part1part2");
+    chunk2_release.notify_waiters();
 }
 
 #[tokio::test]
@@ -588,11 +679,21 @@ async fn custom_http_hooks_retry_429_and_feed_rate_hint_into_governor() {
         .await
         .unwrap();
     assert_eq!(res.status(), 200);
+    let _ = res.bytes().await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-    // Wait briefly for release outcome to land on the Governor actor
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    let snap = gov.snapshot().await.unwrap();
+    // Wait for release outcome to land on the Governor actor.
+    let snap = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let s = gov.snapshot().await.unwrap();
+            if s.throttle_429 >= 1 && s.active == 0 {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("governor recorded 429 release");
     assert_eq!(snap.throttle_429, 1);
     assert_eq!(snap.effective_rpm, Some(30));
 }
@@ -2599,9 +2700,6 @@ async fn response_cache_hits_skip_governor_isolate_callers_and_respect_vetoes() 
     let body1: serde_json::Value = r1.json().await.unwrap();
     assert_eq!(body1["hitCount"], 1);
 
-    // Give the async CachingStream EOF store task a scheduler turn.
-    tokio::task::yield_now().await;
-
     // 2. Three Alice HITs return the cached payload without touching upstream or exhausting RPM = 2.
     for _ in 0..3 {
         let hit = client
@@ -2633,8 +2731,6 @@ async fn response_cache_hits_skip_governor_isolate_callers_and_respect_vetoes() 
     assert_eq!(bob_miss.headers().get("x-tacive-cache").unwrap(), "MISS");
     let bob_body: serde_json::Value = bob_miss.json().await.unwrap();
     assert_eq!(bob_body["hitCount"], 2);
-
-    tokio::task::yield_now().await;
 
     // 4. An uncached path with x-tacive-no-queue fails 429 because RPM 2/2 is truly spent,
     // while Bob's HIT on `/items/1` still succeeds by bypassing the Governor completely.
@@ -2676,7 +2772,7 @@ async fn response_cache_hits_skip_governor_isolate_callers_and_respect_vetoes() 
         .json(&serde_json::json!({
             "origin": origin,
             "token_keys": [{ "kid": "k1", "alg": "ed25519", "public_key": pk_b64 }],
-            "limits": { "max_concurrent": 4, "max_rpm": 100, "rpm_burst": 100 },
+            "limits": { "max_concurrent": 4, "max_rpm": 60_000, "rpm_burst": 60_000 },
             "policy": {
                 "statements": [
                     { "effect": "allow", "actions": ["http:GET"], "resources": ["/items/**", "/set-cookie", "/no-store"] }
@@ -2698,9 +2794,8 @@ async fn response_cache_hits_skip_governor_isolate_callers_and_respect_vetoes() 
         .unwrap();
     assert_eq!(after_put.status(), 200);
     assert_eq!(after_put.headers().get("x-tacive-cache").unwrap(), "MISS");
+    let _ = after_put.bytes().await.unwrap();
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 3);
-
-    tokio::task::yield_now().await;
 
     // 7. DELETE /__admin/sources/{id}/cache explicitly purges cached entries.
     let purge = client
@@ -2720,9 +2815,8 @@ async fn response_cache_hits_skip_governor_isolate_callers_and_respect_vetoes() 
         .unwrap();
     assert_eq!(after_purge.status(), 200);
     assert_eq!(after_purge.headers().get("x-tacive-cache").unwrap(), "MISS");
+    let _ = after_purge.bytes().await.unwrap();
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 4);
-
-    tokio::task::yield_now().await;
 
     // 7b. Revoking a caller's token must immediately block cached HITs (Layer 1 revocation check).
     let revoke = client
@@ -4128,8 +4222,6 @@ async fn mcp_handler_filters_tools_pins_schemas_and_enforces_tool_policy() {
         .send();
     let sse_task = tokio::spawn(async move { sse_future.await.unwrap() });
     mock_state.stream_started.notified().await;
-    // Wait briefly so response headers start returning while stream is held.
-    tokio::time::sleep(Duration::from_millis(30)).await;
 
     let contended = client
         .post(format!("{gateway}/mcp-prod/tools/call"))
@@ -5922,10 +6014,10 @@ deny = ["DELETE /**"]
     let cfg = tacive_core::TaciveConfig::from_toml_str(&toml_cfg).unwrap();
     let client = tacive_core::default_http_client().unwrap();
 
-    // Run #1: handle requests (allowed GET + denied DELETE), then flush and drop state.
+    // Run #1: handle requests (allowed GET + denied DELETE), flush, and cleanly shut down state1.
     {
         let state1 = cfg.build_state(Some(&dir), None).await.unwrap();
-        let gw1 = spawn_app(build_router(Arc::clone(&state1))).await;
+        let (gw1, gw1_guard) = spawn_app_scoped(build_router(Arc::clone(&state1))).await;
 
         let ok = client
             .get(format!("{gw1}/api-persist/orders/42"))
@@ -5942,13 +6034,15 @@ deny = ["DELETE /**"]
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
 
         state1.flush_logs().await;
+        gw1_guard.shutdown().await;
+        drop(state1);
     }
 
     assert!(log_file.exists());
 
     // Run #2: fresh AppState booted from same config/file_path seeds recent logs & queries disk.
     let state2 = cfg.build_state(Some(&dir), None).await.unwrap();
-    let gw2 = spawn_app(build_router(Arc::clone(&state2))).await;
+    let (gw2, _gw2_guard) = spawn_app_scoped(build_router(Arc::clone(&state2))).await;
 
     let health: serde_json::Value = client
         .get(format!("{gw2}/__admin/health"))

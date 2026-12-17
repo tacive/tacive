@@ -59,9 +59,15 @@ impl<'a> SecretRef<'a> {
     }
 
     pub fn resolve(&self) -> Result<String, SecretRefError> {
+        self.resolve_with(|name| std::env::var(name).ok())
+    }
+
+    pub fn resolve_with<F>(&self, env_lookup: F) -> Result<String, SecretRefError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         match self {
-            Self::Env(name) => std::env::var(name)
-                .ok()
+            Self::Env(name) => env_lookup(name)
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| SecretRefError::MissingEnv((*name).to_owned())),
             Self::File(path) => {
@@ -165,22 +171,29 @@ pub fn validate_secret_refs_value(value: &Value) -> Result<(), SecretRefError> {
 }
 
 pub fn resolve_secret_value(value: &Value) -> Result<Value, SecretRefError> {
+    resolve_secret_value_with(value, |name| std::env::var(name).ok())
+}
+
+pub fn resolve_secret_value_with<F>(value: &Value, env_lookup: F) -> Result<Value, SecretRefError>
+where
+    F: Fn(&str) -> Option<String> + Copy,
+{
     match value {
         Value::String(s) => match SecretRef::parse(s)? {
-            Some(secret_ref) => Ok(Value::String(secret_ref.resolve()?)),
+            Some(secret_ref) => Ok(Value::String(secret_ref.resolve_with(env_lookup)?)),
             None => Ok(Value::String(s.clone())),
         },
         Value::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(resolve_secret_value(item)?);
+                out.push(resolve_secret_value_with(item, env_lookup)?);
             }
             Ok(Value::Array(out))
         }
         Value::Object(map) => {
             let mut out = Map::with_capacity(map.len());
             for (k, v) in map {
-                out.insert(k.clone(), resolve_secret_value(v)?);
+                out.insert(k.clone(), resolve_secret_value_with(v, env_lookup)?);
             }
             Ok(Value::Object(out))
         }
@@ -214,14 +227,23 @@ fn is_safe_secret_file_path(raw: &str) -> bool {
 mod tests {
     use super::*;
 
+    struct TempFileGuard(std::path::PathBuf);
+
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     #[test]
     fn resolves_env_and_file_refs_and_rejects_traversal_and_reserved_env() {
         let dir = std::env::temp_dir();
-        let file_path = dir.join(format!("tacive-secret-ref-{}.txt", std::process::id()));
+        let file_path = dir.join(format!("tacive-secret-ref-{}.txt", uuid::Uuid::new_v4()));
+        let _guard = TempFileGuard(file_path.clone());
         std::fs::write(&file_path, "db-pass-from-file\n").unwrap();
 
         let env_key = "CUSTOM_DB_SECRET_REF_1";
-        unsafe { std::env::set_var(env_key, "api-token-123") };
+        let env_map = std::collections::HashMap::from([(env_key, "api-token-123")]);
 
         let payload = serde_json::json!({
             "password": format!("file:{}", file_path.display()),
@@ -231,13 +253,12 @@ mod tests {
         assert!(has_secret_refs(&payload));
         validate_secret_refs_value(&payload).unwrap();
 
-        let resolved = resolve_secret_value(&payload).unwrap();
+        let resolved =
+            resolve_secret_value_with(&payload, |k| env_map.get(k).map(|v| (*v).to_owned()))
+                .unwrap();
         assert_eq!(resolved["password"], "db-pass-from-file");
         assert_eq!(resolved["token"], "api-token-123");
         assert_eq!(resolved["plain"], "untouched");
-
-        let _ = std::fs::remove_file(&file_path);
-        unsafe { std::env::remove_var(env_key) };
 
         assert!(SecretRef::parse("env:TACIVE_RUNNER_TOKEN").is_err());
         assert!(SecretRef::parse("env:TACIVE_CLOUD_URL").is_err());

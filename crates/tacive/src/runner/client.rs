@@ -292,6 +292,7 @@ async fn run_single_connection(
     let mut ping_ticker = tokio::time::interval(ping_interval);
     let mut last_pong = Instant::now();
     let mut draining_deadline: Option<Instant> = None;
+    let mut shutdown_deadline: Option<Instant> = None;
     let mut handover_spawned = false;
 
     let mut req_bodies: HashMap<String, mpsc::Sender<Bytes>> = HashMap::new();
@@ -300,11 +301,16 @@ async fn run_single_connection(
     let conn_active = Arc::new(AtomicU32::new(0));
 
     let exit = loop {
-        if *shutdown_rx.borrow() {
+        if shutdown_deadline.is_none() && *shutdown_rx.borrow() {
             if let Ok(drain_bytes) = encode_frame(&TunnelFrame::RunnerDrain) {
                 let _ = out_tx.try_send(Message::Binary(drain_bytes));
             }
-            wait_for_active_zero(&conn_active, Duration::from_secs(SHUTDOWN_DRAIN_WAIT_SECS)).await;
+            shutdown_deadline =
+                Some(Instant::now() + Duration::from_secs(SHUTDOWN_DRAIN_WAIT_SECS));
+        }
+        if let Some(dl) = shutdown_deadline
+            && (conn_active.load(Ordering::Acquire) == 0 || Instant::now() >= dl)
+        {
             break ConnExit::Shutdown;
         }
         if let Some(dl) = draining_deadline
@@ -314,13 +320,20 @@ async fn run_single_connection(
         }
 
         tokio::select! {
-            _ = shutdown_rx.changed() => {
+            _ = shutdown_rx.changed(), if shutdown_deadline.is_none() => {
                 if let Ok(drain_bytes) = encode_frame(&TunnelFrame::RunnerDrain) {
                     let _ = out_tx.try_send(Message::Binary(drain_bytes));
                 }
-                wait_for_active_zero(&conn_active, Duration::from_secs(SHUTDOWN_DRAIN_WAIT_SECS)).await;
-                break ConnExit::Shutdown;
+                shutdown_deadline =
+                    Some(Instant::now() + Duration::from_secs(SHUTDOWN_DRAIN_WAIT_SECS));
             }
+            _ = async {
+                match (shutdown_deadline, draining_deadline) {
+                    (Some(a), Some(b)) => tokio::time::sleep_until(a.min(b)).await,
+                    (Some(a), None) | (None, Some(a)) => tokio::time::sleep_until(a).await,
+                    (None, None) => std::future::pending::<()>().await,
+                }
+            } => {}
             Some(done_req_id) = req_done_rx.recv() => {
                 req_bodies.remove(&done_req_id);
                 if let Some(win) = ack_states.remove(&done_req_id) {
@@ -366,7 +379,8 @@ async fn run_single_connection(
                                     }
                                     continue;
                                 }
-                                if draining_deadline.is_some()
+                                if shutdown_deadline.is_some()
+                                    || draining_deadline.is_some()
                                     || conn_active.load(Ordering::Acquire) >= cfg.guardrails.max_in_flight
                                 {
                                     if let Ok(err_bytes) = encode_frame(&TunnelFrame::RunnerError {
@@ -449,7 +463,8 @@ async fn run_single_connection(
                             TunnelFrame::ServerDrain { deadline_ms, reconnect_jitter_ms } => {
                                 let dl_ms = deadline_ms.clamp(500, 60_000);
                                 draining_deadline = Some(Instant::now() + Duration::from_millis(dl_ms));
-                                if let Some(tx) = handover_tx_opt.take()
+                                if shutdown_deadline.is_none()
+                                    && let Some(tx) = handover_tx_opt.take()
                                     && tx.try_send(jittered_ms(reconnect_jitter_ms.min(5_000))).is_ok()
                                 {
                                     handover_spawned = true;

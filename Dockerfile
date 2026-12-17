@@ -1,6 +1,6 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1.7
 
-FROM rust:1-bookworm AS builder
+FROM rust:1.95-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
@@ -11,11 +11,22 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-# Optional Cargo feature overrides, e.g.:
+# Optional Cargo feature / CI profile overrides, e.g.:
 #   --build-arg CARGO_FLAGS="--no-default-features --features postgres"
 ARG CARGO_FLAGS=""
+ARG CARGO_PROFILE_RELEASE_LTO=""
+ARG CARGO_PROFILE_RELEASE_CODEGEN_UNITS=""
 
-RUN cargo build --release --locked -p tacive --bin tacive ${CARGO_FLAGS}
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/app/target \
+    sh -c ' \
+      if [ -n "${CARGO_PROFILE_RELEASE_LTO}" ]; then export CARGO_PROFILE_RELEASE_LTO; else unset CARGO_PROFILE_RELEASE_LTO; fi; \
+      if [ -n "${CARGO_PROFILE_RELEASE_CODEGEN_UNITS}" ]; then export CARGO_PROFILE_RELEASE_CODEGEN_UNITS; else unset CARGO_PROFILE_RELEASE_CODEGEN_UNITS; fi; \
+      cargo build --release --locked -p tacive --bin tacive ${CARGO_FLAGS} && \
+      mkdir -p /out && \
+      cp /app/target/release/tacive /out/tacive \
+    '
 
 FROM debian:bookworm-slim AS runtime
 
@@ -28,7 +39,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && mkdir -p /etc/tacive /var/lib/tacive \
   && chown -R tacive:tacive /etc/tacive /var/lib/tacive
 
-COPY --from=builder /app/target/release/tacive /usr/local/bin/tacive
+COPY --from=builder /out/tacive /usr/local/bin/tacive
 COPY --from=builder /app/crates/tacive-core/connectors /etc/tacive/connectors
 COPY tacive.example.toml /etc/tacive/tacive.example.toml
 

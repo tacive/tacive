@@ -25,7 +25,7 @@ full = ["postgres", "mysql", "mcp", "sidecar"]
 anyhow.workspace = true
 arc-swap.workspace = true
 async-trait.workspace = true
-axum.workspace = true
+axum = { workspace = true, features = ["default", "ws"] }
 base64.workspace = true
 bytes.workspace = true
 deadpool-postgres = { workspace = true, optional = true }
@@ -44,11 +44,11 @@ serde_json.workspace = true
 sqlparser = { workspace = true, optional = true }
 tacive-sdk.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "sync", "net", "macros"] }
 tokio-postgres = { workspace = true, optional = true }
 toml.workspace = true
 url.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["v4", "serde"] }
 
 [dev-dependencies]
 tokio-tungstenite.workspace = true

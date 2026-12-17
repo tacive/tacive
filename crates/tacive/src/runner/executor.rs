@@ -13,6 +13,8 @@ use axum::body::{Body, to_bytes};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use ring::digest::SHA256;
+#[cfg(test)]
+use tacive_core::runner::resolve_secret_value_with;
 use tacive_core::runner::{
     DispatchHead, MAX_CHUNK_BYTES, RunnerDnsResolver, RunnerGuardrails, load_ca_certificates,
     resolve_secret_value,
@@ -81,6 +83,8 @@ pub struct RunnerExecutor {
     http_client: reqwest::Client,
     db_pools: TokioMutex<HashMap<String, CachedPoolEntry>>,
     active: Mutex<HashMap<String, ActiveRequestControl>>,
+    #[cfg(test)]
+    env_overrides: Option<Arc<HashMap<String, String>>>,
 }
 
 impl RunnerExecutor {
@@ -105,7 +109,15 @@ impl RunnerExecutor {
             http_client,
             db_pools: TokioMutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            env_overrides: None,
         })
+    }
+
+    #[cfg(test)]
+    pub fn with_env_overrides(mut self, envs: HashMap<String, String>) -> Self {
+        self.env_overrides = Some(Arc::new(envs));
+        self
     }
 
     pub async fn evict_idle_pools(&self) {
@@ -219,20 +231,32 @@ impl RunnerExecutor {
         }
 
         let resolved_secrets = match &head.secrets_or_refs {
-            Some(val) => match resolve_secret_value(val) {
-                Ok(v) => Some(v),
-                Err(err) => {
-                    let _ = out_tx
-                        .send(StreamItem::Error {
-                            status: 500,
-                            code: "runner_secret_error".to_owned(),
-                            message: err.safe_message(),
-                            retryable: false,
-                        })
-                        .await;
-                    return;
+            Some(val) => {
+                #[cfg(test)]
+                let res = if let Some(overrides) = &self.env_overrides {
+                    resolve_secret_value_with(val, |k| {
+                        overrides.get(k).cloned().or_else(|| std::env::var(k).ok())
+                    })
+                } else {
+                    resolve_secret_value(val)
+                };
+                #[cfg(not(test))]
+                let res = resolve_secret_value(val);
+                match res {
+                    Ok(v) => Some(v),
+                    Err(err) => {
+                        let _ = out_tx
+                            .send(StreamItem::Error {
+                                status: 500,
+                                code: "runner_secret_error".to_owned(),
+                                message: err.safe_message(),
+                                retryable: false,
+                            })
+                            .await;
+                        return;
+                    }
                 }
-            },
+            }
             None => None,
         };
 

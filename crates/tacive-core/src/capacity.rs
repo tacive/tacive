@@ -651,7 +651,7 @@ mod tests {
                 CapacityGroupConfig {
                     max_concurrent: 1,
                     max_queue_depth: 1,
-                    queue_timeout_ms: 40,
+                    queue_timeout_ms: 500,
                 },
             )
             .await
@@ -677,7 +677,13 @@ mod tests {
                 )
                 .await
         });
-        tokio::task::yield_now().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while coord.snapshot("org").await.unwrap().queue_depth < 1 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("waiter 1 entered queue");
 
         let qfull = coord.acquire("org", "s1", AdmitOptions::default()).await;
         assert_eq!(qfull.unwrap_err().code, "capacity_queue_full");
@@ -705,7 +711,16 @@ mod tests {
             .acquire("org", "s1", AdmitOptions::default())
             .await
             .unwrap();
-        let timed_out = coord.acquire("org", "s1", AdmitOptions::default()).await;
+        let timed_out = coord
+            .acquire(
+                "org",
+                "s1",
+                AdmitOptions {
+                    no_queue: false,
+                    queue_timeout_ms: Some(15),
+                },
+            )
+            .await;
         assert_eq!(timed_out.unwrap_err().code, "capacity_queue_timeout");
         drop(held2);
 

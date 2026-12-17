@@ -112,14 +112,19 @@ async fn runner_streams_chunks_immediately_resolves_env_secrets_and_enforces_rea
     );
 
     let env_key = "CUSTOM_RUNNER_TEST_API_TOKEN";
-    unsafe { std::env::set_var(env_key, "local-vpc-secret") };
+    let env_map =
+        std::collections::HashMap::from([(env_key.to_owned(), "local-vpc-secret".to_owned())]);
 
     let guardrails = Arc::new(RunnerGuardrails {
         allow_hosts: vec![HostPattern::parse(&allow_target).unwrap()],
         read_only: true,
         ..Default::default()
     });
-    let executor = Arc::new(RunnerExecutor::new(Arc::clone(&guardrails)).unwrap());
+    let executor = Arc::new(
+        RunnerExecutor::new(Arc::clone(&guardrails))
+            .unwrap()
+            .with_env_overrides(env_map),
+    );
 
     let test_done = Arc::new(Notify::new());
     let done_signal = Arc::clone(&test_done);
@@ -399,7 +404,6 @@ async fn runner_streams_chunks_immediately_resolves_env_secrets_and_enforces_rea
         .await
         .expect("runner shut down cleanly")
         .unwrap();
-    unsafe { std::env::remove_var(env_key) };
 }
 
 #[tokio::test]
@@ -418,12 +422,14 @@ async fn runner_handles_server_drain_make_before_break_and_cancel() {
         conns: Arc<AtomicUsize>,
         origin: String,
         second_connected: Arc<Notify>,
+        cancel_sent: Arc<Notify>,
     }
 
     let state = DrainState {
         conns: Arc::new(AtomicUsize::new(0)),
         origin: http_origin,
         second_connected: Arc::new(Notify::new()),
+        cancel_sent: Arc::new(Notify::new()),
     };
     let state_ref = state.clone();
 
@@ -512,7 +518,8 @@ async fn runner_handles_server_drain_make_before_break_and_cancel() {
                                 ))
                                 .await
                                 .unwrap();
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            st.cancel_sent.notify_one();
+                            while let Some(Ok(_)) = socket.recv().await {}
                         } else {
                             st.second_connected.notify_one();
                             while let Some(Ok(_)) = socket.recv().await {}
@@ -542,14 +549,11 @@ async fn runner_handles_server_drain_make_before_break_and_cancel() {
         run_tunnel_loop(cfg, executor, shutdown_rx).await.unwrap();
     });
 
-    // Wait until at least 2 connections occurred via make-before-break.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while state.conns.load(Ordering::Acquire) < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("make-before-break opened second connection");
+    // Wait until make-before-break + Cancel have both completed before shutting down.
+    tokio::time::timeout(Duration::from_secs(5), state.cancel_sent.notified())
+        .await
+        .expect("make-before-break opened second connection and sent cancel");
+    assert!(state.conns.load(Ordering::Acquire) >= 2);
 
     let _ = shutdown_tx.send(true);
     tokio::time::timeout(Duration::from_secs(5), runner_task)
