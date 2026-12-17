@@ -11,3 +11,8 @@ tacive.toml
 .tacive-logs/
 *.pem
 *.key
+docs/
+assets/
+.github/
+docker-compose.test.yml
+install.sh

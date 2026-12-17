@@ -77,7 +77,7 @@ impl std::fmt::Debug for DbSecret {
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum RowFormat {
+pub enum RowFormat {
     #[default]
     Objects,
     Arrays,
@@ -85,7 +85,7 @@ pub(crate) enum RowFormat {
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
 #[derive(Debug, Deserialize)]
-pub(crate) struct QueryRequestBody {
+pub struct QueryRequestBody {
     pub sql: Option<String>,
     #[serde(default)]
     pub params: Vec<serde_json::Value>,
@@ -99,7 +99,7 @@ pub(crate) struct QueryRequestBody {
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
 #[derive(Debug, Deserialize)]
-pub(crate) struct QueryItemBody {
+pub struct QueryItemBody {
     pub sql: String,
     #[serde(default)]
     pub params: Vec<serde_json::Value>,
@@ -235,7 +235,7 @@ pub(crate) fn register_cancel<T>(
 }
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
-pub(crate) fn caller_owner_key(caller: &CallerIdentity) -> String {
+pub fn caller_owner_key(caller: &CallerIdentity) -> String {
     if let Some(sub) = &caller.subject {
         return format!("sub:{sub}");
     }
@@ -249,7 +249,7 @@ pub(crate) fn caller_owner_key(caller: &CallerIdentity) -> String {
 }
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
-pub(crate) fn validate_query_id(raw: &str) -> Result<&str, HandlerError> {
+pub fn validate_query_id(raw: &str) -> Result<&str, HandlerError> {
     let qid = raw.trim();
     if qid.is_empty() || qid.len() > 128 || !qid.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(HandlerError::new(
@@ -262,12 +262,12 @@ pub(crate) fn validate_query_id(raw: &str) -> Result<&str, HandlerError> {
 }
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
-pub(crate) fn scoped_cancel_key(owner: &str, qid: &str) -> String {
+pub fn scoped_cancel_key(owner: &str, qid: &str) -> String {
     format!("{owner}\0{qid}")
 }
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
-pub(crate) async fn parse_cancel_request(
+pub async fn parse_cancel_request(
     caller: &CallerIdentity,
     req: http::Request<Body>,
 ) -> Result<(String, String), HandlerError> {
@@ -299,7 +299,7 @@ pub(crate) async fn parse_cancel_request(
 }
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
-pub(crate) fn parse_local_cancel_payload(
+pub fn parse_local_cancel_payload(
     payload: serde_json::Value,
 ) -> Result<(String, String), HandlerError> {
     let parsed: LocalCancelPayload = serde_json::from_value(payload).map_err(|e| {
@@ -322,12 +322,7 @@ pub(crate) fn parse_local_cancel_payload(
 }
 
 #[cfg(any(feature = "postgres", feature = "mysql"))]
-pub(crate) fn structure_table_allowed(
-    ctx: &RequestCtx,
-    dialect: &str,
-    schema: &str,
-    table: &str,
-) -> bool {
+pub fn structure_table_allowed(ctx: &RequestCtx, dialect: &str, schema: &str, table: &str) -> bool {
     let qualified = format!(
         "{}.{}",
         schema.to_ascii_lowercase(),
@@ -362,7 +357,7 @@ pub(crate) fn structure_table_allowed(
     .allowed
 }
 
-pub(crate) fn add_governor_headers(headers: &mut HeaderMap, queued_ms: u64, remaining_slots: u32) {
+pub fn add_governor_headers(headers: &mut HeaderMap, queued_ms: u64, remaining_slots: u32) {
     if let Ok(v) = HeaderValue::from_str(&queued_ms.to_string()) {
         headers.insert(HeaderName::from_static("x-tacive-queued-ms"), v);
     }

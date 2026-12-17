@@ -799,7 +799,16 @@ mod tests {
 
         // 3rd entry waits for timer flush and succeeds cleanly.
         sink.log(&sample_entry(3));
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !exporter.batches.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("timer flush should export 3rd entry");
         sink.flush().await;
 
         let stats = sink.stats();

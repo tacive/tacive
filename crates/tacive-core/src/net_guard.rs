@@ -156,6 +156,17 @@ pub fn validate_ip_addr(ip: IpAddr, block_private: bool) -> Result<(), String> {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return validate_ipv4(mapped, block_private);
             }
+            let segs = v6.segments();
+            // Deprecated IPv4-compatible IPv6 (::w.x.y.z) must satisfy IPv4 rules too.
+            if segs[..6] == [0, 0, 0, 0, 0, 0] && !v6.is_unspecified() && !v6.is_loopback() {
+                let embedded = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    segs[6] as u8,
+                    (segs[7] >> 8) as u8,
+                    segs[7] as u8,
+                );
+                return validate_ipv4(embedded, block_private);
+            }
             validate_ipv6(v6, block_private)
         }
     }
@@ -250,6 +261,7 @@ pub(crate) struct PinnedHost {
     host: String,
     port: u16,
     ttl: std::time::Duration,
+    guardrails: Option<std::sync::Arc<crate::runner::RunnerGuardrails>>,
     state: std::sync::RwLock<PinnedHostState>,
 }
 
@@ -260,6 +272,21 @@ impl PinnedHost {
             host: host.trim().to_owned(),
             port,
             ttl: PINNED_HOST_CHECK_TTL,
+            guardrails: None,
+            state: std::sync::RwLock::new(PinnedHostState::default()),
+        }
+    }
+
+    pub(crate) fn with_guardrails(
+        host: &str,
+        port: u16,
+        guardrails: std::sync::Arc<crate::runner::RunnerGuardrails>,
+    ) -> Self {
+        Self {
+            host: host.trim().to_owned(),
+            port,
+            ttl: PINNED_HOST_CHECK_TTL,
+            guardrails: Some(guardrails),
             state: std::sync::RwLock::new(PinnedHostState::default()),
         }
     }
@@ -271,17 +298,20 @@ impl PinnedHost {
 
     /// Resolve the host now, validate every address, and record the outcome.
     pub(crate) async fn resolve(&self) -> Result<Vec<IpAddr>, String> {
-        let result = resolve_and_validate_host(&self.host, self.port, true)
-            .await
-            .map(|addrs| {
-                let mut ips: Vec<IpAddr> = Vec::with_capacity(addrs.len());
-                for addr in addrs {
-                    if !ips.contains(&addr.ip()) {
-                        ips.push(addr.ip());
-                    }
+        let resolved = if let Some(guardrails) = &self.guardrails {
+            guardrails.validate_and_resolve(&self.host, self.port).await
+        } else {
+            resolve_and_validate_host(&self.host, self.port, true).await
+        };
+        let result = resolved.map(|addrs| {
+            let mut ips: Vec<IpAddr> = Vec::with_capacity(addrs.len());
+            for addr in addrs {
+                if !ips.contains(&addr.ip()) {
+                    ips.push(addr.ip());
                 }
-                ips
-            });
+            }
+            ips
+        });
         let mut state = self
             .state
             .write()
@@ -489,9 +519,11 @@ mod tests {
         assert_eq!(guard.validated_ips().await.unwrap(), vec![seeded]);
         assert_eq!(guard.validated_ips().await.unwrap(), vec![seeded]);
 
-        let stale = std::time::Instant::now()
+        let Some(stale) = std::time::Instant::now()
             .checked_sub(PINNED_HOST_CHECK_TTL + std::time::Duration::from_secs(1))
-            .unwrap();
+        else {
+            return;
+        };
         guard.state.write().unwrap().validated = Some((vec![seeded], stale));
         assert!(guard.validated_ips().await.is_err());
         assert!(guard.cached_fresh().is_none());

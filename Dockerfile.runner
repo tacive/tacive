@@ -1,0 +1,37 @@
+# syntax=docker/dockerfile:1.7
+
+FROM rust:1.95-bookworm AS builder
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+ARG CARGO_PROFILE_RELEASE_LTO=""
+ARG CARGO_PROFILE_RELEASE_CODEGEN_UNITS=""
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    sh -c ' \
+      if [ -n "${CARGO_PROFILE_RELEASE_LTO}" ]; then export CARGO_PROFILE_RELEASE_LTO; else unset CARGO_PROFILE_RELEASE_LTO; fi; \
+      if [ -n "${CARGO_PROFILE_RELEASE_CODEGEN_UNITS}" ]; then export CARGO_PROFILE_RELEASE_CODEGEN_UNITS; else unset CARGO_PROFILE_RELEASE_CODEGEN_UNITS; fi; \
+      cargo build --release --locked -p tacive --no-default-features --features cloud,postgres,mysql,mcp,vendored-tls && \
+      mkdir -p /out && \
+      cp /src/target/release/tacive /out/tacive \
+    '
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --home-dir /nonexistent --shell /sbin/nologin tacive
+
+COPY --from=builder /out/tacive /usr/local/bin/tacive
+
+USER tacive
+ENV TACIVE_CLOUD_URL=wss://runners.tacive.cloud/v1/connect \
+    TACIVE_CAPABILITIES=postgres,mysql,http,mcp \
+    TACIVE_MAX_IN_FLIGHT=64
+
+ENTRYPOINT ["/usr/local/bin/tacive", "cloud", "runner"]

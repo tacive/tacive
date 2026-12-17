@@ -23,7 +23,6 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use axum::body::{Body, to_bytes};
 use axum::response::{IntoResponse, Response};
-use futures_util::TryStreamExt;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
@@ -34,10 +33,12 @@ use tacive_sdk::{
 
 use crate::governor::now_ms;
 use crate::handlers::db::add_governor_headers;
-use crate::handlers::http::{
-    acquire_options_from_headers, read_reqwest_bytes_limited, strip_hop_by_hop,
-};
+use crate::handlers::http::{acquire_options_from_headers, strip_hop_by_hop};
 use crate::policy::flatten_json_attrs;
+use crate::runner::{
+    OutboundHttpRequest, OutboundHttpResponse, OutboundHttpTransport, OutboundRequestBody,
+    ReqwestOutboundTransport, read_stream_bytes_limited,
+};
 use crate::vault::Vault;
 
 const DEFAULT_CACHE_TTL_SECS: u64 = 60;
@@ -244,7 +245,7 @@ pub struct McpHandler {
     auth_header: HeaderName,
     auth_prefix: String,
     extra_headers: Vec<(HeaderName, HeaderValue)>,
-    client: reqwest::Client,
+    transport: Arc<dyn OutboundHttpTransport>,
     vault: Arc<Vault>,
     state: Arc<RwLock<McpRuntimeState>>,
 }
@@ -299,10 +300,16 @@ impl McpHandler {
             auth_header,
             auth_prefix,
             extra_headers: Vec::new(),
-            client,
+            transport: Arc::new(ReqwestOutboundTransport::new(client)),
             vault,
             state: Arc::new(RwLock::new(McpRuntimeState::default())),
         })
+    }
+
+    /// Override the outbound HTTP transport (e.g., to delegate through a BYO Private Runner).
+    pub fn with_transport(mut self, transport: Arc<dyn OutboundHttpTransport>) -> Self {
+        self.transport = transport;
+        self
     }
 
     /// Attach static headers added on every outbound MCP request (e.g. sidecar auth token).
@@ -427,7 +434,7 @@ impl McpHandler {
         base_headers: HeaderMap,
         body: Option<Vec<u8>>,
         deadline: tokio::time::Instant,
-    ) -> Result<(reqwest::Response, OutboundAuth), HandlerError> {
+    ) -> Result<(OutboundHttpResponse, OutboundAuth), HandlerError> {
         let mut auth = self.resolve_outbound_auth(ctx).await?;
         let mut refreshed = false;
 
@@ -441,33 +448,27 @@ impl McpHandler {
                 );
             }
 
-            let mut builder = self
-                .client
-                .request(method.clone(), &self.config.url)
-                .headers(req_headers);
-            if let Some(bytes) = &body {
-                builder = builder.body(bytes.clone());
-            }
+            let req_body = match &body {
+                Some(bytes) => OutboundRequestBody::Bytes(bytes.clone().into()),
+                None => OutboundRequestBody::Empty,
+            };
 
-            let resp = tokio::time::timeout_at(deadline, builder.send())
-                .await
-                .map_err(|_| {
-                    HandlerError::new(
-                        StatusCode::GATEWAY_TIMEOUT,
-                        "request_timeout",
-                        "MCP upstream did not respond within timeout",
-                    )
-                })?
-                .map_err(|err| {
-                    let sanitized = err.without_url();
-                    HandlerError::new(
-                        StatusCode::BAD_GATEWAY,
-                        "upstream_unreachable",
-                        format!("MCP upstream request failed: {sanitized}"),
-                    )
-                })?;
+            let resp = self
+                .transport
+                .send(OutboundHttpRequest {
+                    method: method.clone(),
+                    url: self.config.url.clone(),
+                    headers: req_headers,
+                    body: req_body,
+                    deadline,
+                    timeout_err_code: "request_timeout",
+                    timeout_err_msg: "MCP upstream did not respond within timeout".to_owned(),
+                    unreachable_err_prefix: "MCP upstream request failed: ".to_owned(),
+                    max_body_bytes: Some(self.config.effective_max_body_bytes()),
+                })
+                .await?;
 
-            if resp.status() == StatusCode::UNAUTHORIZED
+            if resp.status == StatusCode::UNAUTHORIZED
                 && !refreshed
                 && auth.is_oauth2()
                 && ctx.invalidate_oauth2_token().await
@@ -476,6 +477,13 @@ impl McpHandler {
                 drop(resp);
                 auth = self.resolve_outbound_auth(ctx).await?;
                 continue;
+            }
+
+            if let Some(v) = resp.log_attrs.get("runnerId") {
+                ctx.log_attr("runnerId", v.clone());
+            }
+            if let Some(v) = resp.log_attrs.get("replicaId") {
+                ctx.log_attr("replicaId", v.clone());
             }
 
             return Ok((resp, auth));
@@ -741,12 +749,12 @@ impl McpHandler {
             .await?;
         ctx.log_attr("upstreamMs", started.elapsed().as_millis() as u64);
 
-        let status = resp.status();
-        let res_headers = resp.headers().clone();
+        let status = resp.status;
+        let res_headers = resp.headers;
         ctx.log_attr("upstreamStatus", status.as_u16());
 
         let body_bytes =
-            read_reqwest_bytes_limited(resp, self.config.effective_max_body_bytes(), deadline)
+            read_stream_bytes_limited(resp.body, self.config.effective_max_body_bytes(), deadline)
                 .await?;
         if !status.is_success() {
             return Err(HandlerError::new(
@@ -1049,8 +1057,8 @@ impl McpHandler {
             .await?;
         ctx.log_attr("upstreamMs", started.elapsed().as_millis() as u64);
 
-        let status = resp.status();
-        let res_headers = resp.headers().clone();
+        let status = resp.status;
+        let res_headers = resp.headers;
         ctx.log_attr("upstreamStatus", status.as_u16());
 
         if !rest_mode && is_event_stream(&res_headers) {
@@ -1063,8 +1071,7 @@ impl McpHandler {
                 },
                 rate_hint: None,
             });
-            let stream = resp.bytes_stream().map_err(std::io::Error::other);
-            let held_body = guard.attach_to_body(Body::from_stream(stream));
+            let held_body = guard.attach_to_body(Body::from_stream(resp.body));
             let mut out_resp = Response::builder().status(status);
             if let Some(h) = out_resp.headers_mut() {
                 relay_streaming_headers(&res_headers, h);
@@ -1080,7 +1087,7 @@ impl McpHandler {
         }
 
         let body_bytes =
-            read_reqwest_bytes_limited(resp, self.config.effective_max_body_bytes(), deadline)
+            read_stream_bytes_limited(resp.body, self.config.effective_max_body_bytes(), deadline)
                 .await?;
         guard.finish(ReleaseOutcome {
             status: Some(status.as_u16()),
@@ -1203,8 +1210,8 @@ impl McpHandler {
             .await?;
         ctx.log_attr("upstreamMs", started.elapsed().as_millis() as u64);
 
-        let status = resp.status();
-        let res_headers = resp.headers().clone();
+        let status = resp.status;
+        let res_headers = resp.headers;
         ctx.log_attr("upstreamStatus", status.as_u16());
 
         if is_event_stream(&res_headers) {
@@ -1217,8 +1224,7 @@ impl McpHandler {
                 },
                 rate_hint: None,
             });
-            let stream = resp.bytes_stream().map_err(std::io::Error::other);
-            let held_body = guard.attach_to_body(Body::from_stream(stream));
+            let held_body = guard.attach_to_body(Body::from_stream(resp.body));
             let mut out_resp = Response::builder().status(status);
             if let Some(h) = out_resp.headers_mut() {
                 relay_streaming_headers(&res_headers, h);
@@ -1234,7 +1240,7 @@ impl McpHandler {
         }
 
         let body_bytes =
-            read_reqwest_bytes_limited(resp, self.config.effective_max_body_bytes(), deadline)
+            read_stream_bytes_limited(resp.body, self.config.effective_max_body_bytes(), deadline)
                 .await?;
         guard.finish(ReleaseOutcome {
             status: Some(status.as_u16()),
@@ -1296,8 +1302,8 @@ impl McpHandler {
             .await?;
         ctx.log_attr("upstreamMs", started.elapsed().as_millis() as u64);
 
-        let status = resp.status();
-        let res_headers = resp.headers().clone();
+        let status = resp.status;
+        let res_headers = resp.headers;
         ctx.log_attr("upstreamStatus", status.as_u16());
 
         guard.set_outcome(ReleaseOutcome {
@@ -1310,8 +1316,7 @@ impl McpHandler {
             rate_hint: None,
         });
 
-        let stream = resp.bytes_stream().map_err(std::io::Error::other);
-        let held_body = guard.attach_to_body(Body::from_stream(stream));
+        let held_body = guard.attach_to_body(Body::from_stream(resp.body));
         let mut out_resp = Response::builder().status(status);
         if let Some(h) = out_resp.headers_mut() {
             relay_streaming_headers(&res_headers, h);
@@ -1363,12 +1368,12 @@ impl McpHandler {
             .await?;
         ctx.log_attr("upstreamMs", started.elapsed().as_millis() as u64);
 
-        let status = resp.status();
-        let res_headers = resp.headers().clone();
+        let status = resp.status;
+        let res_headers = resp.headers;
         ctx.log_attr("upstreamStatus", status.as_u16());
 
         let body_bytes =
-            read_reqwest_bytes_limited(resp, self.config.effective_max_body_bytes(), deadline)
+            read_stream_bytes_limited(resp.body, self.config.effective_max_body_bytes(), deadline)
                 .await?;
         guard.finish(ReleaseOutcome {
             status: Some(status.as_u16()),
@@ -1630,40 +1635,40 @@ impl Handler for McpHandler {
         }
         auth.apply(&mut init_headers);
 
-        let init_resp = tokio::time::timeout_at(
-            deadline,
-            self.client
-                .post(&self.config.url)
-                .headers(init_headers)
-                .json(&init_payload)
-                .send(),
-        )
-        .await
-        .map_err(|_| {
+        let init_bytes = serde_json::to_vec(&init_payload).map_err(|e| {
             HandlerError::new(
-                StatusCode::GATEWAY_TIMEOUT,
-                "preflight_timeout",
-                "MCP preflight initialize timed out",
-            )
-        })?
-        .map_err(|err| {
-            let sanitized = err.without_url();
-            HandlerError::new(
-                StatusCode::BAD_GATEWAY,
-                "upstream_unreachable",
-                format!("MCP preflight initialize failed: {sanitized}"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "serialization_failed",
+                e.to_string(),
             )
         })?;
+        let init_resp = self
+            .transport
+            .send(OutboundHttpRequest {
+                method: Method::POST,
+                url: self.config.url.clone(),
+                headers: init_headers,
+                body: OutboundRequestBody::Bytes(init_bytes.into()),
+                deadline,
+                timeout_err_code: "preflight_timeout",
+                timeout_err_msg: "MCP preflight initialize timed out".to_owned(),
+                unreachable_err_prefix: "MCP preflight initialize failed: ".to_owned(),
+                max_body_bytes: Some(self.config.effective_max_body_bytes()),
+            })
+            .await?;
 
-        let init_status = init_resp.status();
-        let init_headers_resp = init_resp.headers().clone();
+        let init_status = init_resp.status;
+        let init_headers_resp = init_resp.headers;
         let session_id = init_headers_resp
             .get("mcp-session-id")
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        let init_bytes =
-            read_reqwest_bytes_limited(init_resp, self.config.effective_max_body_bytes(), deadline)
-                .await?;
+        let init_bytes = read_stream_bytes_limited(
+            init_resp.body,
+            self.config.effective_max_body_bytes(),
+            deadline,
+        )
+        .await?;
         if !init_status.is_success() {
             return Err(HandlerError::new(
                 StatusCode::BAD_GATEWAY,
@@ -1696,36 +1701,36 @@ impl Handler for McpHandler {
         );
         auth.apply(&mut list_headers);
 
-        let list_resp = tokio::time::timeout_at(
-            deadline,
-            self.client
-                .post(&self.config.url)
-                .headers(list_headers)
-                .json(&list_payload)
-                .send(),
-        )
-        .await
-        .map_err(|_| {
+        let list_req_bytes = serde_json::to_vec(&list_payload).map_err(|e| {
             HandlerError::new(
-                StatusCode::GATEWAY_TIMEOUT,
-                "preflight_timeout",
-                "MCP preflight tools/list timed out",
-            )
-        })?
-        .map_err(|err| {
-            let sanitized = err.without_url();
-            HandlerError::new(
-                StatusCode::BAD_GATEWAY,
-                "upstream_unreachable",
-                format!("MCP preflight tools/list failed: {sanitized}"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "serialization_failed",
+                e.to_string(),
             )
         })?;
+        let list_resp = self
+            .transport
+            .send(OutboundHttpRequest {
+                method: Method::POST,
+                url: self.config.url.clone(),
+                headers: list_headers,
+                body: OutboundRequestBody::Bytes(list_req_bytes.into()),
+                deadline,
+                timeout_err_code: "preflight_timeout",
+                timeout_err_msg: "MCP preflight tools/list timed out".to_owned(),
+                unreachable_err_prefix: "MCP preflight tools/list failed: ".to_owned(),
+                max_body_bytes: Some(self.config.effective_max_body_bytes()),
+            })
+            .await?;
 
-        let list_status = list_resp.status();
-        let list_headers_resp = list_resp.headers().clone();
-        let list_bytes =
-            read_reqwest_bytes_limited(list_resp, self.config.effective_max_body_bytes(), deadline)
-                .await?;
+        let list_status = list_resp.status;
+        let list_headers_resp = list_resp.headers;
+        let list_bytes = read_stream_bytes_limited(
+            list_resp.body,
+            self.config.effective_max_body_bytes(),
+            deadline,
+        )
+        .await?;
         if !list_status.is_success() {
             return Err(HandlerError::new(
                 StatusCode::BAD_GATEWAY,

@@ -35,7 +35,7 @@ const POLICY_MAX_JSON_PARSE_DEPTH: usize = 64;
 
 /// Strictly parse JSON bytes while rejecting duplicate object keys (`serde_json`
 /// defaults to last-key-wins, which enables policy-vs-upstream JSON smuggling).
-pub(crate) fn parse_json_strict_no_dup_keys(bytes: &[u8]) -> Result<serde_json::Value, String> {
+pub fn parse_json_strict_no_dup_keys(bytes: &[u8]) -> Result<serde_json::Value, String> {
     struct StrictValue(usize);
 
     impl<'de> serde::de::DeserializeSeed<'de> for StrictValue {
