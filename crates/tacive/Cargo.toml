@@ -16,19 +16,22 @@ name = "tacive"
 path = "src/main.rs"
 
 [features]
-default = ["tui", "postgres", "mysql", "mcp", "sidecar"]
+default = ["tui", "runner", "postgres", "mysql", "mcp", "sidecar"]
 tui = ["dep:ratatui", "dep:crossterm", "dep:tokio-tungstenite", "dep:futures-util"]
+runner = ["dep:tokio-tungstenite", "dep:futures-util", "dep:rustls"]
 postgres = ["tacive-core/postgres"]
 mysql = ["tacive-core/mysql"]
 mcp = ["tacive-core/mcp"]
 sidecar = ["tacive-core/sidecar"]
 vendored-tls = ["tacive-core/vendored-tls"]
-full = ["tui", "tacive-core/full"]
+full = ["tui", "runner", "tacive-core/full"]
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
+bytes.workspace = true
 clap.workspace = true
 crossterm = { workspace = true, optional = true }
 ed25519-dalek.workspace = true
@@ -37,6 +40,7 @@ http.workspace = true
 ratatui = { workspace = true, optional = true }
 reqwest.workspace = true
 ring.workspace = true
+rustls = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tacive-core.workspace = true
@@ -44,6 +48,7 @@ tacive-sdk.workspace = true
 tokio.workspace = true
 tokio-tungstenite = { workspace = true, optional = true }
 toml.workspace = true
+url.workspace = true
 uuid.workspace = true
 
 [package.metadata.binstall]

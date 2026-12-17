@@ -190,6 +190,17 @@ impl MysqlHandler {
         })
     }
 
+    /// Enforce [`RunnerGuardrails`](crate::runner::RunnerGuardrails) before initializing
+    /// or reusing MySQL connections.
+    pub fn with_guardrails(mut self, guardrails: Arc<crate::runner::RunnerGuardrails>) -> Self {
+        self.pinned = Some(PinnedHost::with_guardrails(
+            &self.config.host,
+            self.config.port,
+            guardrails,
+        ));
+        self
+    }
+
     async fn get_or_init_pool(&self) -> Result<&mysql_async::Pool, HandlerError> {
         if let Some(pinned) = &self.pinned {
             pinned

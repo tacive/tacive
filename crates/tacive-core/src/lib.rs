@@ -17,6 +17,7 @@ pub mod net_guard;
 pub mod oauth_connect;
 pub mod policy;
 pub mod registry;
+pub mod runner;
 pub mod server;
 pub mod sidecars;
 pub mod vault;
@@ -55,11 +56,18 @@ pub use mcp_server::{
 pub use oauth_connect::{ConnectStartParams, OAuthConnectEngine};
 pub use policy::{
     CompiledPolicy, PolicyDiagnostic, PolicyDiagnosticSeverity, PolicyValidationReport,
-    validate_policy_json, validate_source_policy,
+    parse_json_strict_no_dup_keys, validate_policy_json, validate_source_policy,
 };
 pub use registry::{
     AccessLogEntry, AccessLogSink, MemoryAccessLogSink, SourceEntry, SourceRegistry,
     StderrAccessLogSink, StdoutAccessLogSink,
+};
+pub use runner::{
+    HostPattern, IpNet, OutboundByteStream, OutboundHttpRequest, OutboundHttpResponse,
+    OutboundHttpTransport, OutboundRequestBody, ReqwestOutboundTransport, RunnerDnsResolver,
+    RunnerGuardrails, SecretRef, SecretRefError, TunnelFrame, decode_frame, encode_frame,
+    has_secret_refs, load_ca_certificates, read_stream_bytes_limited, resolve_secret_value,
+    validate_secret_refs_value,
 };
 pub use server::{AppState, build_router};
 pub use sidecars::{

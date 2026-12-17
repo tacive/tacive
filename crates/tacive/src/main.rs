@@ -13,6 +13,8 @@ mod explain;
 mod init;
 mod mcp_cmd;
 mod prompt;
+#[cfg(feature = "runner")]
+mod runner;
 mod term;
 #[cfg(feature = "tui")]
 mod top;
@@ -42,6 +44,8 @@ use mcp_cmd::McpPinArgs;
 use mcp_cmd::{McpCommand, run_mcp};
 #[cfg(feature = "tui")]
 use prompt::SelectOption;
+#[cfg(feature = "runner")]
+use runner::{RunnerArgs, run_runner};
 #[cfg(feature = "tui")]
 use top::{TopArgs, run_top};
 use update::{UpdateArgs, run_update};
@@ -97,6 +101,12 @@ enum Command {
     /// Live terminal dashboard (disabled in this build; rebuild with --features tui).
     #[cfg(not(feature = "tui"))]
     Top,
+    /// Run a private outbound runner connecting your VPC or host to `tacive-cloud`.
+    #[cfg(feature = "runner")]
+    Runner(RunnerArgs),
+    /// Private outbound runner (disabled in this build; rebuild with `--features runner`).
+    #[cfg(not(feature = "runner"))]
+    Runner,
     /// Interactively walk through configuring a new source and save it to tacive.toml.
     Add(AddArgs),
     /// Start an OAuth 2.0 Connect PKCE consent flow for a configured source.
@@ -637,6 +647,12 @@ async fn run_cli(cmd: Command) -> anyhow::Result<()> {
         #[cfg(not(feature = "tui"))]
         Command::Top => anyhow::bail!(
             "`tacive top` is not enabled in this build (recompile with `--features tui`)"
+        ),
+        #[cfg(feature = "runner")]
+        Command::Runner(args) => run_runner(args).await,
+        #[cfg(not(feature = "runner"))]
+        Command::Runner => anyhow::bail!(
+            "`tacive runner` is not enabled in this build (recompile with `--features runner`)"
         ),
         Command::Add(args) => run_add(args),
         Command::Connect(args) => run_connect(args).await,

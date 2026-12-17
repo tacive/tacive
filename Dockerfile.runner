@@ -1,0 +1,31 @@
+# syntax=docker/dockerfile:1.7
+
+FROM rust:1.95-bookworm AS builder
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+RUN cargo build \
+    --release \
+    --locked \
+    -p tacive \
+    --no-default-features \
+    --features runner,postgres,mysql,mcp,vendored-tls \
+    && strip /src/target/release/tacive
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --home-dir /nonexistent --shell /sbin/nologin tacive
+
+COPY --from=builder /src/target/release/tacive /usr/local/bin/tacive
+
+USER tacive
+ENV TACIVE_CLOUD_URL=wss://runners.tacive.com/v1/connect \
+    TACIVE_CAPABILITIES=postgres,mysql,http,mcp \
+    TACIVE_MAX_IN_FLIGHT=64
+
+ENTRYPOINT ["/usr/local/bin/tacive", "runner"]

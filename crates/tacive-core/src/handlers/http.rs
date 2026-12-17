@@ -29,6 +29,9 @@ use crate::cache::{
 };
 use crate::governor::now_ms;
 use crate::policy::{JSON_ATTR_AMBIGUOUS_KEY, flatten_json_attrs, parse_json_strict_no_dup_keys};
+use crate::runner::{
+    OutboundHttpRequest, OutboundHttpTransport, OutboundRequestBody, ReqwestOutboundTransport,
+};
 
 pub const MAX_BUFFERED_BODY_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_POLICY_BODY_BYTES: usize = 1024 * 1024;
@@ -47,7 +50,7 @@ const HOP_BY_HOP: [&str; 8] = [
 
 #[derive(Clone)]
 pub struct HttpHandler {
-    client: reqwest::Client,
+    transport: Arc<dyn OutboundHttpTransport>,
     origins: Vec<OriginRoute>,
     retry_max: u8,
     hooks: Option<Arc<dyn HttpHooks>>,
@@ -79,11 +82,16 @@ impl HttpHandler {
                 .map_err(|e| anyhow::anyhow!("invalid origin `{}`: {e}", route.origin))?;
         }
         Ok(Self {
-            client,
+            transport: Arc::new(ReqwestOutboundTransport::new(client)),
             origins,
             retry_max,
             hooks,
         })
+    }
+
+    pub fn with_transport(mut self, transport: Arc<dyn OutboundHttpTransport>) -> Self {
+        self.transport = transport;
+        self
     }
 
     fn resolve_target(&self, path_and_query: &str) -> Result<String, HandlerError> {
@@ -281,40 +289,33 @@ impl Handler for HttpHandler {
             }
 
             let req_body = if let Some(bytes) = outbound.body {
-                reqwest::Body::from(bytes)
+                OutboundRequestBody::Bytes(bytes)
             } else if let Some(b) = stream_body.take() {
-                reqwest::Body::wrap_stream(b.into_data_stream())
+                OutboundRequestBody::Stream(Box::pin(
+                    b.into_data_stream().map_err(std::io::Error::other),
+                ))
             } else {
-                reqwest::Body::default()
+                OutboundRequestBody::Empty
             };
 
-            let pending = self
-                .client
-                .request(outbound.method, outbound.url)
-                .headers(outbound.headers)
-                .body(req_body)
-                .send();
+            let sent = self
+                .transport
+                .send(OutboundHttpRequest {
+                    method: outbound.method,
+                    url: outbound.url,
+                    headers: outbound.headers,
+                    body: req_body,
+                    deadline,
+                    timeout_err_code: "request_timeout",
+                    timeout_err_msg: "origin did not respond within source request timeout"
+                        .to_owned(),
+                    unreachable_err_prefix: "origin request failed: ".to_owned(),
+                    max_body_bytes: None,
+                })
+                .await?;
 
-            let sent = tokio::time::timeout_at(deadline, pending)
-                .await
-                .map_err(|_| {
-                    HandlerError::new(
-                        StatusCode::GATEWAY_TIMEOUT,
-                        "request_timeout",
-                        "origin did not respond within source request timeout",
-                    )
-                })?
-                .map_err(|e| {
-                    let sanitized = e.without_url();
-                    HandlerError::new(
-                        StatusCode::BAD_GATEWAY,
-                        "upstream_unreachable",
-                        format!("origin request failed: {sanitized}"),
-                    )
-                })?;
-
-            let status = sent.status();
-            let headers = sent.headers().clone();
+            let status = sent.status;
+            let headers = sent.headers.clone();
 
             if status == StatusCode::UNAUTHORIZED
                 && !refreshed_401
@@ -350,9 +351,15 @@ impl Handler for HttpHandler {
 
         let (sent, feedback) = upstream_res;
         ctx.log_attr("upstreamMs", upstream_started.elapsed().as_millis() as u64);
+        if let Some(v) = sent.log_attrs.get("runnerId") {
+            ctx.log_attr("runnerId", v.clone());
+        }
+        if let Some(v) = sent.log_attrs.get("replicaId") {
+            ctx.log_attr("replicaId", v.clone());
+        }
 
-        let status = sent.status();
-        let mut res_headers = sent.headers().clone();
+        let status = sent.status;
+        let mut res_headers = sent.headers;
         strip_hop_by_hop(&mut res_headers);
         let expected_len = res_headers
             .get(http::header::CONTENT_LENGTH)
@@ -382,7 +389,7 @@ impl Handler for HttpHandler {
             rate_hint: feedback.rate_hint,
         });
 
-        let stream = sent.bytes_stream().map_err(std::io::Error::other);
+        let stream = sent.body;
         let body = if let Some((key, ttl_secs, headers)) = cache_store {
             Body::from_stream(CachingStream {
                 inner: stream,
