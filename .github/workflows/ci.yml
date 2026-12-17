@@ -40,6 +40,7 @@ jobs:
           cargo clippy --locked -p tacive-core --all-targets --no-default-features --features mcp -- -D warnings
           cargo clippy --locked -p tacive-core --all-targets --no-default-features --features sidecar -- -D warnings
           cargo clippy --locked -p tacive --all-targets --no-default-features -- -D warnings
+          cargo clippy --locked -p tacive --all-targets --no-default-features --features cloud -- -D warnings
       - name: Unit & integration tests (workspace)
         run: cargo test --locked --workspace
       - name: Unit tests (tacive --no-default-features)
@@ -107,3 +108,5 @@ jobs:
       - uses: actions/checkout@v5
       - name: Build release container image
         run: docker build -t tacive:ci .
+      - name: Build runner container image
+        run: docker build -f Dockerfile.runner -t tacive-runner:ci .

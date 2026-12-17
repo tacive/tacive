@@ -24,7 +24,7 @@ RUN apt-get update \
 COPY --from=builder /src/target/release/tacive /usr/local/bin/tacive
 
 USER tacive
-ENV TACIVE_CLOUD_URL=wss://runners.tacive.com/v1/connect \
+ENV TACIVE_CLOUD_URL=wss://runners.tacive.cloud/v1/connect \
     TACIVE_CAPABILITIES=postgres,mysql,http,mcp \
     TACIVE_MAX_IN_FLIGHT=64
 

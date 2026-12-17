@@ -147,8 +147,10 @@ mod tests {
 
     use axum::body::{Body, to_bytes};
     use http::{HeaderMap, HeaderValue, Method, StatusCode};
+    #[cfg(feature = "mcp")]
+    use tacive_sdk::PolicyStatement;
     use tacive_sdk::{
-        CallerIdentity, Handler, HttpHooks, OriginRoute, OutboundHttp, PolicyStatement, RequestCtx,
+        CallerIdentity, Handler, HttpHooks, OriginRoute, OutboundHttp, RequestCtx,
         ResponseFeedback, SourcePolicy,
     };
 
@@ -158,7 +160,9 @@ mod tests {
     use crate::capacity::MemoryCapacityCoordinator;
     use crate::config::{SourceConfig, build_source_entry};
     use crate::connectors::ConnectorRegistry;
-    use crate::handlers::{HttpHandler, McpHandler, McpPinMode, McpSourceConfig};
+    use crate::handlers::HttpHandler;
+    #[cfg(feature = "mcp")]
+    use crate::handlers::{McpHandler, McpPinMode, McpSourceConfig};
     use crate::registry::SourceEntry;
     use crate::sidecars::SidecarRegistry;
     use crate::vault::{MemoryVaultStore, SecretSealer, Vault};
@@ -344,6 +348,7 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
+    #[cfg(feature = "mcp")]
     #[tokio::test]
     async fn mcp_handler_delegates_through_custom_transport_with_filtering() {
         let mut cfg = SourceConfig {

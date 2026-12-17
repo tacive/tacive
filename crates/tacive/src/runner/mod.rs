@@ -15,7 +15,7 @@ use tokio::sync::watch;
 
 static RUSTLS_INIT: Once = Once::new();
 
-pub const DEFAULT_RUNNER_WS_URL: &str = "wss://runners.tacive.com/v1/connect";
+pub const DEFAULT_RUNNER_WS_URL: &str = "wss://runners.tacive.cloud/v1/connect";
 
 #[derive(Args, Clone)]
 pub struct RunnerArgs {

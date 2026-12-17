@@ -22,9 +22,11 @@ use tacive_core::{MemoryVaultStore, SecretSealer, Vault, parse_json_strict_no_du
 use tacive_core::{MysqlHandler, MysqlSourceConfig};
 #[cfg(feature = "postgres")]
 use tacive_core::{PostgresHandler, PostgresSourceConfig};
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+use tacive_sdk::Handler;
 use tacive_sdk::{
-    AdmitOptions, CachedResponse, CallerIdentity, ControlCtx, Handler, HandlerError,
-    PolicyDecision, PolicyInput, RateHint, RequestCtx, RuntimeHandle, SlotGuard, SlotReleaser,
+    AdmitOptions, CachedResponse, CallerIdentity, ControlCtx, HandlerError, PolicyDecision,
+    PolicyInput, RateHint, RequestCtx, RuntimeHandle, SlotGuard, SlotReleaser,
 };
 use tokio::sync::{Mutex as TokioMutex, mpsc, watch};
 use uuid::Uuid;
@@ -450,6 +452,7 @@ impl RunnerExecutor {
         }
     }
 
+    #[allow(unused_variables)]
     async fn execute_sql(
         &self,
         head: DispatchHead,
@@ -510,7 +513,9 @@ impl RunnerExecutor {
                             .await
                     }
                     #[allow(unreachable_patterns)]
-                    _ => Err(HandlerError::unsupported("SQL feature not enabled")),
+                    _ => Err::<serde_json::Value, HandlerError>(HandlerError::unsupported(
+                        "SQL feature not enabled",
+                    )),
                 }
             };
             let res = tokio::select! {
@@ -600,7 +605,9 @@ impl RunnerExecutor {
                 #[cfg(feature = "mysql")]
                 CachedSqlHandler::Mysql(my) => my.handle(ctx, http_req).await,
                 #[allow(unreachable_patterns)]
-                _ => Err(HandlerError::unsupported("SQL feature not enabled")),
+                _ => Err::<http::Response<Body>, HandlerError>(HandlerError::unsupported(
+                    "SQL feature not enabled",
+                )),
             }
         };
 
@@ -814,18 +821,22 @@ impl RunnerExecutor {
             }
         };
 
-        pools.insert(
-            source_id.to_owned(),
-            CachedPoolEntry {
-                fingerprint,
-                last_used: Instant::now(),
-                handler: Arc::clone(&built),
-            },
-        );
-        Ok(built)
+        #[allow(unreachable_code)]
+        {
+            pools.insert(
+                source_id.to_owned(),
+                CachedPoolEntry {
+                    fingerprint,
+                    last_used: Instant::now(),
+                    handler: Arc::clone(&built),
+                },
+            );
+            Ok(built)
+        }
     }
 }
 
+#[allow(unused_variables)]
 async fn forward_sql_cancel_on_handler(
     source_id: &str,
     config: &serde_json::Value,
