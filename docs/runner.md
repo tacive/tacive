@@ -1,16 +1,22 @@
-# `tacive runner` — Private VPC & Host Runner
+# `tacive cloud runner` — Private VPC & Host Runner
 
-`tacive runner` connects your private network (VPC databases, internal HTTP APIs, internal MCP servers, or co-located local model servers such as Ollama/vLLM) to `tacive-cloud` using a single outbound TLS connection (`wss://runners.tacive.com/v1/connect`).
+`tacive cloud runner` connects your private network (VPC databases, internal HTTP APIs, internal MCP servers, or co-located local model servers such as Ollama/vLLM) to `tacive-cloud` using a single outbound TLS connection (`wss://runners.tacive.com/v1/connect`).
 
 No inbound firewall ports, public database IPs, or bastion tunnels are required. All caller authentication, group access, Mini-IAM policies, SQL AST inspection, MCP tool pinning, concurrency limits, and audit logs remain enforced in `tacive-cloud`.
 
-## Quick Start (Docker)
+## Quick Start (Docker or CLI)
 
 ```bash
 docker run -d --name tacive-runner \
   --restart unless-stopped \
   -e TACIVE_RUNNER_TOKEN=trn_live_... \
   ghcr.io/tacive/runner
+```
+
+Or run the CLI binary directly:
+
+```bash
+TACIVE_RUNNER_TOKEN=trn_live_... tacive cloud runner
 ```
 
 ## Local Blast-Radius Guardrails

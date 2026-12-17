@@ -16,15 +16,15 @@ name = "tacive"
 path = "src/main.rs"
 
 [features]
-default = ["tui", "runner", "postgres", "mysql", "mcp", "sidecar"]
+default = ["tui", "cloud", "postgres", "mysql", "mcp", "sidecar"]
 tui = ["dep:ratatui", "dep:crossterm", "dep:tokio-tungstenite", "dep:futures-util"]
-runner = ["dep:tokio-tungstenite", "dep:futures-util", "dep:rustls"]
+cloud = ["dep:tokio-tungstenite", "dep:futures-util", "dep:rustls"]
 postgres = ["tacive-core/postgres"]
 mysql = ["tacive-core/mysql"]
 mcp = ["tacive-core/mcp"]
 sidecar = ["tacive-core/sidecar"]
 vendored-tls = ["tacive-core/vendored-tls"]
-full = ["tui", "runner", "tacive-core/full"]
+full = ["tui", "cloud", "tacive-core/full"]
 
 [dependencies]
 anyhow.workspace = true

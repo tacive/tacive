@@ -13,7 +13,7 @@ mod explain;
 mod init;
 mod mcp_cmd;
 mod prompt;
-#[cfg(feature = "runner")]
+#[cfg(feature = "cloud")]
 mod runner;
 mod term;
 #[cfg(feature = "tui")]
@@ -44,7 +44,7 @@ use mcp_cmd::McpPinArgs;
 use mcp_cmd::{McpCommand, run_mcp};
 #[cfg(feature = "tui")]
 use prompt::SelectOption;
-#[cfg(feature = "runner")]
+#[cfg(feature = "cloud")]
 use runner::{RunnerArgs, run_runner};
 #[cfg(feature = "tui")]
 use top::{TopArgs, run_top};
@@ -101,12 +101,11 @@ enum Command {
     /// Live terminal dashboard (disabled in this build; rebuild with --features tui).
     #[cfg(not(feature = "tui"))]
     Top,
-    /// Run a private outbound runner connecting your VPC or host to `tacive-cloud`.
-    #[cfg(feature = "runner")]
-    Runner(RunnerArgs),
-    /// Private outbound runner (disabled in this build; rebuild with `--features runner`).
-    #[cfg(not(feature = "runner"))]
-    Runner,
+    /// Connect and operate resources in `tacive-cloud` (for example `tacive cloud runner`).
+    Cloud {
+        #[command(subcommand)]
+        action: CloudCommand,
+    },
     /// Interactively walk through configuring a new source and save it to tacive.toml.
     Add(AddArgs),
     /// Start an OAuth 2.0 Connect PKCE consent flow for a configured source.
@@ -160,6 +159,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum CloudCommand {
+    /// Run a private outbound runner connecting your VPC or host to `tacive-cloud`.
+    #[cfg(feature = "cloud")]
+    Runner(RunnerArgs),
+    /// Private outbound runner (disabled in this build; rebuild with `--features cloud`).
+    #[cfg(not(feature = "cloud"))]
+    Runner,
 }
 
 #[derive(Subcommand)]
@@ -648,12 +657,14 @@ async fn run_cli(cmd: Command) -> anyhow::Result<()> {
         Command::Top => anyhow::bail!(
             "`tacive top` is not enabled in this build (recompile with `--features tui`)"
         ),
-        #[cfg(feature = "runner")]
-        Command::Runner(args) => run_runner(args).await,
-        #[cfg(not(feature = "runner"))]
-        Command::Runner => anyhow::bail!(
-            "`tacive runner` is not enabled in this build (recompile with `--features runner`)"
-        ),
+        Command::Cloud { action } => match action {
+            #[cfg(feature = "cloud")]
+            CloudCommand::Runner(args) => run_runner(args).await,
+            #[cfg(not(feature = "cloud"))]
+            CloudCommand::Runner => anyhow::bail!(
+                "`tacive cloud runner` is not enabled in this build (recompile with `--features cloud`)"
+            ),
+        },
         Command::Add(args) => run_add(args),
         Command::Connect(args) => run_connect(args).await,
         Command::Explain(args) => {
@@ -1108,5 +1119,32 @@ mod tests {
         let mcp_serve_help = mcp_serve.render_long_help().to_string();
         assert!(mcp_serve_help.contains("mcpServers"));
         assert!(mcp_serve_help.contains("--standalone"));
+    }
+
+    #[test]
+    fn cloud_runner_subcommand_parses_and_top_level_runner_is_rejected() {
+        assert!(Cli::try_parse_from(["tacive", "runner"]).is_err());
+
+        #[cfg(feature = "cloud")]
+        {
+            let cli = Cli::try_parse_from([
+                "tacive",
+                "cloud",
+                "runner",
+                "--token",
+                "trn_live_test",
+                "--read-only",
+            ])
+            .expect("tacive cloud runner should parse");
+            match cli.command {
+                Some(Command::Cloud {
+                    action: CloudCommand::Runner(args),
+                }) => {
+                    assert_eq!(args.token.as_deref(), Some("trn_live_test"));
+                    assert!(args.read_only);
+                }
+                _ => panic!("expected Command::Cloud(CloudCommand::Runner)"),
+            }
+        }
     }
 }

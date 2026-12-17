@@ -11,7 +11,7 @@ RUN cargo build \
     --locked \
     -p tacive \
     --no-default-features \
-    --features runner,postgres,mysql,mcp,vendored-tls \
+    --features cloud,postgres,mysql,mcp,vendored-tls \
     && strip /src/target/release/tacive
 
 FROM debian:bookworm-slim AS runtime
@@ -28,4 +28,4 @@ ENV TACIVE_CLOUD_URL=wss://runners.tacive.com/v1/connect \
     TACIVE_CAPABILITIES=postgres,mysql,http,mcp \
     TACIVE_MAX_IN_FLIGHT=64
 
-ENTRYPOINT ["/usr/local/bin/tacive", "runner"]
+ENTRYPOINT ["/usr/local/bin/tacive", "cloud", "runner"]

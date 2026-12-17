@@ -1,4 +1,4 @@
-//! `tacive runner` — outbound-only private VPC/host runner connecting to `tacive-cloud`.
+//! `tacive cloud runner` — outbound-only private VPC/host runner connecting to `tacive-cloud`.
 
 pub mod client;
 pub mod executor;
