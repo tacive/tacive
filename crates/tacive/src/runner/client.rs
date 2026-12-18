@@ -20,13 +20,15 @@ use tokio::time::Instant;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use super::executor::{RunnerExecutor, StreamItem};
 
 const BACKOFF_MIN_MS: u64 = 200;
 const BACKOFF_MAX_MS: u64 = 15_000;
-const UNAUTHORIZED_BACKOFF_SECS: u64 = 60;
+const THROTTLED_BACKOFF_MIN_SECS: u64 = 60;
+const THROTTLED_BACKOFF_MAX_SECS: u64 = 300;
 const SHUTDOWN_DRAIN_WAIT_SECS: u64 = 20;
 const MAX_CONCURRENT_REQUEST_BODY_BUFFER: usize = 32;
 
@@ -52,11 +54,26 @@ impl fmt::Debug for RunnerClientConfig {
 
 enum ConnExit {
     Shutdown,
-    ServerDrained { handover_spawned: bool },
-    Unauthorized,
+    ServerDrained {
+        handover_spawned: bool,
+    },
+    AuthFatal {
+        status: u16,
+        code: Option<String>,
+        message: String,
+    },
+    Throttled {
+        status: u16,
+        code: Option<String>,
+        message: String,
+        retry_after_secs: Option<u64>,
+    },
     GoingAway,
     ProtocolMismatch(String),
-    Disconnected(String),
+    Disconnected {
+        reason: String,
+        was_connected: bool,
+    },
 }
 
 pub async fn run_tunnel_loop(
@@ -65,6 +82,7 @@ pub async fn run_tunnel_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let mut backoff_ms = BACKOFF_MIN_MS;
+    let mut throttled_backoff_secs: u64 = 0;
     let active_tasks = Arc::new(AtomicU32::new(0));
     let mut connections: JoinSet<ConnExit> = JoinSet::new();
     let (handover_tx, mut handover_rx) = mpsc::channel::<u64>(8);
@@ -113,50 +131,123 @@ pub async fn run_tunnel_loop(
             Some(res) = connections.join_next() => {
                 let outcome = match res {
                     Ok(exit) => exit,
-                    Err(e) => ConnExit::Disconnected(format!("connection task panicked: {e}")),
+                    Err(e) => ConnExit::Disconnected {
+                        reason: format!("connection task panicked: {e}"),
+                        was_connected: false,
+                    },
                 };
 
-                // If another connection is already running (make-before-break), don't spawn an extra one.
-                if !connections.is_empty() {
-                    if matches!(outcome, ConnExit::ServerDrained { .. }) {
-                        backoff_ms = BACKOFF_MIN_MS;
-                    }
-                    continue;
-                }
-
                 match outcome {
-                    ConnExit::Shutdown => {
-                        wait_for_active_zero(&active_tasks, Duration::from_secs(SHUTDOWN_DRAIN_WAIT_SECS)).await;
-                        return Ok(());
-                    }
-                    ConnExit::ServerDrained { handover_spawned } => {
-                        backoff_ms = BACKOFF_MIN_MS;
-                        if !handover_spawned {
-                            sleep_or_shutdown(Duration::from_millis(jittered_ms(300)), &mut shutdown_rx).await;
-                        }
-                    }
-                    ConnExit::GoingAway => {
-                        backoff_ms = BACKOFF_MIN_MS;
-                        let wait = 100 + jittered_ms(400);
-                        sleep_or_shutdown(Duration::from_millis(wait), &mut shutdown_rx).await;
-                    }
-                    ConnExit::Unauthorized => {
+                    ConnExit::AuthFatal {
+                        status,
+                        code,
+                        message,
+                    } => {
+                        let code_suffix = format_code_suffix(code.as_deref());
                         eprintln!(
-                            "[tacive-runner] Authentication rejected (401 Unauthorized). Check or rotate TACIVE_RUNNER_TOKEN; retrying in {UNAUTHORIZED_BACKOFF_SECS}s."
+                            "[tacive-runner] Fatal authentication error ({status}{code_suffix}): {message}. Check or rotate TACIVE_RUNNER_TOKEN and restart the runner."
                         );
-                        backoff_ms = BACKOFF_MIN_MS;
-                        sleep_or_shutdown(Duration::from_secs(UNAUTHORIZED_BACKOFF_SECS), &mut shutdown_rx).await;
+                        connections.abort_all();
+                        wait_for_active_zero(
+                            &active_tasks,
+                            Duration::from_secs(SHUTDOWN_DRAIN_WAIT_SECS),
+                        )
+                        .await;
+                        anyhow::bail!("authentication rejected ({status}{code_suffix}): {message}");
                     }
                     ConnExit::ProtocolMismatch(msg) => {
+                        connections.abort_all();
+                        wait_for_active_zero(
+                            &active_tasks,
+                            Duration::from_secs(SHUTDOWN_DRAIN_WAIT_SECS),
+                        )
+                        .await;
                         anyhow::bail!("runner protocol version incompatible with control plane: {msg}");
                     }
-                    ConnExit::Disconnected(reason) => {
-                        let wait = apply_full_jitter(backoff_ms);
-                        eprintln!(
-                            "[tacive-runner] Tunnel disconnected ({reason}); reconnecting in {wait}ms..."
-                        );
-                        sleep_or_shutdown(Duration::from_millis(wait), &mut shutdown_rx).await;
-                        backoff_ms = (backoff_ms * 2).min(BACKOFF_MAX_MS);
+                    other => {
+                        // If another connection is already running (make-before-break), don't spawn an extra one.
+                        if !connections.is_empty() {
+                            if matches!(other, ConnExit::ServerDrained { .. }) {
+                                backoff_ms = BACKOFF_MIN_MS;
+                                throttled_backoff_secs = 0;
+                            }
+                            continue;
+                        }
+
+                        match other {
+                            ConnExit::Shutdown => {
+                                wait_for_active_zero(
+                                    &active_tasks,
+                                    Duration::from_secs(SHUTDOWN_DRAIN_WAIT_SECS),
+                                )
+                                .await;
+                                return Ok(());
+                            }
+                            ConnExit::ServerDrained { handover_spawned } => {
+                                backoff_ms = BACKOFF_MIN_MS;
+                                throttled_backoff_secs = 0;
+                                if !handover_spawned {
+                                    sleep_or_shutdown(
+                                        Duration::from_millis(jittered_ms(300)),
+                                        &mut shutdown_rx,
+                                    )
+                                    .await;
+                                }
+                            }
+                            ConnExit::GoingAway => {
+                                backoff_ms = BACKOFF_MIN_MS;
+                                throttled_backoff_secs = 0;
+                                let wait = 100 + jittered_ms(400);
+                                sleep_or_shutdown(Duration::from_millis(wait), &mut shutdown_rx)
+                                    .await;
+                            }
+                            ConnExit::Throttled {
+                                status,
+                                code,
+                                message,
+                                retry_after_secs,
+                            } => {
+                                let code_suffix = format_code_suffix(code.as_deref());
+                                let floor = retry_after_secs
+                                    .unwrap_or(THROTTLED_BACKOFF_MIN_SECS)
+                                    .max(THROTTLED_BACKOFF_MIN_SECS);
+                                let base_secs = throttled_backoff_secs
+                                    .max(floor)
+                                    .min(THROTTLED_BACKOFF_MAX_SECS);
+                                let wait_ms = apply_jitter_pct(base_secs.saturating_mul(1000), 15);
+                                let wait_secs = wait_ms.div_ceil(1000);
+                                eprintln!(
+                                    "[tacive-runner] Connection deferred ({status}{code_suffix}: {message}); retrying in {wait_secs}s."
+                                );
+                                backoff_ms = BACKOFF_MIN_MS;
+                                sleep_or_shutdown(
+                                    Duration::from_millis(wait_ms),
+                                    &mut shutdown_rx,
+                                )
+                                .await;
+                                throttled_backoff_secs =
+                                    base_secs.saturating_mul(2).min(THROTTLED_BACKOFF_MAX_SECS);
+                            }
+                            ConnExit::Disconnected {
+                                reason,
+                                was_connected,
+                            } => {
+                                if was_connected {
+                                    backoff_ms = BACKOFF_MIN_MS;
+                                    throttled_backoff_secs = 0;
+                                }
+                                let wait = apply_jitter_pct(backoff_ms, 30);
+                                eprintln!(
+                                    "[tacive-runner] Tunnel disconnected ({reason}); reconnecting in {wait}ms..."
+                                );
+                                sleep_or_shutdown(Duration::from_millis(wait), &mut shutdown_rx)
+                                    .await;
+                                backoff_ms = (backoff_ms * 2).min(BACKOFF_MAX_MS);
+                            }
+                            ConnExit::AuthFatal { .. } | ConnExit::ProtocolMismatch(_) => {
+                                unreachable!()
+                            }
+                        }
                     }
                 }
 
@@ -188,7 +279,12 @@ async fn run_single_connection(
 
     let mut req = match cfg.url.as_str().into_client_request() {
         Ok(r) => r,
-        Err(e) => return ConnExit::Disconnected(format!("invalid URL: {e}")),
+        Err(e) => {
+            return ConnExit::Disconnected {
+                reason: format!("invalid URL: {e}"),
+                was_connected: false,
+            };
+        }
     };
     let bearer = format!("Bearer {}", cfg.token);
     if let Ok(val) = bearer.parse() {
@@ -203,12 +299,12 @@ async fn run_single_connection(
         res = connect_async(req) => match res {
             Ok(pair) => pair,
             Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
-                if resp.status().as_u16() == 401 {
-                    return ConnExit::Unauthorized;
-                }
-                return ConnExit::Disconnected(format!("HTTP {}", resp.status()));
+                return parse_http_rejection(&resp);
             }
-            Err(e) => return ConnExit::Disconnected(e.to_string()),
+            Err(e) => return ConnExit::Disconnected {
+                reason: e.to_string(),
+                was_connected: false,
+            },
         }
     };
 
@@ -224,10 +320,16 @@ async fn run_single_connection(
         max_in_flight: cfg.guardrails.max_in_flight,
     };
     let Ok(hello_bytes) = encode_frame(&hello) else {
-        return ConnExit::Disconnected("failed encoding Hello frame".to_owned());
+        return ConnExit::Disconnected {
+            reason: "failed encoding Hello frame".to_owned(),
+            was_connected: false,
+        };
     };
     if ws_write.send(Message::Binary(hello_bytes)).await.is_err() {
-        return ConnExit::Disconnected("failed sending Hello".to_owned());
+        return ConnExit::Disconnected {
+            reason: "failed sending Hello".to_owned(),
+            was_connected: false,
+        };
     }
 
     let welcome = if *shutdown_rx.borrow() {
@@ -249,15 +351,30 @@ async fn run_single_connection(
                             min_protocol_version,
                             ..
                         }) => (conn_id, heartbeat_secs, latest_version, min_protocol_version),
-                        Ok(_) => return ConnExit::Disconnected("expected Welcome frame".to_owned()),
-                        Err(e) => return ConnExit::Disconnected(format!("invalid Welcome frame: {e}")),
+                        Ok(_) => return ConnExit::Disconnected {
+                            reason: "expected Welcome frame".to_owned(),
+                            was_connected: false,
+                        },
+                        Err(e) => return ConnExit::Disconnected {
+                            reason: format!("invalid Welcome frame: {e}"),
+                            was_connected: false,
+                        },
                     },
-                    Ok(Some(Ok(Message::Close(Some(cf))))) if cf.code == CloseCode::Away => {
-                        return ConnExit::GoingAway;
+                    Ok(Some(Ok(Message::Close(cf)))) => {
+                        return classify_close_frame(cf, false);
                     }
-                    Ok(Some(Err(e))) => return ConnExit::Disconnected(e.to_string()),
-                    Ok(None) | Ok(Some(_)) => return ConnExit::Disconnected("closed before Welcome".to_owned()),
-                    Err(_) => return ConnExit::Disconnected("Welcome handshake timed out".to_owned()),
+                    Ok(Some(Err(e))) => return ConnExit::Disconnected {
+                        reason: e.to_string(),
+                        was_connected: false,
+                    },
+                    Ok(None) | Ok(Some(_)) => return ConnExit::Disconnected {
+                        reason: "closed before Welcome".to_owned(),
+                        was_connected: false,
+                    },
+                    Err(_) => return ConnExit::Disconnected {
+                        reason: "Welcome handshake timed out".to_owned(),
+                        was_connected: false,
+                    },
                 }
             }
         }
@@ -342,7 +459,10 @@ async fn run_single_connection(
             }
             _ = ping_ticker.tick() => {
                 if last_pong.elapsed() > dead_timeout {
-                    break ConnExit::Disconnected("keepalive pong timeout".to_owned());
+                    break ConnExit::Disconnected {
+                        reason: "keepalive pong timeout".to_owned(),
+                        was_connected: true,
+                    };
                 }
                 let _ = out_tx.try_send(Message::Ping(Bytes::from_static(b"hb")));
             }
@@ -400,7 +520,10 @@ async fn run_single_connection(
                                     && out_tx.try_send(Message::Binary(ack_bytes)).is_err()
                                 {
                                     executor.unregister_active(&req_id);
-                                    break ConnExit::Disconnected("writer channel backpressure".to_owned());
+                                    break ConnExit::Disconnected {
+                                        reason: "writer channel backpressure".to_owned(),
+                                        was_connected: true,
+                                    };
                                 }
 
                                 let (body_tx, body_rx) = mpsc::channel(MAX_CONCURRENT_REQUEST_BODY_BUFFER);
@@ -473,14 +596,20 @@ async fn run_single_connection(
                             _ => {}
                         }
                     }
-                    Some(Ok(Message::Close(Some(cf)))) if cf.code == CloseCode::Away => {
-                        break ConnExit::GoingAway;
+                    Some(Ok(Message::Close(cf))) => {
+                        break classify_close_frame(cf, true);
                     }
-                    Some(Ok(Message::Close(_))) | None => {
-                        break ConnExit::Disconnected("remote closed connection".to_owned());
+                    None => {
+                        break ConnExit::Disconnected {
+                            reason: "remote closed connection".to_owned(),
+                            was_connected: true,
+                        };
                     }
                     Some(Err(e)) => {
-                        break ConnExit::Disconnected(e.to_string());
+                        break ConnExit::Disconnected {
+                            reason: e.to_string(),
+                            was_connected: true,
+                        };
                     }
                     Some(Ok(_)) => {}
                 }
@@ -667,8 +796,124 @@ fn jittered_ms(max_ms: u64) -> u64 {
     random_u64() % (max_ms + 1)
 }
 
-fn apply_full_jitter(base_ms: u64) -> u64 {
-    let spread = (base_ms * 30) / 100;
+fn parse_http_rejection(
+    resp: &tokio_tungstenite::tungstenite::http::Response<Option<Vec<u8>>>,
+) -> ConnExit {
+    let status = resp.status().as_u16();
+    let code = resp
+        .headers()
+        .get("x-tacive-error")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| sanitize_message(s, 64))
+        .filter(|s| !s.is_empty());
+    let retry_after_secs = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(1, 3600));
+    let raw_body = resp
+        .body()
+        .as_deref()
+        .map(|b| sanitize_message(&String::from_utf8_lossy(b), 200))
+        .unwrap_or_default();
+    let message = if raw_body.is_empty() {
+        resp.status()
+            .canonical_reason()
+            .unwrap_or("request rejected")
+            .to_owned()
+    } else {
+        raw_body
+    };
+
+    if status == 401 || (status == 403 && code.as_deref() != Some("billing_paused")) {
+        return ConnExit::AuthFatal {
+            status,
+            code,
+            message,
+        };
+    }
+
+    if status == 429
+        || code.as_deref() == Some("billing_paused")
+        || (status == 503 && retry_after_secs.is_some())
+    {
+        return ConnExit::Throttled {
+            status,
+            code,
+            message,
+            retry_after_secs,
+        };
+    }
+
+    ConnExit::Disconnected {
+        reason: format!("HTTP {} ({message})", resp.status()),
+        was_connected: false,
+    }
+}
+
+fn classify_close_frame(cf: Option<CloseFrame>, was_connected: bool) -> ConnExit {
+    let Some(cf) = cf else {
+        return ConnExit::Disconnected {
+            reason: "remote closed connection".to_owned(),
+            was_connected,
+        };
+    };
+
+    let reason = sanitize_message(cf.reason.as_str(), 200);
+    match cf.code {
+        CloseCode::Library(4001) | CloseCode::Library(4003) => ConnExit::AuthFatal {
+            status: u16::from(cf.code),
+            code: Some("revoked".to_owned()),
+            message: if reason.is_empty() {
+                "runner credential revoked".to_owned()
+            } else {
+                reason
+            },
+        },
+        CloseCode::Policy => ConnExit::Throttled {
+            status: u16::from(cf.code),
+            code: Some("policy".to_owned()),
+            message: if reason.is_empty() {
+                "connection rejected by policy".to_owned()
+            } else {
+                reason
+            },
+            retry_after_secs: Some(THROTTLED_BACKOFF_MIN_SECS),
+        },
+        CloseCode::Away => ConnExit::GoingAway,
+        other => ConnExit::Disconnected {
+            reason: if reason.is_empty() {
+                format!("remote closed connection ({other})")
+            } else {
+                format!("remote closed connection ({other}: {reason})")
+            },
+            was_connected,
+        },
+    }
+}
+
+fn format_code_suffix(code: Option<&str>) -> String {
+    match code {
+        Some(c) if !c.is_empty() => format!(" ({c})"),
+        _ => String::new(),
+    }
+}
+
+fn sanitize_message(raw: &str, max_len: usize) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max_len)
+        .collect()
+}
+
+fn apply_jitter_pct(base_ms: u64, pct: u64) -> u64 {
+    let spread = (base_ms * pct) / 100;
     let min = base_ms.saturating_sub(spread);
     let max = base_ms.saturating_add(spread);
     if max <= min {

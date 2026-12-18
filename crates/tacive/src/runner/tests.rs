@@ -563,7 +563,7 @@ async fn runner_handles_server_drain_make_before_break_and_cancel() {
 }
 
 #[tokio::test]
-async fn runner_handles_401_unauthorized_without_panic_and_exits_on_shutdown() {
+async fn runner_exits_fatally_on_401_without_retrying() {
     super::init_rustls_provider();
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_clone = Arc::clone(&hits);
@@ -573,7 +573,12 @@ async fn runner_handles_401_unauthorized_without_panic_and_exits_on_shutdown() {
             let h = Arc::clone(&hits_clone);
             async move {
                 h.fetch_add(1, Ordering::Relaxed);
-                StatusCode::UNAUTHORIZED.into_response()
+                (
+                    StatusCode::UNAUTHORIZED,
+                    [("x-tacive-error", "runner_revoked")],
+                    "Runner has been revoked.",
+                )
+                    .into_response()
             }
         }),
     );
@@ -586,7 +591,7 @@ async fn runner_handles_401_unauthorized_without_panic_and_exits_on_shutdown() {
 
     let guardrails = Arc::new(RunnerGuardrails::default());
     let executor = Arc::new(RunnerExecutor::new(Arc::clone(&guardrails)).unwrap());
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
     let cfg = RunnerClientConfig {
         url: format!("ws://{ws_addr}/v1/connect"),
         token: "trn_live_revoked".to_owned(),
@@ -595,27 +600,160 @@ async fn runner_handles_401_unauthorized_without_panic_and_exits_on_shutdown() {
         guardrails,
     };
 
-    let runner_task = tokio::spawn(async move {
-        run_tunnel_loop(cfg, executor, shutdown_rx).await.unwrap();
+    let err = tokio::time::timeout(
+        Duration::from_secs(3),
+        run_tunnel_loop(cfg, executor, shutdown_rx),
+    )
+    .await
+    .expect("runner exited promptly on fatal 401")
+    .expect_err("expected fatal error on 401");
+    let msg = err.to_string();
+    assert!(msg.contains("runner_revoked"), "unexpected error: {msg}");
+    assert!(
+        msg.contains("Runner has been revoked."),
+        "unexpected error: {msg}"
+    );
+    assert_eq!(hits.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test]
+async fn runner_exits_fatally_on_ws_close_4001_without_reconnecting() {
+    super::init_rustls_provider();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let ws_app = Router::new().route(
+        "/v1/connect",
+        get(move |ws: WebSocketUpgrade| {
+            let h = Arc::clone(&hits_clone);
+            async move {
+                h.fetch_add(1, Ordering::Relaxed);
+                ws.on_upgrade(|mut socket: WebSocket| async move {
+                    let _hello = socket.recv().await;
+                    socket
+                        .send(AxumWsMessage::Binary(
+                            encode_frame(&TunnelFrame::Welcome {
+                                conn_id: "c-revoke".to_owned(),
+                                heartbeat_secs: 15,
+                                max_chunk_bytes: MAX_CHUNK_BYTES,
+                                latest_version: env!("CARGO_PKG_VERSION").to_owned(),
+                                min_protocol_version: PROTOCOL_VERSION,
+                            })
+                            .unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+                    let _ = socket
+                        .send(AxumWsMessage::Close(Some(axum::extract::ws::CloseFrame {
+                            code: 4001,
+                            reason: "runner credential revoked".into(),
+                        })))
+                        .await;
+                })
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, ws_app).await.unwrap();
     });
 
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while hits.load(Ordering::Acquire) == 0 {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-    })
+    let guardrails = Arc::new(RunnerGuardrails::default());
+    let executor = Arc::new(RunnerExecutor::new(Arc::clone(&guardrails)).unwrap());
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let cfg = RunnerClientConfig {
+        url: format!("ws://{ws_addr}/v1/connect"),
+        token: "trn_live_revoked".to_owned(),
+        replica_id: "rep-4001".to_owned(),
+        runner_version: env!("CARGO_PKG_VERSION").to_owned(),
+        guardrails,
+    };
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(3),
+        run_tunnel_loop(cfg, executor, shutdown_rx),
+    )
     .await
-    .expect("handshake attempted");
-
-    // Verify 401 causes slow backoff (still only 1 attempt after 250ms).
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    .expect("runner exited promptly on close 4001")
+    .expect_err("expected fatal error on close 4001");
+    assert!(
+        err.to_string().contains("runner credential revoked"),
+        "unexpected error: {err}"
+    );
     assert_eq!(hits.load(Ordering::Acquire), 1);
+}
 
-    let _ = shutdown_tx.send(true);
-    tokio::time::timeout(Duration::from_secs(3), runner_task)
+#[tokio::test]
+async fn runner_honors_429_and_503_billing_paused_retry_after_without_spamming() {
+    super::init_rustls_provider();
+    for (status, code, body) in [
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            "replica_limit_reached",
+            "Connected private runner replica limit reached for your plan.",
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "billing_paused",
+            "Organization billing is currently paused.",
+        ),
+    ] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let ws_app = Router::new().route(
+            "/v1/connect",
+            get(move || {
+                let h = Arc::clone(&hits_clone);
+                async move {
+                    h.fetch_add(1, Ordering::Relaxed);
+                    (
+                        status,
+                        [("retry-after", "60"), ("x-tacive-error", code)],
+                        body,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, ws_app).await.unwrap();
+        });
+
+        let guardrails = Arc::new(RunnerGuardrails::default());
+        let executor = Arc::new(RunnerExecutor::new(Arc::clone(&guardrails)).unwrap());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let cfg = RunnerClientConfig {
+            url: format!("ws://{ws_addr}/v1/connect"),
+            token: "trn_live_valid".to_owned(),
+            replica_id: "rep-defer".to_owned(),
+            runner_version: env!("CARGO_PKG_VERSION").to_owned(),
+            guardrails,
+        };
+
+        let runner_task =
+            tokio::spawn(async move { run_tunnel_loop(cfg, executor, shutdown_rx).await.unwrap() });
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while hits.load(Ordering::Acquire) == 0 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
         .await
-        .expect("runner exited promptly during 401 backoff")
-        .unwrap();
+        .expect("handshake attempted");
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(3), runner_task)
+            .await
+            .expect("runner exited promptly during throttled backoff")
+            .unwrap();
+    }
 }
 
 async fn dispatch_with_body(socket: &mut WebSocket, head: DispatchHead, body: Bytes) {
