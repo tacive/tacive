@@ -51,7 +51,7 @@ pub struct PostgresSourceConfig {
     #[serde(default = "default_pg_port")]
     pub port: u16,
     pub database: String,
-    #[serde(default)]
+    #[serde(default, alias = "user")]
     pub username: Option<String>,
     #[serde(default)]
     pub ssl_mode: PgSslMode,
