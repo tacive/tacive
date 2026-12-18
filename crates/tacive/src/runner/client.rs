@@ -519,6 +519,12 @@ async fn run_single_connection(
                                     || draining_deadline.is_some()
                                     || conn_active.load(Ordering::Acquire) >= cfg.guardrails.max_in_flight
                                 {
+                                    let reject_handler = sanitize_message(head.handler.trim(), 16);
+                                    let reject_op = safe_log_op(&reject_handler, &head);
+                                    let reject_target = safe_log_target(&reject_handler, &head);
+                                    eprintln!(
+                                        "[tacive-runner] req={req_id} handler={reject_handler} op={reject_op} target={reject_target} status=503 error=runner_overloaded (runner replica is busy or draining)"
+                                    );
                                     if let Ok(err_bytes) = encode_frame(&TunnelFrame::RunnerError {
                                         req_id,
                                         status: 503,
@@ -571,6 +577,9 @@ async fn run_single_connection(
                                     match tx.try_send(payload) {
                                         Ok(()) => {}
                                         Err(mpsc::error::TrySendError::Full(_)) => {
+                                            eprintln!(
+                                                "[tacive-runner] req={req_id} status=413 error=payload_too_large (request body exceeded runner buffer limit)"
+                                            );
                                             if let Ok(err_bytes) = encode_frame(&TunnelFrame::RunnerError {
                                                 req_id: req_id.clone(),
                                                 status: 413,
@@ -723,12 +732,18 @@ async fn run_dispatched_request(
     cancel_rx: watch::Receiver<bool>,
 ) {
     let req_id = head.req_id.clone();
+    let handler = sanitize_message(head.handler.trim(), 16);
+    let op = safe_log_op(&handler, &head);
+    let target = safe_log_target(&handler, &head);
+    let started = Instant::now();
     let (item_tx, mut item_rx) = mpsc::channel::<StreamItem>(16);
     tokio::spawn(async move {
         executor.execute(head, body_rx, item_tx, cancel_rx).await;
     });
 
     let mut next_seq: u32 = 0;
+    let mut response_status: Option<u16> = None;
+    let mut bytes_sent: usize = 0;
     while let Some(item) = item_rx.recv().await {
         match item {
             StreamItem::ResponseHead {
@@ -737,6 +752,7 @@ async fn run_dispatched_request(
                 rate_hint,
                 log_attrs,
             } => {
+                response_status = Some(status);
                 if let Ok(bytes) = encode_frame(&TunnelFrame::ResponseHead {
                     req_id: req_id.clone(),
                     status,
@@ -745,13 +761,22 @@ async fn run_dispatched_request(
                     log_attrs,
                 }) && ws_out.send(Message::Binary(bytes)).await.is_err()
                 {
+                    eprintln!(
+                        "[tacive-runner] req={req_id} handler={handler} op={op} target={target} status={status} ws_send_failed ms={}",
+                        started.elapsed().as_millis()
+                    );
                     return;
                 }
             }
             StreamItem::Chunk(payload) => {
                 if !ack_win.wait_for_credit(next_seq).await {
+                    eprintln!(
+                        "[tacive-runner] req={req_id} handler={handler} op={op} target={target} cancelled ms={}",
+                        started.elapsed().as_millis()
+                    );
                     return;
                 }
+                bytes_sent = bytes_sent.saturating_add(payload.len());
                 let seq = next_seq;
                 next_seq = next_seq.saturating_add(1);
                 if let Ok(bytes) = encode_frame(&TunnelFrame::BodyChunk {
@@ -761,6 +786,11 @@ async fn run_dispatched_request(
                     payload,
                 }) && ws_out.send(Message::Binary(bytes)).await.is_err()
                 {
+                    eprintln!(
+                        "[tacive-runner] req={req_id} handler={handler} op={op} target={target} status={} bytes={bytes_sent} ws_send_failed ms={}",
+                        response_status.unwrap_or(0),
+                        started.elapsed().as_millis()
+                    );
                     return;
                 }
             }
@@ -774,6 +804,11 @@ async fn run_dispatched_request(
                 }) {
                     let _ = ws_out.send(Message::Binary(bytes)).await;
                 }
+                eprintln!(
+                    "[tacive-runner] req={req_id} handler={handler} op={op} target={target} status={} bytes={bytes_sent} ms={}",
+                    response_status.unwrap_or(200),
+                    started.elapsed().as_millis()
+                );
                 return;
             }
             StreamItem::Error {
@@ -782,6 +817,12 @@ async fn run_dispatched_request(
                 message,
                 retryable,
             } => {
+                let safe_code = sanitize_message(&code, 48);
+                let safe_msg = sanitize_message(&message, 200);
+                eprintln!(
+                    "[tacive-runner] req={req_id} handler={handler} op={op} target={target} status={status} error={safe_code} ms={} ({safe_msg})",
+                    started.elapsed().as_millis()
+                );
                 if let Ok(bytes) = encode_frame(&TunnelFrame::RunnerError {
                     req_id: req_id.clone(),
                     status,
@@ -795,6 +836,10 @@ async fn run_dispatched_request(
             }
         }
     }
+    eprintln!(
+        "[tacive-runner] req={req_id} handler={handler} op={op} target={target} cancelled ms={}",
+        started.elapsed().as_millis()
+    );
 }
 
 async fn wait_for_active_zero(active: &AtomicU32, max_wait: Duration) {
@@ -952,4 +997,104 @@ fn apply_jitter_pct(base_ms: u64, pct: u64) -> u64 {
         return min;
     }
     min + (random_u64() % (max - min + 1))
+}
+
+fn safe_log_op(handler: &str, head: &tacive_core::runner::DispatchHead) -> String {
+    if matches!(handler, "postgres" | "mysql") {
+        let raw = head.path.as_deref().unwrap_or("/query");
+        let path_only = raw.split('?').next().unwrap_or("/query");
+        let cleaned = sanitize_message(path_only, 32);
+        if cleaned.is_empty() {
+            "/query".to_owned()
+        } else {
+            cleaned
+        }
+    } else {
+        head.method
+            .as_deref()
+            .map(|m| sanitize_message(m, 16))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "GET".to_owned())
+    }
+}
+
+fn safe_log_target(handler: &str, head: &tacive_core::runner::DispatchHead) -> String {
+    if matches!(handler, "postgres" | "mysql")
+        && let Some(host) = head
+            .config
+            .get("host")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let raw = match head.config.get("port").and_then(|v| v.as_u64()) {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        };
+        let cleaned = sanitize_message(&raw, 128);
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+
+    if let Ok(parsed) = url::Url::parse(head.origin.trim())
+        && let Some(host) = parsed.host_str()
+    {
+        let raw = match parsed.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        };
+        let cleaned = sanitize_message(&raw, 128);
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+
+    "-".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_head(
+        handler: &str,
+        origin: &str,
+        config: serde_json::Value,
+    ) -> tacive_core::runner::DispatchHead {
+        tacive_core::runner::DispatchHead {
+            req_id: "req-log-1".to_owned(),
+            source_id: "src-1".to_owned(),
+            handler: handler.to_owned(),
+            origin: origin.to_owned(),
+            config,
+            secrets_or_refs: None,
+            timeout_ms: 5_000,
+            max_rows: None,
+            max_body_bytes: 64 * 1024,
+            read_only: false,
+            method: Some("POST".to_owned()),
+            path: Some("/v1/chat?secret=topsecret".to_owned()),
+            headers: Vec::new(),
+            query_id: None,
+        }
+    }
+
+    #[test]
+    fn safe_log_target_extracts_host_port_without_secrets_or_paths() {
+        let http_head = test_head(
+            "http",
+            "https://user:supersecret@api.internal:8443/private/path?api_key=leak",
+            serde_json::json!({}),
+        );
+        assert_eq!(safe_log_target("http", &http_head), "api.internal:8443");
+        assert_eq!(safe_log_op("http", &http_head), "POST");
+
+        let pg_head = test_head(
+            "postgres",
+            "",
+            serde_json::json!({ "host": "rds.internal", "port": 5432, "password": "env:PG_PASS" }),
+        );
+        assert_eq!(safe_log_target("postgres", &pg_head), "rds.internal:5432");
+    }
 }

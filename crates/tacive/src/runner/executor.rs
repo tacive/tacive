@@ -383,11 +383,11 @@ impl RunnerExecutor {
                 match res {
                     Ok(Ok(r)) => r,
                     Ok(Err(err)) => {
-                        let sanitized = err.without_url();
+                        let detail = describe_reqwest_error(err);
                         let _ = out_tx.send(StreamItem::Error {
                             status: 502,
                             code: "upstream_unreachable".to_owned(),
-                            message: format!("origin request failed: {sanitized}"),
+                            message: format!("origin request failed: {detail}"),
                             retryable: true,
                         }).await;
                         return;
@@ -454,11 +454,11 @@ impl RunnerExecutor {
                             return;
                         }
                         Ok(Err(err)) => {
-                            let sanitized = err.without_url();
+                            let detail = describe_reqwest_error(err);
                             let _ = out_tx.send(StreamItem::Error {
                                 status: 502,
                                 code: "bad_upstream_response".to_owned(),
-                                message: format!("upstream stream error: {sanitized}"),
+                                message: format!("upstream stream error: {detail}"),
                                 retryable: false,
                             }).await;
                             return;
@@ -1322,6 +1322,37 @@ fn extract_rate_hint(status: StatusCode, headers: &HeaderMap) -> Option<RateHint
     }
 }
 
+fn describe_reqwest_error(err: reqwest::Error) -> String {
+    let sanitized = err.without_url();
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(&sanitized);
+    for _ in 0..6 {
+        let Some(e) = cur else {
+            break;
+        };
+        let msg: String = e
+            .to_string()
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !msg.is_empty() && parts.last().is_none_or(|prev| prev != &msg) {
+            parts.push(msg);
+        }
+        cur = e.source();
+    }
+    let combined = parts.join(": ");
+    if combined.chars().count() > 240 {
+        let mut truncated: String = combined.chars().take(237).collect();
+        truncated.push_str("...");
+        truncated
+    } else {
+        combined
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1355,5 +1386,35 @@ mod tests {
 
         executor.cancel_request("req-q-1", None).await;
         assert!(*cancel_rx.borrow());
+    }
+
+    #[tokio::test]
+    async fn describe_reqwest_error_surfaces_root_cause_without_leaking_url() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let err = client
+            .get(format!(
+                "http://secretuser:secretpass@127.0.0.1:{port}/private-path?token=supersecret"
+            ))
+            .send()
+            .await
+            .unwrap_err();
+
+        let msg = describe_reqwest_error(err);
+        assert!(msg.contains(": "), "expected full cause chain, got: {msg}");
+        assert!(
+            msg.to_ascii_lowercase().contains("refused"),
+            "expected underlying connection refused cause, got: {msg}"
+        );
+        assert!(!msg.contains("secretuser"));
+        assert!(!msg.contains("secretpass"));
+        assert!(!msg.contains("private-path"));
+        assert!(!msg.contains("supersecret"));
     }
 }
