@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::State;
 use axum::extract::ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{any, get};
@@ -77,6 +77,11 @@ async fn spawn_http_stub() -> (String, Arc<AtomicUsize>) {
                 });
                 axum::body::Body::from_stream(stream)
             }),
+        )
+        .route(
+            "/echo-len",
+            any(|body: Bytes| async move { body.len().to_string() })
+                .layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -753,6 +758,176 @@ async fn runner_honors_429_and_503_billing_paused_retry_after_without_spamming()
             .await
             .expect("runner exited promptly during throttled backoff")
             .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn runner_handles_3mb_request_body_and_returns_413_when_body_exceeds_limit() {
+    super::init_rustls_provider();
+    let (http_origin, _) = spawn_http_stub().await;
+    let parsed_http = reqwest::Url::parse(&http_origin).unwrap();
+    let allow_target = format!(
+        "{}:{}",
+        parsed_http.host_str().unwrap(),
+        parsed_http.port().unwrap()
+    );
+
+    let guardrails = Arc::new(RunnerGuardrails {
+        allow_hosts: vec![HostPattern::parse(&allow_target).unwrap()],
+        read_only: false,
+        ..Default::default()
+    });
+    let executor = Arc::new(RunnerExecutor::new(Arc::clone(&guardrails)).unwrap());
+    let test_done = Arc::new(Notify::new());
+    let done_signal = Arc::clone(&test_done);
+    let origin_for_ws = http_origin.clone();
+
+    let ws_app = Router::new().route(
+        "/v1/connect",
+        get(move |ws: WebSocketUpgrade| {
+            let origin = origin_for_ws.clone();
+            let done = Arc::clone(&done_signal);
+            async move {
+                ws.on_upgrade(move |mut socket: WebSocket| async move {
+                    let _hello = socket.recv().await.unwrap().unwrap();
+                    socket
+                        .send(AxumWsMessage::Binary(
+                            encode_frame(&TunnelFrame::Welcome {
+                                conn_id: "c-big-req".to_owned(),
+                                heartbeat_secs: 15,
+                                max_chunk_bytes: MAX_CHUNK_BYTES,
+                                latest_version: env!("CARGO_PKG_VERSION").to_owned(),
+                                min_protocol_version: PROTOCOL_VERSION,
+                            })
+                            .unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+
+                    // 1. Dispatch 3 MiB POST body (> previous 2 MiB buffer ceiling).
+                    let payload_3mb = Bytes::from(vec![b'x'; 3 * 1024 * 1024]);
+                    dispatch_chunked_body(
+                        &mut socket,
+                        DispatchHead {
+                            req_id: "req-3mb".to_owned(),
+                            source_id: "api".to_owned(),
+                            handler: "http".to_owned(),
+                            origin: origin.clone(),
+                            config: serde_json::json!({}),
+                            secrets_or_refs: None,
+                            timeout_ms: 10_000,
+                            max_rows: None,
+                            max_body_bytes: 4 * 1024 * 1024,
+                            read_only: false,
+                            method: Some("POST".to_owned()),
+                            path: Some("/echo-len".to_owned()),
+                            headers: Vec::new(),
+                            query_id: None,
+                        },
+                        payload_3mb,
+                    )
+                    .await;
+                    let frames_3mb = collect_until_end_sending_acks(&mut socket, "req-3mb").await;
+                    let mut out_3mb = Vec::new();
+                    for f in frames_3mb {
+                        if let TunnelFrame::BodyChunk { payload, .. } = f {
+                            out_3mb.extend_from_slice(&payload);
+                        } else if let TunnelFrame::RunnerError { code, message, .. } = f {
+                            panic!("unexpected RunnerError for 3 MiB body: {code}: {message}");
+                        }
+                    }
+                    assert_eq!(out_3mb, b"3145728");
+
+                    // 2. Dispatch 200 KiB body with max_body_bytes=128 KiB -> immediate 413 payload_too_large.
+                    let payload_200k = Bytes::from(vec![b'y'; 200 * 1024]);
+                    dispatch_chunked_body(
+                        &mut socket,
+                        DispatchHead {
+                            req_id: "req-too-big".to_owned(),
+                            source_id: "api".to_owned(),
+                            handler: "http".to_owned(),
+                            origin,
+                            config: serde_json::json!({}),
+                            secrets_or_refs: None,
+                            timeout_ms: 10_000,
+                            max_rows: None,
+                            max_body_bytes: 128 * 1024,
+                            read_only: false,
+                            method: Some("POST".to_owned()),
+                            path: Some("/echo-len".to_owned()),
+                            headers: Vec::new(),
+                            query_id: None,
+                        },
+                        payload_200k,
+                    )
+                    .await;
+                    let frames_413 = collect_until_end(&mut socket, "req-too-big").await;
+                    assert!(frames_413.iter().any(|f| matches!(
+                        f,
+                        TunnelFrame::RunnerError {
+                            status: 413,
+                            code,
+                            ..
+                        } if code == "payload_too_large"
+                    )));
+
+                    done.notify_one();
+                })
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, ws_app).await.unwrap();
+    });
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let cfg = RunnerClientConfig {
+        url: format!("ws://{ws_addr}/v1/connect"),
+        token: "trn_live_big_body".to_owned(),
+        replica_id: "rep-big-body".to_owned(),
+        runner_version: env!("CARGO_PKG_VERSION").to_owned(),
+        guardrails,
+    };
+
+    let runner_task =
+        tokio::spawn(async move { run_tunnel_loop(cfg, executor, shutdown_rx).await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(10), test_done.notified())
+        .await
+        .expect("large body tests completed");
+    let _ = shutdown_tx.send(true);
+    runner_task.await.unwrap();
+}
+
+async fn dispatch_chunked_body(socket: &mut WebSocket, head: DispatchHead, body: Bytes) {
+    let req_id = head.req_id.clone();
+    socket
+        .send(AxumWsMessage::Binary(
+            encode_frame(&TunnelFrame::DispatchHead(Box::new(head))).unwrap(),
+        ))
+        .await
+        .unwrap();
+    let mut seq = 0u32;
+    let mut offset = 0usize;
+    while offset < body.len() {
+        let end = (offset + MAX_CHUNK_BYTES).min(body.len());
+        let end_stream = end >= body.len();
+        socket
+            .send(AxumWsMessage::Binary(
+                encode_frame(&TunnelFrame::BodyChunk {
+                    req_id: req_id.clone(),
+                    seq,
+                    end_stream,
+                    payload: body.slice(offset..end),
+                })
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        offset = end;
+        seq = seq.saturating_add(1);
     }
 }
 

@@ -74,6 +74,7 @@ struct ActiveRequestControl {
     handler_name: String,
     source_id: String,
     config: serde_json::Value,
+    query_id: Option<String>,
     sql_handler: Option<Arc<CachedSqlHandler>>,
 }
 
@@ -138,6 +139,7 @@ impl RunnerExecutor {
                     handler_name: head.handler.trim().to_ascii_lowercase(),
                     source_id: head.source_id.clone(),
                     config: head.config.clone(),
+                    query_id: head.query_id.clone(),
                     sql_handler: None,
                 },
             );
@@ -158,7 +160,7 @@ impl RunnerExecutor {
         };
         let _ = ctrl.cancel_tx.send(true);
 
-        if let Some(qid) = query_id
+        if let Some(qid) = query_id.or(ctrl.query_id.as_deref())
             && matches!(ctrl.handler_name.as_str(), "postgres" | "mysql")
             && let Some(sql_handler) = ctrl.sql_handler
         {
@@ -1317,5 +1319,41 @@ fn extract_rate_hint(status: StatusCode, headers: &HeaderMap) -> Option<RateHint
         })
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn register_active_retains_query_id_and_cancels_on_none() {
+        let executor = RunnerExecutor::new(Arc::new(RunnerGuardrails::default())).unwrap();
+        let head = DispatchHead {
+            req_id: "req-q-1".to_owned(),
+            source_id: "pg-src".to_owned(),
+            handler: "postgres".to_owned(),
+            origin: String::new(),
+            config: serde_json::json!({}),
+            secrets_or_refs: None,
+            timeout_ms: 5_000,
+            max_rows: Some(10),
+            max_body_bytes: 64 * 1024,
+            read_only: true,
+            method: Some("POST".to_owned()),
+            path: Some("/query".to_owned()),
+            headers: Vec::new(),
+            query_id: Some("q-retained-123".to_owned()),
+        };
+
+        let cancel_rx = executor.register_active(&head);
+        {
+            let map = executor.active.lock().unwrap();
+            let entry = map.get("req-q-1").expect("active entry registered");
+            assert_eq!(entry.query_id.as_deref(), Some("q-retained-123"));
+        }
+
+        executor.cancel_request("req-q-1", None).await;
+        assert!(*cancel_rx.borrow());
     }
 }

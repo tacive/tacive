@@ -30,7 +30,7 @@ const BACKOFF_MAX_MS: u64 = 15_000;
 const THROTTLED_BACKOFF_MIN_SECS: u64 = 60;
 const THROTTLED_BACKOFF_MAX_SECS: u64 = 300;
 const SHUTDOWN_DRAIN_WAIT_SECS: u64 = 20;
-const MAX_CONCURRENT_REQUEST_BODY_BUFFER: usize = 32;
+const MAX_CONCURRENT_REQUEST_BODY_BUFFER: usize = 260;
 
 #[derive(Clone)]
 pub struct RunnerClientConfig {
@@ -464,7 +464,15 @@ async fn run_single_connection(
                         was_connected: true,
                     };
                 }
-                let _ = out_tx.try_send(Message::Ping(Bytes::from_static(b"hb")));
+                if matches!(
+                    out_tx.try_send(Message::Ping(Bytes::from_static(b"hb"))),
+                    Err(mpsc::error::TrySendError::Closed(_))
+                ) {
+                    break ConnExit::Disconnected {
+                        reason: "writer task closed".to_owned(),
+                        was_connected: true,
+                    };
+                }
             }
             incoming = ws_read.next() => {
                 match incoming {
@@ -473,7 +481,15 @@ async fn run_single_connection(
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         last_pong = Instant::now();
-                        let _ = out_tx.try_send(Message::Pong(payload));
+                        if matches!(
+                            out_tx.try_send(Message::Pong(payload)),
+                            Err(mpsc::error::TrySendError::Closed(_))
+                        ) {
+                            break ConnExit::Disconnected {
+                                reason: "writer task closed".to_owned(),
+                                was_connected: true,
+                            };
+                        }
                     }
                     Some(Ok(Message::Binary(bytes))) => {
                         last_pong = Instant::now();
@@ -552,16 +568,32 @@ async fn run_single_connection(
                                     && let Some(tx) = req_bodies.get(&req_id)
                                 {
                                     // Avoid HoL-blocking the WS reader loop on one stalled request.
-                                    if tx.try_send(payload).is_err() {
-                                        req_bodies.remove(&req_id);
-                                        if let Some(win) = ack_states.remove(&req_id) {
-                                            win.close();
+                                    match tx.try_send(payload) {
+                                        Ok(()) => {}
+                                        Err(mpsc::error::TrySendError::Full(_)) => {
+                                            if let Ok(err_bytes) = encode_frame(&TunnelFrame::RunnerError {
+                                                req_id: req_id.clone(),
+                                                status: 413,
+                                                code: "payload_too_large".to_owned(),
+                                                message: "request body exceeded runner buffer limit".to_owned(),
+                                                retryable: false,
+                                            }) {
+                                                let _ = out_tx.try_send(Message::Binary(err_bytes));
+                                            }
+                                            req_bodies.remove(&req_id);
+                                            if let Some(win) = ack_states.remove(&req_id) {
+                                                win.close();
+                                            }
+                                            let exec = Arc::clone(&executor);
+                                            tokio::spawn(async move {
+                                                exec.cancel_request(&req_id, None).await;
+                                            });
+                                            continue;
                                         }
-                                        let exec = Arc::clone(&executor);
-                                        tokio::spawn(async move {
-                                            exec.cancel_request(&req_id, None).await;
-                                        });
-                                        continue;
+                                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                                            req_bodies.remove(&req_id);
+                                            continue;
+                                        }
                                     }
                                 }
                                 if end_stream {
