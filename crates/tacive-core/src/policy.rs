@@ -1883,8 +1883,8 @@ fn statement_matches(
     }
 
     stmt.when.iter().all(|(key, cond)| {
-        if let Some(prefix) = deferred_attr_prefix
-            && key.starts_with(prefix)
+        if let Some(prefixes) = deferred_attr_prefix
+            && prefixes.split(',').any(|prefix| key.starts_with(prefix))
         {
             // During discovery (e.g. MCP tools/list), unknown runtime argument
             // conditions do not trigger conditional Deny rules prematurely, while

@@ -151,6 +151,8 @@ impl SidecarHandler {
                 pin_mode: mcp_opts.pin_mode.unwrap_or_default(),
                 pinned_tools: mcp_opts.pinned_tools.unwrap_or_default(),
                 allowed_tools: mcp_opts.allowed_tools,
+                allowed_events: None,
+                allow_event_webhooks: true,
                 tool_list_cache_ttl_secs: mcp_opts.tool_list_cache_ttl_secs.unwrap_or(60),
                 auth_header: mcp_opts.auth_header,
                 auth_prefix: mcp_opts.auth_prefix,
