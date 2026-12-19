@@ -1,4 +1,4 @@
-//! `tacive cloud runner` — outbound-only private VPC/host runner connecting to `tacive-cloud`.
+//! `tacive cloud tunnel` — outbound-only private VPC/host tunnel connecting to `tacive-cloud`.
 
 pub mod client;
 pub mod executor;
@@ -10,16 +10,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Once};
 
 use clap::Args;
-use tacive_core::runner::{HostPattern, IpNet, RunnerGuardrails};
+use tacive_core::tunnel::{HostPattern, IpNet, TunnelGuardrails};
 use tokio::sync::watch;
 
 static RUSTLS_INIT: Once = Once::new();
 
-pub const DEFAULT_RUNNER_WS_URL: &str = "wss://runners.tacive.cloud/v1/connect";
+pub const DEFAULT_TUNNEL_WS_URL: &str = "wss://tunnels.tacive.cloud/v1/connect";
 
 #[derive(Args, Clone)]
-pub struct RunnerArgs {
-    /// Runner authentication token (`trn_live_...`, or `TACIVE_RUNNER_TOKEN`).
+pub struct TunnelArgs {
+    /// Tunnel authentication token (`ttn_live_...`, or `TACIVE_TUNNEL_TOKEN`).
     #[arg(long)]
     pub token: Option<String>,
 
@@ -51,7 +51,7 @@ pub struct RunnerArgs {
     #[arg(long)]
     pub ca_cert_file: Option<PathBuf>,
 
-    /// Comma-separated enabled runner capabilities (or `TACIVE_CAPABILITIES`, default `postgres,mysql,http,mcp`).
+    /// Comma-separated enabled tunnel capabilities (or `TACIVE_CAPABILITIES`, default `postgres,mysql,http,mcp`).
     #[arg(long, value_delimiter = ',')]
     pub capabilities: Vec<String>,
 
@@ -60,11 +60,11 @@ pub struct RunnerArgs {
     pub max_in_flight: Option<u32>,
 }
 
-impl RunnerArgs {
+impl TunnelArgs {
     fn resolved_token(&self) -> Option<String> {
         self.token
             .clone()
-            .or_else(|| std::env::var("TACIVE_RUNNER_TOKEN").ok())
+            .or_else(|| std::env::var("TACIVE_TUNNEL_TOKEN").ok())
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
     }
@@ -75,7 +75,7 @@ impl RunnerArgs {
             .or_else(|| std::env::var("TACIVE_CLOUD_URL").ok())
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_RUNNER_WS_URL.to_owned())
+            .unwrap_or_else(|| DEFAULT_TUNNEL_WS_URL.to_owned())
     }
 
     fn resolved_replica_id(&self) -> String {
@@ -174,9 +174,9 @@ fn env_bool(name: &str) -> bool {
     })
 }
 
-impl fmt::Debug for RunnerArgs {
+impl fmt::Debug for TunnelArgs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RunnerArgs")
+        f.debug_struct("TunnelArgs")
             .field("token", &"[REDACTED]")
             .field("url", &self.resolved_url())
             .field("replica_id", &self.replica_id)
@@ -198,7 +198,7 @@ pub fn init_rustls_provider() {
     });
 }
 
-pub fn build_guardrails(args: &RunnerArgs) -> anyhow::Result<RunnerGuardrails> {
+pub fn build_guardrails(args: &TunnelArgs) -> anyhow::Result<TunnelGuardrails> {
     let mut allow_hosts = Vec::new();
     for raw in args.resolved_allow_hosts() {
         let trimmed = raw.trim();
@@ -218,15 +218,15 @@ pub fn build_guardrails(args: &RunnerArgs) -> anyhow::Result<RunnerGuardrails> {
     let capabilities = args.resolved_capabilities();
     anyhow::ensure!(
         !capabilities.is_empty(),
-        "at least one runner capability must be enabled"
+        "at least one tunnel capability must be enabled"
     );
 
     let ca_cert_file = args.resolved_ca_cert_file();
     if let Some(ca_path) = &ca_cert_file {
-        let _ = tacive_core::runner::load_ca_certificates(ca_path).map_err(anyhow::Error::msg)?;
+        let _ = tacive_core::tunnel::load_ca_certificates(ca_path).map_err(anyhow::Error::msg)?;
     }
 
-    Ok(RunnerGuardrails {
+    Ok(TunnelGuardrails {
         allow_hosts,
         allow_cidrs,
         allow_loopback: args.resolved_allow_loopback(),
@@ -240,7 +240,7 @@ pub fn build_guardrails(args: &RunnerArgs) -> anyhow::Result<RunnerGuardrails> {
 pub fn default_replica_id() -> String {
     let host = std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| "runner".to_owned());
+        .unwrap_or_else(|_| "tunnel".to_owned());
     let clean_host: String = host
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
@@ -248,31 +248,31 @@ pub fn default_replica_id() -> String {
         .collect();
     let suffix = &uuid::Uuid::new_v4().simple().to_string()[..6];
     let prefix = if clean_host.is_empty() {
-        "runner"
+        "tunnel"
     } else {
         clean_host.as_str()
     };
     format!("{prefix}-{suffix}")
 }
 
-pub async fn run_runner(args: RunnerArgs) -> anyhow::Result<()> {
+pub async fn run_tunnel(args: TunnelArgs) -> anyhow::Result<()> {
     init_rustls_provider();
 
     let token = args.resolved_token().ok_or_else(|| {
-        anyhow::anyhow!("runner token required: pass `--token` or set `TACIVE_RUNNER_TOKEN`")
+        anyhow::anyhow!("tunnel token required: pass `--token` or set `TACIVE_TUNNEL_TOKEN`")
     })?;
     let raw_url = args.resolved_url();
     let parsed_url = url::Url::parse(&raw_url)
-        .map_err(|e| anyhow::anyhow!("invalid runner URL `{raw_url}`: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("invalid tunnel URL `{raw_url}`: {e}"))?;
     anyhow::ensure!(
         matches!(parsed_url.scheme(), "ws" | "wss"),
-        "runner URL `{raw_url}` must use ws:// or wss://"
+        "tunnel URL `{raw_url}` must use ws:// or wss://"
     );
 
     let guardrails = Arc::new(build_guardrails(&args)?);
     let replica_id = args.resolved_replica_id();
 
-    let executor = Arc::new(executor::RunnerExecutor::new(Arc::clone(&guardrails))?);
+    let executor = Arc::new(executor::TunnelExecutor::new(Arc::clone(&guardrails))?);
     let executor_sweep = Arc::clone(&executor);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -286,21 +286,21 @@ pub async fn run_runner(args: RunnerArgs) -> anyhow::Result<()> {
 
     tokio::spawn(async move {
         wait_for_shutdown_signal().await;
-        eprintln!("[tacive-runner] Shutdown signal received; draining active requests...");
+        eprintln!("[tacive-tunnel] Shutdown signal received; draining active requests...");
         let _ = shutdown_tx.send(true);
     });
 
-    let cfg = client::RunnerClientConfig {
+    let cfg = client::TunnelClientConfig {
         url: parsed_url.to_string(),
         token,
         replica_id,
-        runner_version: env!("CARGO_PKG_VERSION").to_owned(),
+        tunnel_version: env!("CARGO_PKG_VERSION").to_owned(),
         guardrails,
     };
 
     eprintln!(
-        "[tacive-runner] Starting v{} (replica={}, capabilities={}, read_only={}, url={})",
-        cfg.runner_version,
+        "[tacive-tunnel] Starting v{} (replica={}, capabilities={}, read_only={}, url={})",
+        cfg.tunnel_version,
         cfg.replica_id,
         cfg.guardrails.capabilities.join(","),
         cfg.guardrails.read_only,

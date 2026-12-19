@@ -1,4 +1,4 @@
-//! Shared BYO Private Runner wire protocol, local guardrails, secret references,
+//! Shared BYO Private Tunnel wire protocol, local guardrails, secret references,
 //! and outbound HTTP transport abstraction.
 
 pub mod guardrails;
@@ -7,7 +7,7 @@ pub mod secret_refs;
 pub mod transport;
 
 pub use guardrails::{
-    HostPattern, IpNet, RunnerDnsResolver, RunnerGuardrails, load_ca_certificates,
+    HostPattern, IpNet, TunnelDnsResolver, TunnelGuardrails, load_ca_certificates,
 };
 pub use protocol::{
     CREDIT_WINDOW_CHUNKS, CodecError, DEAD_TIMEOUT_SECS, DispatchHead, HEARTBEAT_SECS,

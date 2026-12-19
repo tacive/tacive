@@ -176,8 +176,8 @@ jobs:
             gh release create "${TAG}" --title "${TAG}" --generate-notes dist/*.tar.gz dist/SHA256SUMS.txt
           fi
 
-  build-runner-image:
-    name: Build Runner Image (${{ matrix.arch }})
+  build-tunnel-image:
+    name: Build Tunnel Image (${{ matrix.arch }})
     needs: [verify]
     if: ${{ !contains(needs.verify.outputs.tag, '-') }}
     runs-on: ${{ matrix.os }}
@@ -206,15 +206,15 @@ jobs:
         id: build
         with:
           context: .
-          file: ./Dockerfile.runner
+          file: ./Dockerfile.tunnel
           platforms: ${{ matrix.platform }}
-          outputs: type=image,name=ghcr.io/tacive/runner,push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=ghcr.io/tacive/tunnel,push-by-digest=true,name-canonical=true,push=true
           labels: |
             org.opencontainers.image.source=https://github.com/tacive/tacive
             org.opencontainers.image.version=${{ needs.verify.outputs.version }}
             org.opencontainers.image.licenses=Apache-2.0
-          cache-from: type=gha,scope=runner-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=runner-${{ matrix.arch }}
+          cache-from: type=gha,scope=tunnel-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=tunnel-${{ matrix.arch }}
       - name: Record image digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -223,13 +223,13 @@ jobs:
           touch "/tmp/digests/${DIGEST#sha256:}"
       - uses: actions/upload-artifact@v6
         with:
-          name: runner-digests-${{ matrix.arch }}
+          name: tunnel-digests-${{ matrix.arch }}
           path: /tmp/digests/*
           if-no-files-found: error
 
-  merge-runner-image:
-    name: Publish Runner Manifest (GHCR)
-    needs: [verify, build-runner-image]
+  merge-tunnel-image:
+    name: Publish Tunnel Manifest (GHCR)
+    needs: [verify, build-tunnel-image]
     if: ${{ !contains(needs.verify.outputs.tag, '-') }}
     runs-on: ubuntu-24.04
     permissions:
@@ -244,7 +244,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: actions/download-artifact@v7
         with:
-          pattern: runner-digests-*
+          pattern: tunnel-digests-*
           merge-multiple: true
           path: /tmp/digests
       - name: Create multi-arch manifest list
@@ -254,17 +254,17 @@ jobs:
         run: |
           IMAGES=()
           for f in /tmp/digests/*; do
-            IMAGES+=("ghcr.io/tacive/runner@sha256:$(basename "${f}")")
+            IMAGES+=("ghcr.io/tacive/tunnel@sha256:$(basename "${f}")")
           done
           docker buildx imagetools create \
-            -t ghcr.io/tacive/runner:latest \
-            -t "ghcr.io/tacive/runner:${VERSION}" \
-            -t "ghcr.io/tacive/runner:${TAG}" \
+            -t ghcr.io/tacive/tunnel:latest \
+            -t "ghcr.io/tacive/tunnel:${VERSION}" \
+            -t "ghcr.io/tacive/tunnel:${TAG}" \
             "${IMAGES[@]}"
 
   publish-crates:
     name: Publish to crates.io
-    needs: [verify, build-binaries, merge-runner-image]
+    needs: [verify, build-binaries, merge-tunnel-image]
     if: ${{ !contains(needs.verify.outputs.tag, '-') }}
     runs-on: ubuntu-24.04
     permissions:

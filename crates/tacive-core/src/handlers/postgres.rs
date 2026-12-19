@@ -294,9 +294,9 @@ impl PostgresHandler {
         })
     }
 
-    /// Enforce [`RunnerGuardrails`](crate::runner::RunnerGuardrails) on every physical
+    /// Enforce [`TunnelGuardrails`](crate::tunnel::TunnelGuardrails) on every physical
     /// PostgreSQL TCP connection (blocks DNS rebinding post-init).
-    pub fn with_guardrails(mut self, guardrails: Arc<crate::runner::RunnerGuardrails>) -> Self {
+    pub fn with_guardrails(mut self, guardrails: Arc<crate::tunnel::TunnelGuardrails>) -> Self {
         self.pinned = Some(Arc::new(PinnedHost::with_guardrails(
             &self.config.host,
             self.config.port,

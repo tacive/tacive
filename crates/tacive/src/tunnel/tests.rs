@@ -9,14 +9,14 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{any, get};
 use bytes::Bytes;
-use tacive_core::runner::{
-    DispatchHead, HostPattern, MAX_CHUNK_BYTES, PROTOCOL_VERSION, RunnerGuardrails, TunnelFrame,
+use tacive_core::tunnel::{
+    DispatchHead, HostPattern, MAX_CHUNK_BYTES, PROTOCOL_VERSION, TunnelFrame, TunnelGuardrails,
     decode_frame, encode_frame,
 };
 use tokio::sync::{Notify, watch};
 
-use super::client::{RunnerClientConfig, run_tunnel_loop};
-use super::executor::RunnerExecutor;
+use super::client::{TunnelClientConfig, run_tunnel_loop};
+use super::executor::TunnelExecutor;
 
 async fn spawn_http_stub() -> (String, Arc<AtomicUsize>) {
     let hits = Arc::new(AtomicUsize::new(0));
@@ -106,7 +106,7 @@ fn async_stream_chunks() -> impl futures_util::Stream<Item = Result<Bytes, std::
 }
 
 #[tokio::test]
-async fn runner_streams_chunks_immediately_resolves_env_secrets_and_enforces_read_only() {
+async fn tunnel_streams_chunks_immediately_resolves_env_secrets_and_enforces_read_only() {
     super::init_rustls_provider();
     let (http_origin, _) = spawn_http_stub().await;
     let parsed_http = reqwest::Url::parse(&http_origin).unwrap();
@@ -116,17 +116,17 @@ async fn runner_streams_chunks_immediately_resolves_env_secrets_and_enforces_rea
         parsed_http.port().unwrap()
     );
 
-    let env_key = "CUSTOM_RUNNER_TEST_API_TOKEN";
+    let env_key = "CUSTOM_TUNNEL_TEST_API_TOKEN";
     let env_map =
         std::collections::HashMap::from([(env_key.to_owned(), "local-vpc-secret".to_owned())]);
 
-    let guardrails = Arc::new(RunnerGuardrails {
+    let guardrails = Arc::new(TunnelGuardrails {
         allow_hosts: vec![HostPattern::parse(&allow_target).unwrap()],
         read_only: true,
         ..Default::default()
     });
     let executor = Arc::new(
-        RunnerExecutor::new(Arc::clone(&guardrails))
+        TunnelExecutor::new(Arc::clone(&guardrails))
             .unwrap()
             .with_env_overrides(env_map),
     );
@@ -267,7 +267,7 @@ async fn runner_streams_chunks_immediately_resolves_env_secrets_and_enforces_rea
                     let ro_frames = collect_until_end(&mut socket, "req-ro-block").await;
                     assert!(ro_frames.iter().any(|f| matches!(
                         f,
-                        TunnelFrame::RunnerError { status: 403, code, .. } if code == "read_only_violation"
+                        TunnelFrame::TunnelError { status: 403, code, .. } if code == "read_only_violation"
                     )));
 
                     // 5. Protected TACIVE_* env ref is refused without leaking secret values.
@@ -280,7 +280,7 @@ async fn runner_streams_chunks_immediately_resolves_env_secrets_and_enforces_rea
                             origin: origin.clone(),
                             config: serde_json::json!({}),
                             secrets_or_refs: Some(serde_json::json!({
-                                "token": "env:TACIVE_RUNNER_TOKEN"
+                                "token": "env:TACIVE_TUNNEL_TOKEN"
                             })),
                             timeout_ms: 5_000,
                             max_rows: None,
@@ -296,8 +296,8 @@ async fn runner_streams_chunks_immediately_resolves_env_secrets_and_enforces_rea
                     let env_ref_frames = collect_until_end(&mut socket, "req-tacive-env-ref").await;
                     assert!(env_ref_frames.iter().any(|f| matches!(
                         f,
-                        TunnelFrame::RunnerError { status: 500, code, message, .. }
-                            if code == "runner_secret_error" && !message.contains("trn_live_")
+                        TunnelFrame::TunnelError { status: 500, code, message, .. }
+                            if code == "tunnel_secret_error" && !message.contains("ttn_live_")
                     )));
 
                     // 6. TACIVE_READ_ONLY blocks MCP tools/call AND duplicate-key JSON smuggling.
@@ -336,7 +336,7 @@ async fn runner_streams_chunks_immediately_resolves_env_secrets_and_enforces_rea
                         assert!(
                             mcp_frames.iter().any(|f| matches!(
                                 f,
-                                TunnelFrame::RunnerError { status: 403, code, .. }
+                                TunnelFrame::TunnelError { status: 403, code, .. }
                                     if code == "read_only_violation" || code == "invalid_request"
                             )),
                             "expected read-only or duplicate-key block for {req_id}, got {mcp_frames:?}"
@@ -389,38 +389,38 @@ async fn runner_streams_chunks_immediately_resolves_env_secrets_and_enforces_rea
     });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let cfg = RunnerClientConfig {
+    let cfg = TunnelClientConfig {
         url: format!("ws://{ws_addr}/v1/connect"),
-        token: "trn_live_test".to_owned(),
+        token: "ttn_live_test".to_owned(),
         replica_id: "rep-test".to_owned(),
-        runner_version: env!("CARGO_PKG_VERSION").to_owned(),
+        tunnel_version: env!("CARGO_PKG_VERSION").to_owned(),
         guardrails,
     };
 
-    let runner_task = tokio::spawn(async move {
+    let tunnel_task = tokio::spawn(async move {
         run_tunnel_loop(cfg, executor, shutdown_rx).await.unwrap();
     });
 
     tokio::time::timeout(Duration::from_secs(5), test_done.notified())
         .await
-        .expect("runner tests completed");
+        .expect("tunnel tests completed");
     let _ = shutdown_tx.send(true);
-    tokio::time::timeout(Duration::from_secs(5), runner_task)
+    tokio::time::timeout(Duration::from_secs(5), tunnel_task)
         .await
-        .expect("runner shut down cleanly")
+        .expect("tunnel shut down cleanly")
         .unwrap();
 }
 
 #[tokio::test]
-async fn runner_handles_server_drain_make_before_break_and_cancel() {
+async fn tunnel_handles_server_drain_make_before_break_and_cancel() {
     super::init_rustls_provider();
     let (http_origin, _) = spawn_http_stub().await;
 
-    let guardrails = Arc::new(RunnerGuardrails {
+    let guardrails = Arc::new(TunnelGuardrails {
         allow_loopback: true,
         ..Default::default()
     });
-    let executor = Arc::new(RunnerExecutor::new(Arc::clone(&guardrails)).unwrap());
+    let executor = Arc::new(TunnelExecutor::new(Arc::clone(&guardrails)).unwrap());
 
     #[derive(Clone)]
     struct DrainState {
@@ -492,7 +492,7 @@ async fn runner_handles_server_drain_make_before_break_and_cancel() {
                                 }
                             }
 
-                            // Send ServerDrain -> runner should open conn #1 before closing conn #0.
+                            // Send ServerDrain -> tunnel should open conn #1 before closing conn #0.
                             socket
                                 .send(AxumWsMessage::Binary(
                                     encode_frame(&TunnelFrame::ServerDrain {
@@ -542,15 +542,15 @@ async fn runner_handles_server_drain_make_before_break_and_cancel() {
     });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let cfg = RunnerClientConfig {
+    let cfg = TunnelClientConfig {
         url: format!("ws://{ws_addr}/v1/connect"),
-        token: "trn_live_drain".to_owned(),
+        token: "ttn_live_drain".to_owned(),
         replica_id: "rep-drain".to_owned(),
-        runner_version: env!("CARGO_PKG_VERSION").to_owned(),
+        tunnel_version: env!("CARGO_PKG_VERSION").to_owned(),
         guardrails,
     };
 
-    let runner_task = tokio::spawn(async move {
+    let tunnel_task = tokio::spawn(async move {
         run_tunnel_loop(cfg, executor, shutdown_rx).await.unwrap();
     });
 
@@ -561,14 +561,14 @@ async fn runner_handles_server_drain_make_before_break_and_cancel() {
     assert!(state.conns.load(Ordering::Acquire) >= 2);
 
     let _ = shutdown_tx.send(true);
-    tokio::time::timeout(Duration::from_secs(5), runner_task)
+    tokio::time::timeout(Duration::from_secs(5), tunnel_task)
         .await
-        .expect("runner shut down cleanly")
+        .expect("tunnel shut down cleanly")
         .unwrap();
 }
 
 #[tokio::test]
-async fn runner_exits_fatally_on_401_without_retrying() {
+async fn tunnel_exits_fatally_on_401_without_retrying() {
     super::init_rustls_provider();
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_clone = Arc::clone(&hits);
@@ -580,8 +580,8 @@ async fn runner_exits_fatally_on_401_without_retrying() {
                 h.fetch_add(1, Ordering::Relaxed);
                 (
                     StatusCode::UNAUTHORIZED,
-                    [("x-tacive-error", "runner_revoked")],
-                    "Runner has been revoked.",
+                    [("x-tacive-error", "tunnel_revoked")],
+                    "Tunnel has been revoked.",
                 )
                     .into_response()
             }
@@ -594,14 +594,14 @@ async fn runner_exits_fatally_on_401_without_retrying() {
         axum::serve(listener, ws_app).await.unwrap();
     });
 
-    let guardrails = Arc::new(RunnerGuardrails::default());
-    let executor = Arc::new(RunnerExecutor::new(Arc::clone(&guardrails)).unwrap());
+    let guardrails = Arc::new(TunnelGuardrails::default());
+    let executor = Arc::new(TunnelExecutor::new(Arc::clone(&guardrails)).unwrap());
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-    let cfg = RunnerClientConfig {
+    let cfg = TunnelClientConfig {
         url: format!("ws://{ws_addr}/v1/connect"),
-        token: "trn_live_revoked".to_owned(),
+        token: "ttn_live_revoked".to_owned(),
         replica_id: "rep-401".to_owned(),
-        runner_version: env!("CARGO_PKG_VERSION").to_owned(),
+        tunnel_version: env!("CARGO_PKG_VERSION").to_owned(),
         guardrails,
     };
 
@@ -610,19 +610,19 @@ async fn runner_exits_fatally_on_401_without_retrying() {
         run_tunnel_loop(cfg, executor, shutdown_rx),
     )
     .await
-    .expect("runner exited promptly on fatal 401")
+    .expect("tunnel exited promptly on fatal 401")
     .expect_err("expected fatal error on 401");
     let msg = err.to_string();
-    assert!(msg.contains("runner_revoked"), "unexpected error: {msg}");
+    assert!(msg.contains("tunnel_revoked"), "unexpected error: {msg}");
     assert!(
-        msg.contains("Runner has been revoked."),
+        msg.contains("Tunnel has been revoked."),
         "unexpected error: {msg}"
     );
     assert_eq!(hits.load(Ordering::Acquire), 1);
 }
 
 #[tokio::test]
-async fn runner_exits_fatally_on_ws_close_4001_without_reconnecting() {
+async fn tunnel_exits_fatally_on_ws_close_4001_without_reconnecting() {
     super::init_rustls_provider();
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_clone = Arc::clone(&hits);
@@ -650,7 +650,7 @@ async fn runner_exits_fatally_on_ws_close_4001_without_reconnecting() {
                     let _ = socket
                         .send(AxumWsMessage::Close(Some(axum::extract::ws::CloseFrame {
                             code: 4001,
-                            reason: "runner credential revoked".into(),
+                            reason: "tunnel credential revoked".into(),
                         })))
                         .await;
                 })
@@ -664,14 +664,14 @@ async fn runner_exits_fatally_on_ws_close_4001_without_reconnecting() {
         axum::serve(listener, ws_app).await.unwrap();
     });
 
-    let guardrails = Arc::new(RunnerGuardrails::default());
-    let executor = Arc::new(RunnerExecutor::new(Arc::clone(&guardrails)).unwrap());
+    let guardrails = Arc::new(TunnelGuardrails::default());
+    let executor = Arc::new(TunnelExecutor::new(Arc::clone(&guardrails)).unwrap());
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-    let cfg = RunnerClientConfig {
+    let cfg = TunnelClientConfig {
         url: format!("ws://{ws_addr}/v1/connect"),
-        token: "trn_live_revoked".to_owned(),
+        token: "ttn_live_revoked".to_owned(),
         replica_id: "rep-4001".to_owned(),
-        runner_version: env!("CARGO_PKG_VERSION").to_owned(),
+        tunnel_version: env!("CARGO_PKG_VERSION").to_owned(),
         guardrails,
     };
 
@@ -680,23 +680,23 @@ async fn runner_exits_fatally_on_ws_close_4001_without_reconnecting() {
         run_tunnel_loop(cfg, executor, shutdown_rx),
     )
     .await
-    .expect("runner exited promptly on close 4001")
+    .expect("tunnel exited promptly on close 4001")
     .expect_err("expected fatal error on close 4001");
     assert!(
-        err.to_string().contains("runner credential revoked"),
+        err.to_string().contains("tunnel credential revoked"),
         "unexpected error: {err}"
     );
     assert_eq!(hits.load(Ordering::Acquire), 1);
 }
 
 #[tokio::test]
-async fn runner_honors_429_and_503_billing_paused_retry_after_without_spamming() {
+async fn tunnel_honors_429_and_503_billing_paused_retry_after_without_spamming() {
     super::init_rustls_provider();
     for (status, code, body) in [
         (
             StatusCode::TOO_MANY_REQUESTS,
             "replica_limit_reached",
-            "Connected private runner replica limit reached for your plan.",
+            "Connected private tunnel replica limit reached for your plan.",
         ),
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -728,18 +728,18 @@ async fn runner_honors_429_and_503_billing_paused_retry_after_without_spamming()
             axum::serve(listener, ws_app).await.unwrap();
         });
 
-        let guardrails = Arc::new(RunnerGuardrails::default());
-        let executor = Arc::new(RunnerExecutor::new(Arc::clone(&guardrails)).unwrap());
+        let guardrails = Arc::new(TunnelGuardrails::default());
+        let executor = Arc::new(TunnelExecutor::new(Arc::clone(&guardrails)).unwrap());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let cfg = RunnerClientConfig {
+        let cfg = TunnelClientConfig {
             url: format!("ws://{ws_addr}/v1/connect"),
-            token: "trn_live_valid".to_owned(),
+            token: "ttn_live_valid".to_owned(),
             replica_id: "rep-defer".to_owned(),
-            runner_version: env!("CARGO_PKG_VERSION").to_owned(),
+            tunnel_version: env!("CARGO_PKG_VERSION").to_owned(),
             guardrails,
         };
 
-        let runner_task =
+        let tunnel_task =
             tokio::spawn(async move { run_tunnel_loop(cfg, executor, shutdown_rx).await.unwrap() });
 
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -754,15 +754,15 @@ async fn runner_honors_429_and_503_billing_paused_retry_after_without_spamming()
         assert_eq!(hits.load(Ordering::Acquire), 1);
 
         let _ = shutdown_tx.send(true);
-        tokio::time::timeout(Duration::from_secs(3), runner_task)
+        tokio::time::timeout(Duration::from_secs(3), tunnel_task)
             .await
-            .expect("runner exited promptly during throttled backoff")
+            .expect("tunnel exited promptly during throttled backoff")
             .unwrap();
     }
 }
 
 #[tokio::test]
-async fn runner_handles_3mb_request_body_and_returns_413_when_body_exceeds_limit() {
+async fn tunnel_handles_3mb_request_body_and_returns_413_when_body_exceeds_limit() {
     super::init_rustls_provider();
     let (http_origin, _) = spawn_http_stub().await;
     let parsed_http = reqwest::Url::parse(&http_origin).unwrap();
@@ -772,12 +772,12 @@ async fn runner_handles_3mb_request_body_and_returns_413_when_body_exceeds_limit
         parsed_http.port().unwrap()
     );
 
-    let guardrails = Arc::new(RunnerGuardrails {
+    let guardrails = Arc::new(TunnelGuardrails {
         allow_hosts: vec![HostPattern::parse(&allow_target).unwrap()],
         read_only: false,
         ..Default::default()
     });
-    let executor = Arc::new(RunnerExecutor::new(Arc::clone(&guardrails)).unwrap());
+    let executor = Arc::new(TunnelExecutor::new(Arc::clone(&guardrails)).unwrap());
     let test_done = Arc::new(Notify::new());
     let done_signal = Arc::clone(&test_done);
     let origin_for_ws = http_origin.clone();
@@ -832,8 +832,8 @@ async fn runner_handles_3mb_request_body_and_returns_413_when_body_exceeds_limit
                     for f in frames_3mb {
                         if let TunnelFrame::BodyChunk { payload, .. } = f {
                             out_3mb.extend_from_slice(&payload);
-                        } else if let TunnelFrame::RunnerError { code, message, .. } = f {
-                            panic!("unexpected RunnerError for 3 MiB body: {code}: {message}");
+                        } else if let TunnelFrame::TunnelError { code, message, .. } = f {
+                            panic!("unexpected TunnelError for 3 MiB body: {code}: {message}");
                         }
                     }
                     assert_eq!(out_3mb, b"3145728");
@@ -864,7 +864,7 @@ async fn runner_handles_3mb_request_body_and_returns_413_when_body_exceeds_limit
                     let frames_413 = collect_until_end(&mut socket, "req-too-big").await;
                     assert!(frames_413.iter().any(|f| matches!(
                         f,
-                        TunnelFrame::RunnerError {
+                        TunnelFrame::TunnelError {
                             status: 413,
                             code,
                             ..
@@ -884,21 +884,21 @@ async fn runner_handles_3mb_request_body_and_returns_413_when_body_exceeds_limit
     });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let cfg = RunnerClientConfig {
+    let cfg = TunnelClientConfig {
         url: format!("ws://{ws_addr}/v1/connect"),
-        token: "trn_live_big_body".to_owned(),
+        token: "ttn_live_big_body".to_owned(),
         replica_id: "rep-big-body".to_owned(),
-        runner_version: env!("CARGO_PKG_VERSION").to_owned(),
+        tunnel_version: env!("CARGO_PKG_VERSION").to_owned(),
         guardrails,
     };
 
-    let runner_task =
+    let tunnel_task =
         tokio::spawn(async move { run_tunnel_loop(cfg, executor, shutdown_rx).await.unwrap() });
     tokio::time::timeout(Duration::from_secs(10), test_done.notified())
         .await
         .expect("large body tests completed");
     let _ = shutdown_tx.send(true);
-    runner_task.await.unwrap();
+    tunnel_task.await.unwrap();
 }
 
 async fn dispatch_chunked_body(socket: &mut WebSocket, head: DispatchHead, body: Bytes) {
@@ -986,7 +986,7 @@ async fn collect_until_end_sending_acks(
                     end_stream: true,
                     ..
                 } if req_id == target_req_id => true,
-                TunnelFrame::RunnerError { req_id, .. } if req_id == target_req_id => true,
+                TunnelFrame::TunnelError { req_id, .. } if req_id == target_req_id => true,
                 _ => false,
             };
             out.push(frame);
@@ -1013,7 +1013,7 @@ async fn collect_until_end(socket: &mut WebSocket, target_req_id: &str) -> Vec<T
                     end_stream: true,
                     ..
                 } if req_id == target_req_id => true,
-                TunnelFrame::RunnerError { req_id, .. } if req_id == target_req_id => true,
+                TunnelFrame::TunnelError { req_id, .. } if req_id == target_req_id => true,
                 _ => false,
             };
             out.push(frame);

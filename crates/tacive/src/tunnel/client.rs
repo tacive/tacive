@@ -1,4 +1,4 @@
-//! Outbound WebSocket tunnel client with make-before-break `ServerDrain`, `RunnerDrain`,
+//! Outbound WebSocket tunnel client with make-before-break `ServerDrain`, `TunnelDrain`,
 //! `15s` Ping/Pong keepalive, `ChunkAck` credit pacing, and jittered reconnect backoff.
 
 use std::collections::HashMap;
@@ -10,9 +10,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use ring::rand::{SecureRandom, SystemRandom};
-use tacive_core::runner::{
-    CREDIT_WINDOW_CHUNKS, DEAD_TIMEOUT_SECS, HEARTBEAT_SECS, PROTOCOL_VERSION, RunnerGuardrails,
-    TunnelFrame, decode_frame, encode_frame,
+use tacive_core::tunnel::{
+    CREDIT_WINDOW_CHUNKS, DEAD_TIMEOUT_SECS, HEARTBEAT_SECS, PROTOCOL_VERSION, TunnelFrame,
+    TunnelGuardrails, decode_frame, encode_frame,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -23,7 +23,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
-use super::executor::{RunnerExecutor, StreamItem};
+use super::executor::{StreamItem, TunnelExecutor};
 
 const BACKOFF_MIN_MS: u64 = 200;
 const BACKOFF_MAX_MS: u64 = 15_000;
@@ -33,21 +33,21 @@ const SHUTDOWN_DRAIN_WAIT_SECS: u64 = 20;
 const MAX_CONCURRENT_REQUEST_BODY_BUFFER: usize = 260;
 
 #[derive(Clone)]
-pub struct RunnerClientConfig {
+pub struct TunnelClientConfig {
     pub url: String,
     pub token: String,
     pub replica_id: String,
-    pub runner_version: String,
-    pub guardrails: Arc<RunnerGuardrails>,
+    pub tunnel_version: String,
+    pub guardrails: Arc<TunnelGuardrails>,
 }
 
-impl fmt::Debug for RunnerClientConfig {
+impl fmt::Debug for TunnelClientConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RunnerClientConfig")
+        f.debug_struct("TunnelClientConfig")
             .field("url", &self.url)
             .field("token", &"[REDACTED]")
             .field("replica_id", &self.replica_id)
-            .field("runner_version", &self.runner_version)
+            .field("tunnel_version", &self.tunnel_version)
             .finish()
     }
 }
@@ -77,8 +77,8 @@ enum ConnExit {
 }
 
 pub async fn run_tunnel_loop(
-    cfg: RunnerClientConfig,
-    executor: Arc<RunnerExecutor>,
+    cfg: TunnelClientConfig,
+    executor: Arc<TunnelExecutor>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let mut backoff_ms = BACKOFF_MIN_MS;
@@ -145,7 +145,7 @@ pub async fn run_tunnel_loop(
                     } => {
                         let code_suffix = format_code_suffix(code.as_deref());
                         eprintln!(
-                            "[tacive-runner] Fatal authentication error ({status}{code_suffix}): {message}. Check or rotate TACIVE_RUNNER_TOKEN and restart the runner."
+                            "[tacive-tunnel] Fatal authentication error ({status}{code_suffix}): {message}. Check or rotate TACIVE_TUNNEL_TOKEN and restart the tunnel."
                         );
                         connections.abort_all();
                         wait_for_active_zero(
@@ -162,7 +162,7 @@ pub async fn run_tunnel_loop(
                             Duration::from_secs(SHUTDOWN_DRAIN_WAIT_SECS),
                         )
                         .await;
-                        anyhow::bail!("runner protocol version incompatible with control plane: {msg}");
+                        anyhow::bail!("tunnel protocol version incompatible with control plane: {msg}");
                     }
                     other => {
                         // If another connection is already running (make-before-break), don't spawn an extra one.
@@ -217,7 +217,7 @@ pub async fn run_tunnel_loop(
                                 let wait_ms = apply_jitter_pct(base_secs.saturating_mul(1000), 15);
                                 let wait_secs = wait_ms.div_ceil(1000);
                                 eprintln!(
-                                    "[tacive-runner] Connection deferred ({status}{code_suffix}: {message}); retrying in {wait_secs}s."
+                                    "[tacive-tunnel] Connection deferred ({status}{code_suffix}: {message}); retrying in {wait_secs}s."
                                 );
                                 backoff_ms = BACKOFF_MIN_MS;
                                 sleep_or_shutdown(
@@ -238,7 +238,7 @@ pub async fn run_tunnel_loop(
                                 }
                                 let wait = apply_jitter_pct(backoff_ms, 30);
                                 eprintln!(
-                                    "[tacive-runner] Tunnel disconnected ({reason}); reconnecting in {wait}ms..."
+                                    "[tacive-tunnel] Tunnel disconnected ({reason}); reconnecting in {wait}ms..."
                                 );
                                 sleep_or_shutdown(Duration::from_millis(wait), &mut shutdown_rx)
                                     .await;
@@ -267,8 +267,8 @@ pub async fn run_tunnel_loop(
 }
 
 async fn run_single_connection(
-    cfg: RunnerClientConfig,
-    executor: Arc<RunnerExecutor>,
+    cfg: TunnelClientConfig,
+    executor: Arc<TunnelExecutor>,
     active_tasks: Arc<AtomicU32>,
     mut shutdown_rx: watch::Receiver<bool>,
     mut handover_tx_opt: Option<mpsc::Sender<u64>>,
@@ -290,7 +290,7 @@ async fn run_single_connection(
     if let Ok(val) = bearer.parse() {
         req.headers_mut().insert("authorization", val);
     }
-    if let Ok(ua) = format!("tacive-runner/{}", cfg.runner_version).parse() {
+    if let Ok(ua) = format!("tacive-tunnel/{}", cfg.tunnel_version).parse() {
         req.headers_mut().insert("user-agent", ua);
     }
 
@@ -313,7 +313,7 @@ async fn run_single_connection(
     let hello = TunnelFrame::Hello {
         protocol_version: PROTOCOL_VERSION,
         replica_id: cfg.replica_id.clone(),
-        runner_version: cfg.runner_version.clone(),
+        tunnel_version: cfg.tunnel_version.clone(),
         capabilities: cfg.guardrails.capabilities.clone(),
         read_only: cfg.guardrails.read_only,
         allow_hosts_summary: cfg.guardrails.allow_hosts_summary(),
@@ -383,16 +383,16 @@ async fn run_single_connection(
     let (conn_id, heartbeat_secs, latest_version, min_protocol_version) = welcome;
     if PROTOCOL_VERSION < min_protocol_version {
         return ConnExit::ProtocolMismatch(format!(
-            "runner protocol v{PROTOCOL_VERSION} is below minimum v{min_protocol_version}; upgrade to v{latest_version}"
+            "tunnel protocol v{PROTOCOL_VERSION} is below minimum v{min_protocol_version}; upgrade to v{latest_version}"
         ));
     }
-    if !latest_version.is_empty() && latest_version != cfg.runner_version {
+    if !latest_version.is_empty() && latest_version != cfg.tunnel_version {
         eprintln!(
-            "[tacive-runner] Update available: running v{}, latest is v{latest_version}.",
-            cfg.runner_version
+            "[tacive-tunnel] Update available: running v{}, latest is v{latest_version}.",
+            cfg.tunnel_version
         );
     }
-    eprintln!("[tacive-runner] Connected (conn_id={conn_id})");
+    eprintln!("[tacive-tunnel] Connected (conn_id={conn_id})");
 
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(256);
     let writer_handle = tokio::spawn(async move {
@@ -419,7 +419,7 @@ async fn run_single_connection(
 
     let exit = loop {
         if shutdown_deadline.is_none() && *shutdown_rx.borrow() {
-            if let Ok(drain_bytes) = encode_frame(&TunnelFrame::RunnerDrain) {
+            if let Ok(drain_bytes) = encode_frame(&TunnelFrame::TunnelDrain) {
                 let _ = out_tx.try_send(Message::Binary(drain_bytes));
             }
             shutdown_deadline =
@@ -438,7 +438,7 @@ async fn run_single_connection(
 
         tokio::select! {
             _ = shutdown_rx.changed(), if shutdown_deadline.is_none() => {
-                if let Ok(drain_bytes) = encode_frame(&TunnelFrame::RunnerDrain) {
+                if let Ok(drain_bytes) = encode_frame(&TunnelFrame::TunnelDrain) {
                     let _ = out_tx.try_send(Message::Binary(drain_bytes));
                 }
                 shutdown_deadline =
@@ -496,7 +496,7 @@ async fn run_single_connection(
                         let frame = match decode_frame(&bytes) {
                             Ok(f) => f,
                             Err(e) => {
-                                eprintln!("[tacive-runner] Ignoring invalid tunnel frame: {e}");
+                                eprintln!("[tacive-tunnel] Ignoring invalid tunnel frame: {e}");
                                 continue;
                             }
                         };
@@ -504,7 +504,7 @@ async fn run_single_connection(
                             TunnelFrame::DispatchHead(head) => {
                                 let req_id = head.req_id.clone();
                                 if ack_states.contains_key(&req_id) || req_bodies.contains_key(&req_id) {
-                                    if let Ok(err_bytes) = encode_frame(&TunnelFrame::RunnerError {
+                                    if let Ok(err_bytes) = encode_frame(&TunnelFrame::TunnelError {
                                         req_id,
                                         status: 409,
                                         code: "duplicate_req_id".to_owned(),
@@ -523,13 +523,13 @@ async fn run_single_connection(
                                     let reject_op = safe_log_op(&reject_handler, &head);
                                     let reject_target = safe_log_target(&reject_handler, &head);
                                     eprintln!(
-                                        "[tacive-runner] req={req_id} handler={reject_handler} op={reject_op} target={reject_target} status=503 error=runner_overloaded (runner replica is busy or draining)"
+                                        "[tacive-tunnel] req={req_id} handler={reject_handler} op={reject_op} target={reject_target} status=503 error=tunnel_overloaded (tunnel replica is busy or draining)"
                                     );
-                                    if let Ok(err_bytes) = encode_frame(&TunnelFrame::RunnerError {
+                                    if let Ok(err_bytes) = encode_frame(&TunnelFrame::TunnelError {
                                         req_id,
                                         status: 503,
-                                        code: "runner_overloaded".to_owned(),
-                                        message: "runner replica is busy or draining".to_owned(),
+                                        code: "tunnel_overloaded".to_owned(),
+                                        message: "tunnel replica is busy or draining".to_owned(),
                                         retryable: true,
                                     }) {
                                         let _ = out_tx.try_send(Message::Binary(err_bytes));
@@ -578,13 +578,13 @@ async fn run_single_connection(
                                         Ok(()) => {}
                                         Err(mpsc::error::TrySendError::Full(_)) => {
                                             eprintln!(
-                                                "[tacive-runner] req={req_id} status=413 error=payload_too_large (request body exceeded runner buffer limit)"
+                                                "[tacive-tunnel] req={req_id} status=413 error=payload_too_large (request body exceeded tunnel buffer limit)"
                                             );
-                                            if let Ok(err_bytes) = encode_frame(&TunnelFrame::RunnerError {
+                                            if let Ok(err_bytes) = encode_frame(&TunnelFrame::TunnelError {
                                                 req_id: req_id.clone(),
                                                 status: 413,
                                                 code: "payload_too_large".to_owned(),
-                                                message: "request body exceeded runner buffer limit".to_owned(),
+                                                message: "request body exceeded tunnel buffer limit".to_owned(),
                                                 retryable: false,
                                             }) {
                                                 let _ = out_tx.try_send(Message::Binary(err_bytes));
@@ -724,8 +724,8 @@ impl AckWindow {
 }
 
 async fn run_dispatched_request(
-    executor: Arc<RunnerExecutor>,
-    head: tacive_core::runner::DispatchHead,
+    executor: Arc<TunnelExecutor>,
+    head: tacive_core::tunnel::DispatchHead,
     body_rx: mpsc::Receiver<Bytes>,
     ws_out: mpsc::Sender<Message>,
     ack_win: Arc<AckWindow>,
@@ -762,7 +762,7 @@ async fn run_dispatched_request(
                 }) && ws_out.send(Message::Binary(bytes)).await.is_err()
                 {
                     eprintln!(
-                        "[tacive-runner] req={req_id} handler={handler} op={op} target={target} status={status} ws_send_failed ms={}",
+                        "[tacive-tunnel] req={req_id} handler={handler} op={op} target={target} status={status} ws_send_failed ms={}",
                         started.elapsed().as_millis()
                     );
                     return;
@@ -771,7 +771,7 @@ async fn run_dispatched_request(
             StreamItem::Chunk(payload) => {
                 if !ack_win.wait_for_credit(next_seq).await {
                     eprintln!(
-                        "[tacive-runner] req={req_id} handler={handler} op={op} target={target} cancelled ms={}",
+                        "[tacive-tunnel] req={req_id} handler={handler} op={op} target={target} cancelled ms={}",
                         started.elapsed().as_millis()
                     );
                     return;
@@ -787,7 +787,7 @@ async fn run_dispatched_request(
                 }) && ws_out.send(Message::Binary(bytes)).await.is_err()
                 {
                     eprintln!(
-                        "[tacive-runner] req={req_id} handler={handler} op={op} target={target} status={} bytes={bytes_sent} ws_send_failed ms={}",
+                        "[tacive-tunnel] req={req_id} handler={handler} op={op} target={target} status={} bytes={bytes_sent} ws_send_failed ms={}",
                         response_status.unwrap_or(0),
                         started.elapsed().as_millis()
                     );
@@ -805,7 +805,7 @@ async fn run_dispatched_request(
                     let _ = ws_out.send(Message::Binary(bytes)).await;
                 }
                 eprintln!(
-                    "[tacive-runner] req={req_id} handler={handler} op={op} target={target} status={} bytes={bytes_sent} ms={}",
+                    "[tacive-tunnel] req={req_id} handler={handler} op={op} target={target} status={} bytes={bytes_sent} ms={}",
                     response_status.unwrap_or(200),
                     started.elapsed().as_millis()
                 );
@@ -820,10 +820,10 @@ async fn run_dispatched_request(
                 let safe_code = sanitize_message(&code, 48);
                 let safe_msg = sanitize_message(&message, 200);
                 eprintln!(
-                    "[tacive-runner] req={req_id} handler={handler} op={op} target={target} status={status} error={safe_code} ms={} ({safe_msg})",
+                    "[tacive-tunnel] req={req_id} handler={handler} op={op} target={target} status={status} error={safe_code} ms={} ({safe_msg})",
                     started.elapsed().as_millis()
                 );
-                if let Ok(bytes) = encode_frame(&TunnelFrame::RunnerError {
+                if let Ok(bytes) = encode_frame(&TunnelFrame::TunnelError {
                     req_id: req_id.clone(),
                     status,
                     code,
@@ -837,7 +837,7 @@ async fn run_dispatched_request(
         }
     }
     eprintln!(
-        "[tacive-runner] req={req_id} handler={handler} op={op} target={target} cancelled ms={}",
+        "[tacive-tunnel] req={req_id} handler={handler} op={op} target={target} cancelled ms={}",
         started.elapsed().as_millis()
     );
 }
@@ -943,7 +943,7 @@ fn classify_close_frame(cf: Option<CloseFrame>, was_connected: bool) -> ConnExit
             status: u16::from(cf.code),
             code: Some("revoked".to_owned()),
             message: if reason.is_empty() {
-                "runner credential revoked".to_owned()
+                "tunnel credential revoked".to_owned()
             } else {
                 reason
             },
@@ -999,7 +999,7 @@ fn apply_jitter_pct(base_ms: u64, pct: u64) -> u64 {
     min + (random_u64() % (max - min + 1))
 }
 
-fn safe_log_op(handler: &str, head: &tacive_core::runner::DispatchHead) -> String {
+fn safe_log_op(handler: &str, head: &tacive_core::tunnel::DispatchHead) -> String {
     if matches!(handler, "postgres" | "mysql") {
         let raw = head.path.as_deref().unwrap_or("/query");
         let path_only = raw.split('?').next().unwrap_or("/query");
@@ -1018,7 +1018,7 @@ fn safe_log_op(handler: &str, head: &tacive_core::runner::DispatchHead) -> Strin
     }
 }
 
-fn safe_log_target(handler: &str, head: &tacive_core::runner::DispatchHead) -> String {
+fn safe_log_target(handler: &str, head: &tacive_core::tunnel::DispatchHead) -> String {
     if matches!(handler, "postgres" | "mysql")
         && let Some(host) = head
             .config
@@ -1061,8 +1061,8 @@ mod tests {
         handler: &str,
         origin: &str,
         config: serde_json::Value,
-    ) -> tacive_core::runner::DispatchHead {
-        tacive_core::runner::DispatchHead {
+    ) -> tacive_core::tunnel::DispatchHead {
+        tacive_core::tunnel::DispatchHead {
             req_id: "req-log-1".to_owned(),
             source_id: "src-1".to_owned(),
             handler: handler.to_owned(),

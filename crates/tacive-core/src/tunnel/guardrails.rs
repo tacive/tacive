@@ -1,4 +1,4 @@
-//! Local blast-radius guardrails enforced inside `tacive-runner` regardless of cloud config.
+//! Local blast-radius guardrails enforced inside `tacive-tunnel` regardless of cloud config.
 //!
 //! Guarantees:
 //! - Cloud metadata / link-local / unspecified / multicast / reserved IPs and metadata hostnames
@@ -178,7 +178,7 @@ impl IpNet {
 }
 
 #[derive(Debug, Clone)]
-pub struct RunnerGuardrails {
+pub struct TunnelGuardrails {
     pub allow_hosts: Vec<HostPattern>,
     pub allow_cidrs: Vec<IpNet>,
     pub allow_loopback: bool,
@@ -188,7 +188,7 @@ pub struct RunnerGuardrails {
     pub max_in_flight: u32,
 }
 
-impl Default for RunnerGuardrails {
+impl Default for TunnelGuardrails {
     fn default() -> Self {
         Self {
             allow_hosts: Vec::new(),
@@ -207,7 +207,7 @@ impl Default for RunnerGuardrails {
     }
 }
 
-impl RunnerGuardrails {
+impl TunnelGuardrails {
     pub fn allow_hosts_summary(&self) -> Vec<String> {
         let mut out: Vec<String> = self
             .allow_hosts
@@ -258,7 +258,7 @@ impl RunnerGuardrails {
             && self.allow_cidrs.is_empty()
         {
             return Err(format!(
-                "target `{host}:{port}` is not permitted by runner allow_hosts"
+                "target `{host}:{port}` is not permitted by tunnel allow_hosts"
             ));
         }
 
@@ -289,7 +289,7 @@ impl RunnerGuardrails {
                 let cidr_matched = self.allow_cidrs.iter().any(|net| net.contains(addr.ip()));
                 if !host_matched && !cidr_matched {
                     return Err(format!(
-                        "target `{host}:{port}` (resolved `{}`) is blocked by runner allowlist",
+                        "target `{host}:{port}` (resolved `{}`) is blocked by tunnel allowlist",
                         addr.ip()
                     ));
                 }
@@ -321,13 +321,13 @@ type PinnedAddrMap = HashMap<String, (Vec<SocketAddr>, Instant)>;
 /// while reusing single-lookup pinned `SocketAddr`s from `resolve_and_pin_url` to avoid
 /// double-lookup TOCTOU and preserve port-scoped `allow_hosts` rules.
 #[derive(Debug, Clone)]
-pub struct RunnerDnsResolver {
-    guardrails: Arc<RunnerGuardrails>,
+pub struct TunnelDnsResolver {
+    guardrails: Arc<TunnelGuardrails>,
     pinned: Arc<RwLock<PinnedAddrMap>>,
 }
 
-impl RunnerDnsResolver {
-    pub fn new(guardrails: Arc<RunnerGuardrails>) -> Self {
+impl TunnelDnsResolver {
+    pub fn new(guardrails: Arc<TunnelGuardrails>) -> Self {
         Self {
             guardrails,
             pinned: Arc::new(RwLock::new(HashMap::new())),
@@ -351,7 +351,7 @@ impl RunnerDnsResolver {
     }
 }
 
-impl Resolve for RunnerDnsResolver {
+impl Resolve for TunnelDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let guardrails = Arc::clone(&self.guardrails);
         let pinned = Arc::clone(&self.pinned);
@@ -412,7 +412,7 @@ impl Resolve for RunnerDnsResolver {
                     && !guardrails.allow_cidrs.iter().any(|c| c.contains(addr.ip()))
                 {
                     return Err(perm_err(format!(
-                        "host `{host}` (resolved `{}`) is blocked by runner allowlist",
+                        "host `{host}` (resolved `{}`) is blocked by tunnel allowlist",
                         addr.ip()
                     )));
                 }
@@ -506,7 +506,7 @@ mod tests {
 
     #[tokio::test]
     async fn always_blocks_metadata_even_with_allowlist_and_loopback() {
-        let g = RunnerGuardrails {
+        let g = TunnelGuardrails {
             allow_hosts: vec![
                 HostPattern::parse("169.254.169.254").unwrap(),
                 HostPattern::parse("metadata.google.internal").unwrap(),
@@ -532,7 +532,7 @@ mod tests {
 
     #[tokio::test]
     async fn blocks_loopback_by_default_unless_allowed_explicitly() {
-        let default_g = RunnerGuardrails::default();
+        let default_g = TunnelGuardrails::default();
         assert!(
             default_g
                 .validate_and_resolve("127.0.0.1", 11434)
@@ -546,7 +546,7 @@ mod tests {
                 .is_err()
         );
 
-        let ollama_g = RunnerGuardrails {
+        let ollama_g = TunnelGuardrails {
             allow_hosts: vec![HostPattern::parse("127.0.0.1:11434").unwrap()],
             ..Default::default()
         };
@@ -569,7 +569,7 @@ mod tests {
                 .is_err()
         );
 
-        let loopback_g = RunnerGuardrails {
+        let loopback_g = TunnelGuardrails {
             allow_loopback: true,
             ..Default::default()
         };
@@ -584,7 +584,7 @@ mod tests {
 
     #[tokio::test]
     async fn allows_private_cidrs_and_wildcard_hosts() {
-        let g = RunnerGuardrails {
+        let g = TunnelGuardrails {
             allow_hosts: vec![HostPattern::parse("*.prod.internal:5432").unwrap()],
             allow_cidrs: vec![IpNet::parse("10.20.0.0/16").unwrap()],
             ..Default::default()

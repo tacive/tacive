@@ -1,4 +1,4 @@
-//! Binary multiplexed WebSocket wire protocol between `tacive-cloud` and `tacive-runner`.
+//! Binary multiplexed WebSocket wire protocol between `tacive-cloud` and `tacive-tunnel`.
 //!
 //! Frame layout:
 //! `[ 1 byte: frame_type ] [ 4 bytes u32 BE: json_header_len ] [ json_header bytes ] [ optional raw payload bytes ]`
@@ -25,10 +25,10 @@ const FRAME_BODY_CHUNK: u8 = 4;
 const FRAME_CHUNK_ACK: u8 = 5;
 const FRAME_DISPATCH_ACK: u8 = 6;
 const FRAME_RESPONSE_HEAD: u8 = 7;
-const FRAME_RUNNER_ERROR: u8 = 8;
+const FRAME_TUNNEL_ERROR: u8 = 8;
 const FRAME_CANCEL: u8 = 9;
 const FRAME_SERVER_DRAIN: u8 = 10;
-const FRAME_RUNNER_DRAIN: u8 = 11;
+const FRAME_TUNNEL_DRAIN: u8 = 11;
 
 #[derive(Debug, Error)]
 pub enum CodecError {
@@ -118,7 +118,7 @@ pub enum TunnelFrame {
     Hello {
         protocol_version: u16,
         replica_id: String,
-        runner_version: String,
+        tunnel_version: String,
         capabilities: Vec<String>,
         read_only: bool,
         allow_hosts_summary: Vec<String>,
@@ -152,7 +152,7 @@ pub enum TunnelFrame {
         rate_hint: Option<RateHint>,
         log_attrs: BTreeMap<String, serde_json::Value>,
     },
-    RunnerError {
+    TunnelError {
         req_id: String,
         status: u16,
         code: String,
@@ -167,7 +167,7 @@ pub enum TunnelFrame {
         deadline_ms: u64,
         reconnect_jitter_ms: u64,
     },
-    RunnerDrain,
+    TunnelDrain,
 }
 
 impl fmt::Debug for TunnelFrame {
@@ -176,7 +176,7 @@ impl fmt::Debug for TunnelFrame {
             Self::Hello {
                 protocol_version,
                 replica_id,
-                runner_version,
+                tunnel_version,
                 capabilities,
                 read_only,
                 max_in_flight,
@@ -185,7 +185,7 @@ impl fmt::Debug for TunnelFrame {
                 .debug_struct("Hello")
                 .field("protocol_version", protocol_version)
                 .field("replica_id", replica_id)
-                .field("runner_version", runner_version)
+                .field("tunnel_version", tunnel_version)
                 .field("capabilities", capabilities)
                 .field("read_only", read_only)
                 .field("max_in_flight", max_in_flight)
@@ -237,14 +237,14 @@ impl fmt::Debug for TunnelFrame {
                 .field("status", status)
                 .field("header_count", &headers.len())
                 .finish(),
-            Self::RunnerError {
+            Self::TunnelError {
                 req_id,
                 status,
                 code,
                 retryable,
                 ..
             } => f
-                .debug_struct("RunnerError")
+                .debug_struct("TunnelError")
                 .field("req_id", req_id)
                 .field("status", status)
                 .field("code", code)
@@ -263,7 +263,7 @@ impl fmt::Debug for TunnelFrame {
                 .field("deadline_ms", deadline_ms)
                 .field("reconnect_jitter_ms", reconnect_jitter_ms)
                 .finish(),
-            Self::RunnerDrain => f.write_str("RunnerDrain"),
+            Self::TunnelDrain => f.write_str("TunnelDrain"),
         }
     }
 }
@@ -272,7 +272,7 @@ impl fmt::Debug for TunnelFrame {
 struct HelloHeader<'a> {
     protocol_version: u16,
     replica_id: &'a str,
-    runner_version: &'a str,
+    tunnel_version: &'a str,
     capabilities: &'a [String],
     read_only: bool,
     allow_hosts_summary: &'a [String],
@@ -283,7 +283,7 @@ struct HelloHeader<'a> {
 struct HelloHeaderOwned {
     protocol_version: u16,
     replica_id: String,
-    runner_version: String,
+    tunnel_version: String,
     #[serde(default)]
     capabilities: Vec<String>,
     #[serde(default)]
@@ -382,7 +382,7 @@ struct ResponseHeadHeaderOwned {
 }
 
 #[derive(Serialize)]
-struct RunnerErrorHeader<'a> {
+struct TunnelErrorHeader<'a> {
     req_id: &'a str,
     status: u16,
     code: &'a str,
@@ -391,7 +391,7 @@ struct RunnerErrorHeader<'a> {
 }
 
 #[derive(Deserialize)]
-struct RunnerErrorHeaderOwned {
+struct TunnelErrorHeaderOwned {
     req_id: String,
     status: u16,
     code: String,
@@ -428,7 +428,7 @@ pub fn encode_frame(frame: &TunnelFrame) -> Result<Bytes, CodecError> {
         TunnelFrame::Hello {
             protocol_version,
             replica_id,
-            runner_version,
+            tunnel_version,
             capabilities,
             read_only,
             allow_hosts_summary,
@@ -438,7 +438,7 @@ pub fn encode_frame(frame: &TunnelFrame) -> Result<Bytes, CodecError> {
             serde_json::to_vec(&HelloHeader {
                 protocol_version: *protocol_version,
                 replica_id,
-                runner_version,
+                tunnel_version,
                 capabilities,
                 read_only: *read_only,
                 allow_hosts_summary,
@@ -515,15 +515,15 @@ pub fn encode_frame(frame: &TunnelFrame) -> Result<Bytes, CodecError> {
             })?,
             &[],
         ),
-        TunnelFrame::RunnerError {
+        TunnelFrame::TunnelError {
             req_id,
             status,
             code,
             message,
             retryable,
         } => (
-            FRAME_RUNNER_ERROR,
-            serde_json::to_vec(&RunnerErrorHeader {
+            FRAME_TUNNEL_ERROR,
+            serde_json::to_vec(&TunnelErrorHeader {
                 req_id,
                 status: *status,
                 code,
@@ -551,8 +551,8 @@ pub fn encode_frame(frame: &TunnelFrame) -> Result<Bytes, CodecError> {
             })?,
             &[],
         ),
-        TunnelFrame::RunnerDrain => (
-            FRAME_RUNNER_DRAIN,
+        TunnelFrame::TunnelDrain => (
+            FRAME_TUNNEL_DRAIN,
             serde_json::to_vec(&EmptyHeader {})?,
             &[],
         ),
@@ -604,7 +604,7 @@ pub fn decode_frame(raw: &[u8]) -> Result<TunnelFrame, CodecError> {
             Ok(TunnelFrame::Hello {
                 protocol_version: h.protocol_version,
                 replica_id: h.replica_id,
-                runner_version: h.runner_version,
+                tunnel_version: h.tunnel_version,
                 capabilities: h.capabilities,
                 read_only: h.read_only,
                 allow_hosts_summary: h.allow_hosts_summary,
@@ -658,9 +658,9 @@ pub fn decode_frame(raw: &[u8]) -> Result<TunnelFrame, CodecError> {
                 log_attrs: h.log_attrs,
             })
         }
-        FRAME_RUNNER_ERROR => {
-            let h: RunnerErrorHeaderOwned = serde_json::from_slice(header_slice)?;
-            Ok(TunnelFrame::RunnerError {
+        FRAME_TUNNEL_ERROR => {
+            let h: TunnelErrorHeaderOwned = serde_json::from_slice(header_slice)?;
+            Ok(TunnelFrame::TunnelError {
                 req_id: h.req_id,
                 status: h.status,
                 code: h.code,
@@ -682,9 +682,9 @@ pub fn decode_frame(raw: &[u8]) -> Result<TunnelFrame, CodecError> {
                 reconnect_jitter_ms: h.reconnect_jitter_ms,
             })
         }
-        FRAME_RUNNER_DRAIN => {
+        FRAME_TUNNEL_DRAIN => {
             let _: EmptyHeader = serde_json::from_slice(header_slice)?;
-            Ok(TunnelFrame::RunnerDrain)
+            Ok(TunnelFrame::TunnelDrain)
         }
         other => Err(CodecError::UnknownFrameType(other)),
     }
@@ -700,7 +700,7 @@ mod tests {
             TunnelFrame::Hello {
                 protocol_version: PROTOCOL_VERSION,
                 replica_id: "rep-1".to_owned(),
-                runner_version: "0.1.7".to_owned(),
+                tunnel_version: "0.1.7".to_owned(),
                 capabilities: vec!["postgres".to_owned(), "http".to_owned()],
                 read_only: true,
                 allow_hosts_summary: vec!["10.0.4.12:5432".to_owned()],
@@ -748,14 +748,14 @@ mod tests {
                 headers: vec![("content-type".to_owned(), "application/json".to_owned())],
                 rate_hint: Some(RateHint::rpm(120)),
                 log_attrs: BTreeMap::from([(
-                    "runnerVersion".to_owned(),
+                    "tunnelVersion".to_owned(),
                     serde_json::json!("0.1.7"),
                 )]),
             },
-            TunnelFrame::RunnerError {
+            TunnelFrame::TunnelError {
                 req_id: "req_1".to_owned(),
                 status: 502,
-                code: "runner_upstream_error".to_owned(),
+                code: "tunnel_upstream_error".to_owned(),
                 message: "connection refused".to_owned(),
                 retryable: true,
             },
@@ -767,7 +767,7 @@ mod tests {
                 deadline_ms: 20_000,
                 reconnect_jitter_ms: 1_500,
             },
-            TunnelFrame::RunnerDrain,
+            TunnelFrame::TunnelDrain,
         ];
 
         for frame in &frames {
@@ -831,7 +831,7 @@ mod tests {
             Err(CodecError::UnknownFrameType(99))
         ));
         assert!(matches!(
-            decode_frame(&[FRAME_RUNNER_DRAIN, 0, 0, 0, 2, b'{', b'}', b'x']),
+            decode_frame(&[FRAME_TUNNEL_DRAIN, 0, 0, 0, 2, b'{', b'}', b'x']),
             Err(CodecError::UnexpectedPayload(1))
         ));
     }
