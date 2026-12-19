@@ -115,8 +115,8 @@ jobs:
         include:
           - name: tacive
             file: Dockerfile
-          - name: tacive-runner
-            file: Dockerfile.runner
+          - name: tacive-tunnel
+            file: Dockerfile.tunnel
     steps:
       - uses: actions/checkout@v5
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1

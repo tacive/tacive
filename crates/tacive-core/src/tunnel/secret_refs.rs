@@ -1,6 +1,6 @@
-//! Runner-local secret reference parsing & resolution (`env:VAR`, `file:/path`).
+//! Tunnel-local secret reference parsing & resolution (`env:VAR`, `file:/path`).
 //!
-//! Resolved values never leave the customer's runner process.
+//! Resolved values never leave the customer's tunnel process.
 
 use std::io::Read as _;
 use std::path::{Component, Path};
@@ -20,13 +20,13 @@ pub enum SecretRef<'a> {
 pub enum SecretRefError {
     #[error("invalid secret reference syntax")]
     InvalidSyntax,
-    #[error("runner environment variable `{0}` is reserved and cannot be used as a secret ref")]
+    #[error("tunnel environment variable `{0}` is reserved and cannot be used as a secret ref")]
     ReservedEnv(String),
-    #[error("runner environment variable `{0}` is not set or empty")]
+    #[error("tunnel environment variable `{0}` is not set or empty")]
     MissingEnv(String),
-    #[error("runner secret file could not be opened or is not a regular file")]
+    #[error("tunnel secret file could not be opened or is not a regular file")]
     UnreadableFile,
-    #[error("runner secret file is empty or exceeds {MAX_SECRET_FILE_BYTES} bytes")]
+    #[error("tunnel secret file is empty or exceeds {MAX_SECRET_FILE_BYTES} bytes")]
     InvalidFileSize,
 }
 
@@ -43,7 +43,7 @@ impl<'a> SecretRef<'a> {
             if !is_valid_env_name(trimmed) {
                 return Err(SecretRefError::InvalidSyntax);
             }
-            if is_reserved_runner_env(trimmed) {
+            if is_reserved_tunnel_env(trimmed) {
                 return Err(SecretRefError::ReservedEnv(trimmed.to_owned()));
             }
             return Ok(Some(Self::Env(trimmed)));
@@ -210,8 +210,8 @@ fn is_valid_env_name(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn is_reserved_runner_env(name: &str) -> bool {
-    name.eq_ignore_ascii_case("TACIVE_RUNNER_TOKEN")
+fn is_reserved_tunnel_env(name: &str) -> bool {
+    name.eq_ignore_ascii_case("TACIVE_TUNNEL_TOKEN")
         || name.to_ascii_uppercase().starts_with("TACIVE_")
 }
 
@@ -260,7 +260,7 @@ mod tests {
         assert_eq!(resolved["token"], "api-token-123");
         assert_eq!(resolved["plain"], "untouched");
 
-        assert!(SecretRef::parse("env:TACIVE_RUNNER_TOKEN").is_err());
+        assert!(SecretRef::parse("env:TACIVE_TUNNEL_TOKEN").is_err());
         assert!(SecretRef::parse("env:TACIVE_CLOUD_URL").is_err());
         assert!(SecretRef::parse("env:BAD-NAME").is_err());
         assert!(SecretRef::parse("env:").is_err());

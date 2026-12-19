@@ -1,6 +1,6 @@
 //! Pluggable outbound HTTP transport used by [`HttpHandler`](crate::HttpHandler) and
 //! [`McpHandler`](crate::McpHandler), enabling `tacive-cloud` to delegate upstream HTTP/MCP
-//! calls through a BYO Private Runner while preserving all gateway policies and signing.
+//! calls through a BYO Private Tunnel while preserving all gateway policies and signing.
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
@@ -225,7 +225,7 @@ mod tests {
                 headers: self.response_headers.clone(),
                 body: stream,
                 log_attrs: BTreeMap::from([
-                    ("runnerId".to_owned(), serde_json::json!(7)),
+                    ("tunnelId".to_owned(), serde_json::json!(7)),
                     ("replicaId".to_owned(), serde_json::json!("rep-a")),
                 ]),
             })
@@ -326,7 +326,7 @@ mod tests {
 
         {
             let attrs = log_attrs.lock().unwrap();
-            assert_eq!(attrs.get("runnerId"), Some(&serde_json::json!(7)));
+            assert_eq!(attrs.get("tunnelId"), Some(&serde_json::json!(7)));
             assert_eq!(attrs.get("replicaId"), Some(&serde_json::json!("rep-a")));
         }
 

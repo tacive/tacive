@@ -1,6 +1,6 @@
-//! Local execution engine for `tacive-runner`:
+//! Local execution engine for `tacive-tunnel`:
 //! - Hardened streaming HTTP/MCP forwarder (immediate chunk flush, corporate CA trust, `RateHint`)
-//! - Native pooled Postgres & MySQL execution with `RunnerGuardrails` IP pinning & rotation
+//! - Native pooled Postgres & MySQL execution with `TunnelGuardrails` IP pinning & rotation
 //! - Non-overridable local guardrails (`TACIVE_READ_ONLY`, `HostAllowlist`, metadata/loopback block)
 
 use std::collections::{BTreeMap, HashMap};
@@ -14,9 +14,9 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use ring::digest::SHA256;
 #[cfg(test)]
-use tacive_core::runner::resolve_secret_value_with;
-use tacive_core::runner::{
-    DispatchHead, MAX_CHUNK_BYTES, RunnerDnsResolver, RunnerGuardrails, load_ca_certificates,
+use tacive_core::tunnel::resolve_secret_value_with;
+use tacive_core::tunnel::{
+    DispatchHead, MAX_CHUNK_BYTES, TunnelDnsResolver, TunnelGuardrails, load_ca_certificates,
     resolve_secret_value,
 };
 use tacive_core::{MemoryVaultStore, SecretSealer, Vault, parse_json_strict_no_dup_keys};
@@ -78,9 +78,9 @@ struct ActiveRequestControl {
     sql_handler: Option<Arc<CachedSqlHandler>>,
 }
 
-pub struct RunnerExecutor {
-    guardrails: Arc<RunnerGuardrails>,
-    dns_resolver: Arc<RunnerDnsResolver>,
+pub struct TunnelExecutor {
+    guardrails: Arc<TunnelGuardrails>,
+    dns_resolver: Arc<TunnelDnsResolver>,
     http_client: reqwest::Client,
     db_pools: TokioMutex<HashMap<String, CachedPoolEntry>>,
     active: Mutex<HashMap<String, ActiveRequestControl>>,
@@ -88,9 +88,9 @@ pub struct RunnerExecutor {
     env_overrides: Option<Arc<HashMap<String, String>>>,
 }
 
-impl RunnerExecutor {
-    pub fn new(guardrails: Arc<RunnerGuardrails>) -> anyhow::Result<Self> {
-        let dns_resolver = Arc::new(RunnerDnsResolver::new(Arc::clone(&guardrails)));
+impl TunnelExecutor {
+    pub fn new(guardrails: Arc<TunnelGuardrails>) -> anyhow::Result<Self> {
+        let dns_resolver = Arc::new(TunnelDnsResolver::new(Arc::clone(&guardrails)));
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
@@ -197,8 +197,8 @@ impl RunnerExecutor {
             let _ = out_tx
                 .send(StreamItem::Error {
                     status: 403,
-                    code: "runner_capability_disabled".to_owned(),
-                    message: format!("private runner does not allow `{handler_name}` sources"),
+                    code: "tunnel_capability_disabled".to_owned(),
+                    message: format!("private tunnel does not allow `{handler_name}` sources"),
                     retryable: false,
                 })
                 .await;
@@ -250,7 +250,7 @@ impl RunnerExecutor {
                         let _ = out_tx
                             .send(StreamItem::Error {
                                 status: 500,
-                                code: "runner_secret_error".to_owned(),
+                                code: "tunnel_secret_error".to_owned(),
                                 message: err.safe_message(),
                                 retryable: false,
                             })
@@ -290,7 +290,7 @@ impl RunnerExecutor {
                     .send(StreamItem::Error {
                         status: 400,
                         code: "unsupported_handler".to_owned(),
-                        message: format!("runner does not support handler `{other}`"),
+                        message: format!("tunnel does not support handler `{other}`"),
                         retryable: false,
                     })
                     .await;
@@ -354,7 +354,7 @@ impl RunnerExecutor {
             let _ = out_tx
                 .send(StreamItem::Error {
                     status: 403,
-                    code: "runner_target_blocked".to_owned(),
+                    code: "tunnel_target_blocked".to_owned(),
                     message: msg,
                     retryable: false,
                 })
@@ -362,7 +362,7 @@ impl RunnerExecutor {
             return;
         }
 
-        let mut headers = sanitize_runner_http_headers(&head.headers);
+        let mut headers = sanitize_tunnel_http_headers(&head.headers);
         apply_local_http_secrets(&head.config, resolved_secrets.as_ref(), &mut headers);
 
         let timeout = Duration::from_millis(head.timeout_ms.clamp(100, 300_000));
@@ -521,7 +521,7 @@ impl RunnerExecutor {
         let timeout = Duration::from_millis(head.timeout_ms.clamp(100, 300_000));
         let deadline = tokio::time::Instant::now() + timeout;
 
-        if path == "/__runner_preflight" {
+        if path == "/__tunnel_preflight" {
             let ctx = ControlCtx {
                 source_id: head.source_id.clone(),
                 config: Arc::new(head.config.clone()),
@@ -579,11 +579,11 @@ impl RunnerExecutor {
 
         let effective_read_only = self.guardrails.read_only || head.read_only;
         let caller = CallerIdentity {
-            subject: Some(format!("runner:{}", head.req_id)),
+            subject: Some(format!("tunnel:{}", head.req_id)),
             read_only: effective_read_only,
             ..Default::default()
         };
-        let runtime = Arc::new(RunnerLocalRuntime {
+        let runtime = Arc::new(TunnelLocalRuntime {
             deadline,
             secret: resolved_secrets,
         });
@@ -739,7 +739,7 @@ impl RunnerExecutor {
         self.guardrails
             .validate_and_resolve(&host, port)
             .await
-            .map_err(|m| HandlerError::new(StatusCode::FORBIDDEN, "runner_target_blocked", m))?;
+            .map_err(|m| HandlerError::new(StatusCode::FORBIDDEN, "tunnel_target_blocked", m))?;
 
         let fingerprint =
             compute_pool_fingerprint(source_id, handler_name, &effective_cfg, resolved_secret);
@@ -870,14 +870,14 @@ async fn forward_sql_cancel_on_handler(
     orig_req_id: &str,
     query_id: &str,
 ) -> Result<(), HandlerError> {
-    let runtime = Arc::new(RunnerLocalRuntime {
+    let runtime = Arc::new(TunnelLocalRuntime {
         deadline: tokio::time::Instant::now() + Duration::from_secs(5),
         secret: None,
     });
     let ctx = RequestCtx::new(
         source_id.to_owned(),
         CallerIdentity {
-            subject: Some(format!("runner:{orig_req_id}")),
+            subject: Some(format!("tunnel:{orig_req_id}")),
             ..Default::default()
         },
         Arc::new(config.clone()),
@@ -928,13 +928,13 @@ impl SlotReleaser for NoopSlotReleaser {
     fn release(&self, _slot_id: Uuid, _outcome: Option<tacive_sdk::ReleaseOutcome>) {}
 }
 
-struct RunnerLocalRuntime {
+struct TunnelLocalRuntime {
     deadline: tokio::time::Instant,
     secret: Option<serde_json::Value>,
 }
 
 #[async_trait]
-impl RuntimeHandle for RunnerLocalRuntime {
+impl RuntimeHandle for TunnelLocalRuntime {
     async fn admit(
         &self,
         _token_id: Option<&str>,
@@ -1095,7 +1095,7 @@ fn resolve_http_target_url(origin: &str, path: Option<&str>) -> Result<String, S
 
     let path_str = path.unwrap_or("").trim();
     if path_str.contains("://") {
-        return Err("absolute URLs are not permitted in runner request paths".to_owned());
+        return Err("absolute URLs are not permitted in tunnel request paths".to_owned());
     }
     let path_only = path_str.split('?').next().unwrap_or(path_str);
     if path_only.contains('\\')
@@ -1139,7 +1139,7 @@ fn resolve_http_target_url(origin: &str, path: Option<&str>) -> Result<String, S
     Ok(target.into())
 }
 
-fn sanitize_runner_http_headers(raw_headers: &[(String, String)]) -> HeaderMap {
+fn sanitize_tunnel_http_headers(raw_headers: &[(String, String)]) -> HeaderMap {
     let mut headers = HeaderMap::new();
     for (k, v) in raw_headers {
         let lower = k.trim().to_ascii_lowercase();
@@ -1184,7 +1184,7 @@ fn enforce_local_http_read_only(
         if !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
             return Err((
                 "read_only_violation",
-                format!("runner is in read-only mode and blocked HTTP {method}"),
+                format!("tunnel is in read-only mode and blocked HTTP {method}"),
             ));
         }
         return Ok(());
@@ -1197,20 +1197,20 @@ fn enforce_local_http_read_only(
         if *method != Method::POST {
             return Err((
                 "read_only_violation",
-                format!("runner is in read-only mode and blocked MCP {method}"),
+                format!("tunnel is in read-only mode and blocked MCP {method}"),
             ));
         }
         let parsed = parse_json_strict_no_dup_keys(body).map_err(|_| {
             (
                 "read_only_violation",
-                "runner is in read-only mode and requires a single JSON-RPC object for MCP POST"
+                "tunnel is in read-only mode and requires a single JSON-RPC object for MCP POST"
                     .to_owned(),
             )
         })?;
         let Some(obj) = parsed.as_object() else {
             return Err((
                 "read_only_violation",
-                "runner is in read-only mode and rejects batched/non-object MCP payloads"
+                "tunnel is in read-only mode and rejects batched/non-object MCP payloads"
                     .to_owned(),
             ));
         };
@@ -1231,7 +1231,7 @@ fn enforce_local_http_read_only(
         if !allowed_read {
             return Err((
                 "read_only_violation",
-                format!("runner is in read-only mode and blocked MCP `{rpc_method}`"),
+                format!("tunnel is in read-only mode and blocked MCP `{rpc_method}`"),
             ));
         }
     }
@@ -1359,7 +1359,7 @@ mod tests {
 
     #[tokio::test]
     async fn register_active_retains_query_id_and_cancels_on_none() {
-        let executor = RunnerExecutor::new(Arc::new(RunnerGuardrails::default())).unwrap();
+        let executor = TunnelExecutor::new(Arc::new(TunnelGuardrails::default())).unwrap();
         let head = DispatchHead {
             req_id: "req-q-1".to_owned(),
             source_id: "pg-src".to_owned(),

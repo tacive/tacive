@@ -30,8 +30,8 @@ RUN apt-get update \
 COPY --from=builder /out/tacive /usr/local/bin/tacive
 
 USER tacive
-ENV TACIVE_CLOUD_URL=wss://runners.tacive.cloud/v1/connect \
+ENV TACIVE_CLOUD_URL=wss://tunnels.tacive.cloud/v1/connect \
     TACIVE_CAPABILITIES=postgres,mysql,http,mcp \
     TACIVE_MAX_IN_FLIGHT=64
 
-ENTRYPOINT ["/usr/local/bin/tacive", "cloud", "runner"]
+ENTRYPOINT ["/usr/local/bin/tacive", "cloud", "tunnel"]

@@ -261,7 +261,7 @@ pub(crate) struct PinnedHost {
     host: String,
     port: u16,
     ttl: std::time::Duration,
-    guardrails: Option<std::sync::Arc<crate::runner::RunnerGuardrails>>,
+    guardrails: Option<std::sync::Arc<crate::tunnel::TunnelGuardrails>>,
     state: std::sync::RwLock<PinnedHostState>,
 }
 
@@ -280,7 +280,7 @@ impl PinnedHost {
     pub(crate) fn with_guardrails(
         host: &str,
         port: u16,
-        guardrails: std::sync::Arc<crate::runner::RunnerGuardrails>,
+        guardrails: std::sync::Arc<crate::tunnel::TunnelGuardrails>,
     ) -> Self {
         Self {
             host: host.trim().to_owned(),

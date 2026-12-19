@@ -190,9 +190,9 @@ impl MysqlHandler {
         })
     }
 
-    /// Enforce [`RunnerGuardrails`](crate::runner::RunnerGuardrails) before initializing
+    /// Enforce [`TunnelGuardrails`](crate::tunnel::TunnelGuardrails) before initializing
     /// or reusing MySQL connections.
-    pub fn with_guardrails(mut self, guardrails: Arc<crate::runner::RunnerGuardrails>) -> Self {
+    pub fn with_guardrails(mut self, guardrails: Arc<crate::tunnel::TunnelGuardrails>) -> Self {
         self.pinned = Some(PinnedHost::with_guardrails(
             &self.config.host,
             self.config.port,

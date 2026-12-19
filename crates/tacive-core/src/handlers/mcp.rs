@@ -35,7 +35,7 @@ use crate::governor::now_ms;
 use crate::handlers::db::add_governor_headers;
 use crate::handlers::http::{acquire_options_from_headers, strip_hop_by_hop};
 use crate::policy::flatten_json_attrs;
-use crate::runner::{
+use crate::tunnel::{
     OutboundHttpRequest, OutboundHttpResponse, OutboundHttpTransport, OutboundRequestBody,
     ReqwestOutboundTransport, read_stream_bytes_limited,
 };
@@ -306,7 +306,7 @@ impl McpHandler {
         })
     }
 
-    /// Override the outbound HTTP transport (e.g., to delegate through a BYO Private Runner).
+    /// Override the outbound HTTP transport (e.g., to delegate through a BYO Private Tunnel).
     pub fn with_transport(mut self, transport: Arc<dyn OutboundHttpTransport>) -> Self {
         self.transport = transport;
         self
@@ -479,8 +479,8 @@ impl McpHandler {
                 continue;
             }
 
-            if let Some(v) = resp.log_attrs.get("runnerId") {
-                ctx.log_attr("runnerId", v.clone());
+            if let Some(v) = resp.log_attrs.get("tunnelId") {
+                ctx.log_attr("tunnelId", v.clone());
             }
             if let Some(v) = resp.log_attrs.get("replicaId") {
                 ctx.log_attr("replicaId", v.clone());

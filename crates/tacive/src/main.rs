@@ -13,11 +13,11 @@ mod explain;
 mod init;
 mod mcp_cmd;
 mod prompt;
-#[cfg(feature = "cloud")]
-mod runner;
 mod term;
 #[cfg(feature = "tui")]
 mod top;
+#[cfg(feature = "cloud")]
+mod tunnel;
 mod update;
 mod wizard;
 
@@ -44,10 +44,10 @@ use mcp_cmd::McpPinArgs;
 use mcp_cmd::{McpCommand, run_mcp};
 #[cfg(feature = "tui")]
 use prompt::SelectOption;
-#[cfg(feature = "cloud")]
-use runner::{RunnerArgs, run_runner};
 #[cfg(feature = "tui")]
 use top::{TopArgs, run_top};
+#[cfg(feature = "cloud")]
+use tunnel::{TunnelArgs, run_tunnel};
 use update::{UpdateArgs, run_update};
 use wizard::{AddArgs, generate_ed25519_pair, run_add, run_add_preselected};
 
@@ -101,7 +101,7 @@ enum Command {
     /// Live terminal dashboard (disabled in this build; rebuild with --features tui).
     #[cfg(not(feature = "tui"))]
     Top,
-    /// Connect and operate resources in `tacive-cloud` (for example `tacive cloud runner`).
+    /// Connect and operate resources in `tacive-cloud` (for example `tacive cloud tunnel`).
     Cloud {
         #[command(subcommand)]
         action: CloudCommand,
@@ -163,12 +163,12 @@ enum Command {
 
 #[derive(Subcommand)]
 enum CloudCommand {
-    /// Run a private outbound runner connecting your VPC or host to `tacive-cloud`.
+    /// Run a private outbound tunnel connecting your VPC or host to `tacive-cloud`.
     #[cfg(feature = "cloud")]
-    Runner(RunnerArgs),
-    /// Private outbound runner (disabled in this build; rebuild with `--features cloud`).
+    Tunnel(TunnelArgs),
+    /// Private outbound tunnel (disabled in this build; rebuild with `--features cloud`).
     #[cfg(not(feature = "cloud"))]
-    Runner,
+    Tunnel,
 }
 
 #[derive(Subcommand)]
@@ -659,10 +659,10 @@ async fn run_cli(cmd: Command) -> anyhow::Result<()> {
         ),
         Command::Cloud { action } => match action {
             #[cfg(feature = "cloud")]
-            CloudCommand::Runner(args) => run_runner(args).await,
+            CloudCommand::Tunnel(args) => run_tunnel(args).await,
             #[cfg(not(feature = "cloud"))]
-            CloudCommand::Runner => anyhow::bail!(
-                "`tacive cloud runner` is not enabled in this build (recompile with `--features cloud`)"
+            CloudCommand::Tunnel => anyhow::bail!(
+                "`tacive cloud tunnel` is not enabled in this build (recompile with `--features cloud`)"
             ),
         },
         Command::Add(args) => run_add(args),
@@ -1122,28 +1122,28 @@ mod tests {
     }
 
     #[test]
-    fn cloud_runner_subcommand_parses_and_top_level_runner_is_rejected() {
-        assert!(Cli::try_parse_from(["tacive", "runner"]).is_err());
+    fn cloud_tunnel_subcommand_parses_and_top_level_tunnel_is_rejected() {
+        assert!(Cli::try_parse_from(["tacive", "tunnel"]).is_err());
 
         #[cfg(feature = "cloud")]
         {
             let cli = Cli::try_parse_from([
                 "tacive",
                 "cloud",
-                "runner",
+                "tunnel",
                 "--token",
-                "trn_live_test",
+                "ttn_live_test",
                 "--read-only",
             ])
-            .expect("tacive cloud runner should parse");
+            .expect("tacive cloud tunnel should parse");
             match cli.command {
                 Some(Command::Cloud {
-                    action: CloudCommand::Runner(args),
+                    action: CloudCommand::Tunnel(args),
                 }) => {
-                    assert_eq!(args.token.as_deref(), Some("trn_live_test"));
+                    assert_eq!(args.token.as_deref(), Some("ttn_live_test"));
                     assert!(args.read_only);
                 }
-                _ => panic!("expected Command::Cloud(CloudCommand::Runner)"),
+                _ => panic!("expected Command::Cloud(CloudCommand::Tunnel)"),
             }
         }
     }

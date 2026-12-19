@@ -17,9 +17,9 @@ pub mod net_guard;
 pub mod oauth_connect;
 pub mod policy;
 pub mod registry;
-pub mod runner;
 pub mod server;
 pub mod sidecars;
+pub mod tunnel;
 pub mod vault;
 
 pub use auth_providers::{AuthProviderFactory, AuthProviderRegistry};
@@ -62,18 +62,18 @@ pub use registry::{
     AccessLogEntry, AccessLogSink, MemoryAccessLogSink, SourceEntry, SourceRegistry,
     StderrAccessLogSink, StdoutAccessLogSink,
 };
-pub use runner::{
-    HostPattern, IpNet, OutboundByteStream, OutboundHttpRequest, OutboundHttpResponse,
-    OutboundHttpTransport, OutboundRequestBody, ReqwestOutboundTransport, RunnerDnsResolver,
-    RunnerGuardrails, SecretRef, SecretRefError, TunnelFrame, decode_frame, encode_frame,
-    has_secret_refs, load_ca_certificates, read_stream_bytes_limited, resolve_secret_value,
-    validate_secret_refs_value,
-};
 pub use server::{AppState, build_router};
 pub use sidecars::{
     RegisteredSidecar, SidecarConfig, SidecarMode, SidecarRegistry, SidecarSummary,
 };
 pub use tacive_sdk::QueryCancelForwarder;
+pub use tunnel::{
+    HostPattern, IpNet, OutboundByteStream, OutboundHttpRequest, OutboundHttpResponse,
+    OutboundHttpTransport, OutboundRequestBody, ReqwestOutboundTransport, SecretRef,
+    SecretRefError, TunnelDnsResolver, TunnelFrame, TunnelGuardrails, decode_frame, encode_frame,
+    has_secret_refs, load_ca_certificates, read_stream_bytes_limited, resolve_secret_value,
+    validate_secret_refs_value,
+};
 pub use vault::{
     FileVaultStore, MemoryVaultStore, OAuth2Grant, SealedBlob, SecretSealer, Vault, VaultLockGuard,
     VaultStore,

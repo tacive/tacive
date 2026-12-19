@@ -29,7 +29,7 @@ use crate::cache::{
 };
 use crate::governor::now_ms;
 use crate::policy::{JSON_ATTR_AMBIGUOUS_KEY, flatten_json_attrs, parse_json_strict_no_dup_keys};
-use crate::runner::{
+use crate::tunnel::{
     OutboundHttpRequest, OutboundHttpTransport, OutboundRequestBody, ReqwestOutboundTransport,
 };
 
@@ -351,8 +351,8 @@ impl Handler for HttpHandler {
 
         let (sent, feedback) = upstream_res;
         ctx.log_attr("upstreamMs", upstream_started.elapsed().as_millis() as u64);
-        if let Some(v) = sent.log_attrs.get("runnerId") {
-            ctx.log_attr("runnerId", v.clone());
+        if let Some(v) = sent.log_attrs.get("tunnelId") {
+            ctx.log_attr("tunnelId", v.clone());
         }
         if let Some(v) = sent.log_attrs.get("replicaId") {
             ctx.log_attr("replicaId", v.clone());
