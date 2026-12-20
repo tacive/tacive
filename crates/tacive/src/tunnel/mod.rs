@@ -298,14 +298,73 @@ pub async fn run_tunnel(args: TunnelArgs) -> anyhow::Result<()> {
         guardrails,
     };
 
-    eprintln!(
-        "[tacive-tunnel] Starting v{} (replica={}, capabilities={}, read_only={}, url={})",
-        cfg.tunnel_version,
-        cfg.replica_id,
-        cfg.guardrails.capabilities.join(","),
-        cfg.guardrails.read_only,
-        cfg.url
-    );
+    if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        let s = crate::term::TermStyle::for_stderr();
+        let endpoint_desc = if parsed_url.scheme() == "wss" {
+            format!(
+                "{}  {}",
+                s.underline_cyan(&cfg.url),
+                s.dim("(outbound TLS)")
+            )
+        } else {
+            s.underline_cyan(&cfg.url)
+        };
+        let mut allow_parts: Vec<String> = args
+            .resolved_allow_hosts()
+            .into_iter()
+            .map(|h| h.trim().to_owned())
+            .filter(|h| !h.is_empty())
+            .collect();
+        for c in args.resolved_allow_cidrs() {
+            let trimmed = c.trim();
+            if !trimmed.is_empty() {
+                allow_parts.push(trimmed.to_owned());
+            }
+        }
+        if cfg.guardrails.allow_loopback {
+            allow_parts.push("loopback".to_owned());
+        }
+        let allowlist_desc = if allow_parts.is_empty() {
+            "none (deny all)".to_owned()
+        } else {
+            allow_parts.join(", ")
+        };
+        let ceiling_desc = if cfg.guardrails.read_only {
+            s.green("read-only enforced locally")
+        } else {
+            "read-write (cloud policy enforced)".to_owned()
+        };
+
+        eprintln!();
+        eprintln!(
+            "{}",
+            s.header(
+                "tacive cloud tunnel",
+                &s.cyan(&format!("v{}", cfg.tunnel_version))
+            )
+        );
+        eprintln!();
+        eprintln!("{}", s.kv("Endpoint", &endpoint_desc));
+        eprintln!("{}", s.kv("Replica", &s.bold(&cfg.replica_id)));
+        eprintln!("{}", s.kv("Allowlist", &allowlist_desc));
+        eprintln!("{}", s.kv("Ceiling", &ceiling_desc));
+        eprintln!(
+            "{}",
+            s.kv("Capabilities", &cfg.guardrails.capabilities.join(", "))
+        );
+        eprintln!();
+        eprintln!("  {} Stop: {}", s.arrow(), s.dim("Ctrl+C"));
+        eprintln!();
+    } else {
+        eprintln!(
+            "[tacive-tunnel] Starting v{} (replica={}, capabilities={}, read_only={}, url={})",
+            cfg.tunnel_version,
+            cfg.replica_id,
+            cfg.guardrails.capabilities.join(","),
+            cfg.guardrails.read_only,
+            cfg.url
+        );
+    }
 
     client::run_tunnel_loop(cfg, executor, shutdown_rx).await
 }

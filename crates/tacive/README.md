@@ -20,9 +20,16 @@
 ## Install
 
 ```bash
-# macOS & Linux (prebuilt static/signed release binary + SHA-256 verification)
+# macOS & Linux (prebuilt binary + SHA-256 verification)
 curl -fsSL https://tacive.com/install.sh | sh
+```
 
+Prebuilt binaries and `SHA256SUMS.txt` are also attached to each [GitHub Release](https://github.com/tacive/tacive/releases). See [tacive.com/cli](https://tacive.com/cli) for interactive demos and command docs. Upgrade anytime with `tacive update`.
+
+<details>
+<summary><strong>Advanced: Install with Cargo</strong></summary>
+
+```bash
 # Fast prebuilt binary via cargo-binstall (from GitHub Releases)
 cargo binstall tacive
 
@@ -30,7 +37,7 @@ cargo binstall tacive
 cargo install tacive
 ```
 
-Prebuilt binaries and `SHA256SUMS.txt` are also attached to each [GitHub Release](https://github.com/tacive/tacive/releases). Upgrade anytime with `tacive update`.
+</details>
 
 ## Quick start
 
@@ -62,14 +69,18 @@ Use it from any MCP client via `mcp.json`:
 
 | Command | Purpose |
 |---|---|
+| `tacive cloud ...` | Operate tacive Cloud (`login`, `logout`, `status`, `sources`, `sessions`, `tunnels`, `budgets`, `api`, `tunnel`) |
 | `tacive init` | Generate `.env` secrets, `tacive.toml`, and `.gitignore` entries |
 | `tacive add` | Add a source from the bundled connector catalog |
 | `tacive serve` | Run the governed HTTP gateway and `POST /mcp` |
+| `tacive status` | Inspect live health and Governor snapshots for a running gateway |
+| `tacive logs` | Query recent access logs from a running gateway |
 | `tacive mcp serve` | Run a stdio MCP server (attaches to a running `tacive serve` or runs in-process) |
 | `tacive top` | Live terminal UI for traffic, Governors, and logs |
 | `tacive check` | Validate a config file |
 | `tacive explain` | Explain why a policy allows or denies a request |
 | `tacive agents` | Generate, sync, or check `AGENTS.md`, `CLAUDE.md`, and Copilot instructions |
+| `tacive completions <shell>` | Generate shell completions for `bash`, `zsh`, `fish`, or `powershell` |
 | `tacive update` | Self-update the `tacive` binary from GitHub Releases |
 | `tacive connect` | Run an OAuth2 connect flow and seal tokens in the Vault |
 | `tacive keygen` / `tacive token mint` | Generate signing keys and mint scoped `tc_at_` access tokens |

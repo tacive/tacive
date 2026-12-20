@@ -4,7 +4,8 @@ set -eu
 # Official tacive installer (macOS & Linux).
 # Usage:
 #   curl -fsSL https://tacive.com/install.sh | sh
-#   curl -fsSL https://tacive.com/install.sh | sh -s -- --version v0.1.0 --no-modify-path
+#   curl -fsSL https://tacive.com/install | sh
+#   curl -fsSL https://tacive.com/install.sh | sh -s -- --version v0.2.0 --no-modify-path
 
 TACIVE_REPO="${TACIVE_REPO:-tacive/tacive}"
 INSTALL_DIR="${TACIVE_INSTALL_DIR:-${HOME}/.tacive/bin}"
@@ -128,15 +129,42 @@ detect_target() {
 }
 
 resolve_latest_tag() {
+  latest_url="https://github.com/${TACIVE_REPO}/releases/latest"
+  effective_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+    --proto '=https' --tlsv1.2 \
+    "$latest_url" 2>/dev/null || true)"
+
+  case "$effective_url" in
+    *"/releases/tag/"*)
+      tag="${effective_url##*/releases/tag/}"
+      tag="${tag%%\?*}"
+      tag="${tag%%#*}"
+      tag="${tag%/}"
+      if [ -n "$tag" ]; then
+        printf '%s' "$tag"
+        return 0
+      fi
+      ;;
+  esac
+
   api_url="https://api.github.com/repos/${TACIVE_REPO}/releases/latest"
   response="$(curl -fsSL \
+    --proto '=https' --tlsv1.2 \
     -H "Accept: application/vnd.github+json" \
     -H "User-Agent: tacive-installer" \
     "$api_url")" || err "failed to query latest release from $api_url"
 
   tag="$(printf '%s' "$response" \
     | tr -d '\r\n' \
-    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+    | awk '{
+        if (match($0, /"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"/)) {
+          s = substr($0, RSTART, RLENGTH)
+          sub(/^"tag_name"[[:space:]]*:[[:space:]]*"/, "", s)
+          sub(/"$/, "", s)
+          print s
+          exit
+        }
+      }')"
   [ -n "$tag" ] || err "could not parse tag_name from GitHub Releases response"
   printf '%s' "$tag"
 }
@@ -277,4 +305,4 @@ if ! path_contains_dir "$INSTALL_DIR"; then
   fi
 fi
 
-log "Run 'tacive init' in a workspace to get started."
+log "Run 'tacive init' (self-hosted) or 'tacive cloud login' (tacive Cloud) to get started."
