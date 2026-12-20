@@ -155,6 +155,105 @@ pub struct FilesSourceConfig {
 }
 
 impl FilesSourceConfig {
+    /// Parse a `FilesSourceConfig` explicitly from a JSON object without generic serde
+    /// deserialization, rejecting unknown-typed fields and bounding numeric conversions.
+    pub fn from_json_value(
+        value: &Value,
+        default_protocol: Option<FileProtocol>,
+    ) -> Result<Self, String> {
+        let empty = serde_json::Map::new();
+        let map = match value {
+            Value::Object(obj) => obj,
+            Value::Null => &empty,
+            _ => return Err("files config must be a JSON object".to_owned()),
+        };
+
+        let opt_string = |key: &str| -> Result<Option<String>, String> {
+            match map.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => Ok(Some(s.clone())),
+                Some(_) => Err(format!("field `{key}` must be a string")),
+            }
+        };
+        let bool_or = |key: &str, default: bool| -> Result<bool, String> {
+            match map.get(key) {
+                None | Some(Value::Null) => Ok(default),
+                Some(Value::Bool(b)) => Ok(*b),
+                Some(_) => Err(format!("field `{key}` must be a boolean")),
+            }
+        };
+        let u64_or = |key: &str, default: u64| -> Result<u64, String> {
+            match map.get(key) {
+                None | Some(Value::Null) => Ok(default),
+                Some(Value::Number(n)) => n
+                    .as_u64()
+                    .ok_or_else(|| format!("field `{key}` must be a non-negative integer")),
+                Some(_) => Err(format!("field `{key}` must be a non-negative integer")),
+            }
+        };
+        let u16_or = |key: &str, default: u16| -> Result<u16, String> {
+            let n = u64_or(key, u64::from(default))?;
+            u16::try_from(n).map_err(|_| format!("field `{key}` must be between 0 and 65535"))
+        };
+        let usize_or = |key: &str, default: usize| -> Result<usize, String> {
+            let n = u64_or(key, default as u64)?;
+            usize::try_from(n).map_err(|_| format!("field `{key}` is out of range"))
+        };
+        let opt_usize = |key: &str| -> Result<Option<usize>, String> {
+            match map.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::Number(n)) => {
+                    let raw = n
+                        .as_u64()
+                        .ok_or_else(|| format!("field `{key}` must be a non-negative integer"))?;
+                    usize::try_from(raw)
+                        .map(Some)
+                        .map_err(|_| format!("field `{key}` is out of range"))
+                }
+                Some(_) => Err(format!("field `{key}` must be a non-negative integer")),
+            }
+        };
+
+        let protocol = match map.get("protocol") {
+            None | Some(Value::Null) => {
+                default_protocol.ok_or_else(|| "missing required field `protocol`".to_owned())?
+            }
+            Some(Value::String(raw)) => match raw.as_str() {
+                "s3" => FileProtocol::S3,
+                "sftp" => FileProtocol::Sftp,
+                other => {
+                    return Err(format!(
+                        "unsupported file protocol `{other}` (expected `s3` or `sftp`)"
+                    ));
+                }
+            },
+            Some(_) => return Err("field `protocol` must be a string (`s3` or `sftp`)".to_owned()),
+        };
+
+        Ok(Self {
+            protocol,
+            bucket: opt_string("bucket")?,
+            region: opt_string("region")?,
+            endpoint: opt_string("endpoint")?,
+            path_style: bool_or("path_style", false)?,
+            access_key_id: opt_string("access_key_id")?,
+            host: opt_string("host")?,
+            port: u16_or("port", default_sftp_port())?,
+            username: opt_string("username")?,
+            host_key_fingerprint: opt_string("host_key_fingerprint")?,
+            verify_host_key: bool_or("verify_host_key", true)?,
+            max_connections: opt_usize("max_connections")?,
+            root_prefix: opt_string("root_prefix")?,
+            read_only: bool_or("read_only", true)?,
+            max_list_entries: usize_or("max_list_entries", DEFAULT_MAX_LIST_ENTRIES)?,
+            max_read_bytes: usize_or("max_read_bytes", DEFAULT_MAX_READ_BYTES)?,
+            max_write_bytes: usize_or("max_write_bytes", DEFAULT_MAX_WRITE_BYTES)?,
+            max_stream_bytes: u64_or("max_stream_bytes", DEFAULT_MAX_STREAM_BYTES)?,
+            timeout_ms: u64_or("timeout_ms", DEFAULT_FILE_TIMEOUT_MS)?,
+            stream_timeout_ms: u64_or("stream_timeout_ms", DEFAULT_STREAM_TIMEOUT_MS)?,
+        })
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.max_list_entries == 0 || self.max_list_entries > MAX_LIST_ENTRIES_LIMIT {
             return Err(format!(

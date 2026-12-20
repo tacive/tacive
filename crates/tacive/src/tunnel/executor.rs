@@ -630,8 +630,8 @@ impl TunnelExecutor {
         out_tx: mpsc::Sender<StreamItem>,
         mut cancel_rx: watch::Receiver<bool>,
     ) {
-        let mut files_cfg: tacive_core::FilesSourceConfig =
-            match serde_json::from_value(head.config.clone()) {
+        let mut files_cfg =
+            match tacive_core::FilesSourceConfig::from_json_value(&head.config, None) {
                 Ok(c) => c,
                 Err(e) => {
                     let _ = out_tx

@@ -182,12 +182,8 @@ impl Connector for S3FilesConnector {
     }
 
     fn resolve(&self, inputs: &serde_json::Value) -> Result<ResolvedSource, ValidationError> {
-        let mut obj = inputs.clone();
-        if let Some(map) = obj.as_object_mut() {
-            map.entry("protocol".to_owned())
-                .or_insert_with(|| serde_json::Value::String("s3".to_owned()));
-        }
-        let cfg: FilesSourceConfig = serde_json::from_value(obj)?;
+        let cfg = FilesSourceConfig::from_json_value(inputs, Some(FileProtocol::S3))
+            .map_err(ValidationError::new)?;
         if cfg.protocol != FileProtocol::S3 {
             return Err(ValidationError::new("s3 connector requires protocol `s3`"));
         }
@@ -392,12 +388,8 @@ impl Connector for SftpFilesConnector {
     }
 
     fn resolve(&self, inputs: &serde_json::Value) -> Result<ResolvedSource, ValidationError> {
-        let mut obj = inputs.clone();
-        if let Some(map) = obj.as_object_mut() {
-            map.entry("protocol".to_owned())
-                .or_insert_with(|| serde_json::Value::String("sftp".to_owned()));
-        }
-        let cfg: FilesSourceConfig = serde_json::from_value(obj)?;
+        let cfg = FilesSourceConfig::from_json_value(inputs, Some(FileProtocol::Sftp))
+            .map_err(ValidationError::new)?;
         if cfg.protocol != FileProtocol::Sftp {
             return Err(ValidationError::new(
                 "sftp connector requires protocol `sftp`",

@@ -25,7 +25,7 @@ use crate::envelope::ResolverMode;
 use crate::governor::GovernorHandle;
 use crate::handlers::HttpHandler;
 #[cfg(feature = "files")]
-use crate::handlers::{FilesHandler, FilesSourceConfig};
+use crate::handlers::{FileProtocol, FilesHandler, FilesSourceConfig};
 #[cfg(feature = "mcp")]
 use crate::handlers::{McpHandler, McpSourceConfig};
 #[cfg(feature = "mysql")]
@@ -913,22 +913,12 @@ pub async fn build_source_entry_with_policy(
         }
         #[cfg(feature = "files")]
         "files" => {
-            let mut settings = if cfg.settings.is_null() {
-                serde_json::json!({})
-            } else {
-                cfg.settings.clone()
+            let default_protocol = match cfg.connector.as_deref() {
+                Some("s3") => Some(FileProtocol::S3),
+                Some("sftp") => Some(FileProtocol::Sftp),
+                _ => None,
             };
-            if let Some(obj) = settings.as_object_mut()
-                && !obj.get("protocol").is_some_and(|v| !v.is_null())
-                && let Some(conn) = cfg.connector.as_deref()
-                && matches!(conn, "s3" | "sftp")
-            {
-                obj.insert(
-                    "protocol".to_owned(),
-                    serde_json::Value::String(conn.to_owned()),
-                );
-            }
-            let files_cfg: FilesSourceConfig = serde_json::from_value(settings)
+            let files_cfg = FilesSourceConfig::from_json_value(&cfg.settings, default_protocol)
                 .map_err(|e| SourceBuildError::Validation(format!("invalid files config: {e}")))?;
             Arc::new(
                 FilesHandler::new_with_policy(

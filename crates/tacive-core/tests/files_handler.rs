@@ -2709,3 +2709,92 @@ async fn put_object_enforces_file_bytes_policy_content_length_and_s3_complete_if
     );
     assert_eq!(mock.multipart_aborted.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn files_source_config_from_json_value_parses_defaults_and_rejects_bad_types() {
+    use tacive_core::FileProtocol;
+    use tacive_core::handlers::files::{
+        DEFAULT_FILE_TIMEOUT_MS, DEFAULT_MAX_LIST_ENTRIES, DEFAULT_MAX_READ_BYTES,
+        DEFAULT_MAX_STREAM_BYTES, DEFAULT_MAX_WRITE_BYTES, DEFAULT_STREAM_TIMEOUT_MS,
+    };
+
+    // 1. S3 full config
+    let s3 = FilesSourceConfig::from_json_value(
+        &json!({
+            "protocol": "s3",
+            "bucket": "my-bucket",
+            "region": "us-west-2",
+            "endpoint": "https://s3.example.com",
+            "path_style": true,
+            "access_key_id": "AKIA",
+            "root_prefix": "/tenant",
+            "read_only": false,
+            "max_list_entries": 250,
+            "max_read_bytes": 1024,
+            "max_write_bytes": 2048,
+            "max_stream_bytes": 4096,
+            "timeout_ms": 5000,
+            "stream_timeout_ms": 60000
+        }),
+        None,
+    )
+    .unwrap();
+    assert_eq!(s3.protocol, FileProtocol::S3);
+    assert_eq!(s3.bucket.as_deref(), Some("my-bucket"));
+    assert_eq!(s3.region.as_deref(), Some("us-west-2"));
+    assert!(s3.path_style);
+    assert!(!s3.read_only);
+    assert_eq!(s3.max_list_entries, 250);
+    assert_eq!(s3.max_read_bytes, 1024);
+    assert_eq!(s3.max_write_bytes, 2048);
+    assert_eq!(s3.max_stream_bytes, 4096);
+    assert_eq!(s3.timeout_ms, 5000);
+    assert_eq!(s3.stream_timeout_ms, 60000);
+
+    // 2. SFTP with defaults and default_protocol fallback
+    let sftp = FilesSourceConfig::from_json_value(
+        &json!({
+            "host": "sftp.example.com",
+            "username": "alice",
+            "max_connections": null
+        }),
+        Some(FileProtocol::Sftp),
+    )
+    .unwrap();
+    assert_eq!(sftp.protocol, FileProtocol::Sftp);
+    assert_eq!(sftp.host.as_deref(), Some("sftp.example.com"));
+    assert_eq!(sftp.port, 22);
+    assert!(sftp.verify_host_key);
+    assert!(sftp.read_only);
+    assert_eq!(sftp.max_connections, None);
+    assert_eq!(sftp.max_list_entries, DEFAULT_MAX_LIST_ENTRIES);
+    assert_eq!(sftp.max_read_bytes, DEFAULT_MAX_READ_BYTES);
+    assert_eq!(sftp.max_write_bytes, DEFAULT_MAX_WRITE_BYTES);
+    assert_eq!(sftp.max_stream_bytes, DEFAULT_MAX_STREAM_BYTES);
+    assert_eq!(sftp.timeout_ms, DEFAULT_FILE_TIMEOUT_MS);
+    assert_eq!(sftp.stream_timeout_ms, DEFAULT_STREAM_TIMEOUT_MS);
+
+    // 3. Rejects non-object, missing/invalid protocol, and wrong field types
+    assert!(FilesSourceConfig::from_json_value(&json!(["bad"]), Some(FileProtocol::S3)).is_err());
+    assert!(FilesSourceConfig::from_json_value(&json!({}), None).is_err());
+    assert!(FilesSourceConfig::from_json_value(&json!({ "protocol": "ftp" }), None).is_err());
+    assert!(
+        FilesSourceConfig::from_json_value(&json!({ "protocol": "sftp", "port": "22" }), None)
+            .is_err()
+    );
+    assert!(
+        FilesSourceConfig::from_json_value(
+            &json!({ "protocol": "s3", "max_write_bytes": -1 }),
+            None
+        )
+        .is_err()
+    );
+    assert!(
+        FilesSourceConfig::from_json_value(&json!({ "protocol": "s3", "read_only": "yes" }), None)
+            .is_err()
+    );
+    assert!(
+        FilesSourceConfig::from_json_value(&json!({ "protocol": "s3", "bucket": 123 }), None)
+            .is_err()
+    );
+}
