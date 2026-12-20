@@ -16,13 +16,14 @@ name = "tacive"
 path = "src/main.rs"
 
 [features]
-default = ["tui", "cloud", "postgres", "mysql", "mcp", "sidecar"]
+default = ["tui", "cloud", "postgres", "mysql", "mcp", "sidecar", "files"]
 tui = ["dep:ratatui", "dep:crossterm", "dep:tokio-tungstenite", "dep:futures-util"]
 cloud = ["dep:tokio-tungstenite", "dep:futures-util", "dep:rustls", "dep:async-trait", "dep:bytes", "dep:url"]
 postgres = ["tacive-core/postgres"]
 mysql = ["tacive-core/mysql"]
 mcp = ["tacive-core/mcp"]
 sidecar = ["tacive-core/sidecar"]
+files = ["tacive-core/files"]
 vendored-tls = ["tacive-core/vendored-tls"]
 full = ["tui", "cloud", "tacive-core/full"]
 

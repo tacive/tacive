@@ -543,7 +543,7 @@ fn canonicalize_query(raw_query: &str) -> String {
         .join("&")
 }
 
-fn aws_uri_encode(input: &str) -> String {
+pub(crate) fn aws_uri_encode(input: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(input.len());
     for &b in input.as_bytes() {
@@ -558,7 +558,7 @@ fn aws_uri_encode(input: &str) -> String {
     out
 }
 
-fn now_utc_stamps() -> (String, String) {
+pub(crate) fn now_utc_stamps() -> (String, String) {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

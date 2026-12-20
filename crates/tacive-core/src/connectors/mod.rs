@@ -1,6 +1,8 @@
 //! Registry combining official Rust connectors and declarative `.toml` connectors.
 
 pub mod declarative;
+#[cfg(feature = "files")]
+pub mod files;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 #[cfg(feature = "mysql")]
@@ -19,6 +21,8 @@ use anyhow::Context as _;
 use tacive_sdk::{Connector, ConnectorManifest};
 
 use self::declarative::DeclarativeConnector;
+#[cfg(feature = "files")]
+use self::files::{S3FilesConnector, SftpFilesConnector};
 #[cfg(feature = "mcp")]
 use self::mcp::McpConnector;
 #[cfg(feature = "mysql")]
@@ -69,6 +73,11 @@ impl ConnectorRegistry {
         reg.register(Arc::new(MysqlConnector));
         #[cfg(feature = "sidecar")]
         reg.register(Arc::new(SidecarConnector));
+        #[cfg(feature = "files")]
+        {
+            reg.register(Arc::new(S3FilesConnector));
+            reg.register(Arc::new(SftpFilesConnector));
+        }
         reg
     }
 

@@ -29,10 +29,13 @@ jsonwebtoken = "9"
 mysql_async = { version = "0.36", default-features = false, features = ["minimal", "native-tls-tls"] }
 openssl = "0.10"
 postgres-openssl = "0.5"
+quick-xml = "0.42"
 ratatui = "0.29"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls", "rustls-tls-native-roots", "json"] }
 ring = "0.17"
+russh = { version = "0.65", default-features = false, features = ["ring"] }
+russh-sftp = "4.0"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

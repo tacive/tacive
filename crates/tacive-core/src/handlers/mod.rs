@@ -7,6 +7,8 @@
     feature = "sidecar"
 ))]
 pub mod db;
+#[cfg(feature = "files")]
+pub mod files;
 pub mod http;
 #[cfg(feature = "mcp")]
 pub mod mcp;
@@ -21,6 +23,10 @@ pub mod sql_policy;
 
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 pub use self::db::DbSslMode;
+#[cfg(feature = "files")]
+pub use self::files::{
+    FileProtocol, FilesHandler, FilesSourceConfig, SftpHostResolver, apply_object_security_headers,
+};
 pub use self::http::HttpHandler;
 #[cfg(feature = "mcp")]
 pub use self::mcp::{McpHandler, McpPinMode, McpSourceConfig};

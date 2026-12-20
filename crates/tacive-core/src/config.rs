@@ -24,6 +24,8 @@ use crate::connectors::ConnectorRegistry;
 use crate::envelope::ResolverMode;
 use crate::governor::GovernorHandle;
 use crate::handlers::HttpHandler;
+#[cfg(feature = "files")]
+use crate::handlers::{FilesHandler, FilesSourceConfig};
 #[cfg(feature = "mcp")]
 use crate::handlers::{McpHandler, McpSourceConfig};
 #[cfg(feature = "mysql")]
@@ -221,6 +223,8 @@ impl SourceConfig {
                 ("secret.access_key_id_env", &sec.access_key_id_env),
                 ("secret.secret_access_key_env", &sec.secret_access_key_env),
                 ("secret.session_token_env", &sec.session_token_env),
+                ("secret.private_key_env", &sec.private_key_env),
+                ("secret.passphrase_env", &sec.passphrase_env),
             ] {
                 if val.as_deref().is_some_and(|s| !s.trim().is_empty()) {
                     return Err(format!("`{field}` cannot be set via runtime HTTP API"));
@@ -319,6 +323,14 @@ pub struct SecretConfig {
     pub session_token: Option<String>,
     #[serde(default)]
     pub session_token_env: Option<String>,
+    #[serde(default)]
+    pub private_key: Option<String>,
+    #[serde(default)]
+    pub private_key_env: Option<String>,
+    #[serde(default)]
+    pub passphrase: Option<String>,
+    #[serde(default)]
+    pub passphrase_env: Option<String>,
 }
 
 impl std::fmt::Debug for SecretConfig {
@@ -345,6 +357,16 @@ impl std::fmt::Debug for SecretConfig {
                 &self.session_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("session_token_env", &self.session_token_env)
+            .field(
+                "private_key",
+                &self.private_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("private_key_env", &self.private_key_env)
+            .field(
+                "passphrase",
+                &self.passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("passphrase_env", &self.passphrase_env)
             .finish()
     }
 }
@@ -889,6 +911,44 @@ pub async fn build_source_entry_with_policy(
                     .to_owned(),
             ));
         }
+        #[cfg(feature = "files")]
+        "files" => {
+            let mut settings = if cfg.settings.is_null() {
+                serde_json::json!({})
+            } else {
+                cfg.settings.clone()
+            };
+            if let Some(obj) = settings.as_object_mut()
+                && !obj.get("protocol").is_some_and(|v| !v.is_null())
+                && let Some(conn) = cfg.connector.as_deref()
+                && matches!(conn, "s3" | "sftp")
+            {
+                obj.insert(
+                    "protocol".to_owned(),
+                    serde_json::Value::String(conn.to_owned()),
+                );
+            }
+            let files_cfg: FilesSourceConfig = serde_json::from_value(settings)
+                .map_err(|e| SourceBuildError::Validation(format!("invalid files config: {e}")))?;
+            Arc::new(
+                FilesHandler::new_with_policy(
+                    id.to_owned(),
+                    files_cfg,
+                    http_client.clone(),
+                    Arc::clone(vault),
+                    cfg.limits.max_concurrent,
+                    block_private_upstreams,
+                )
+                .map_err(SourceBuildError::Validation)?,
+            )
+        }
+        #[cfg(not(feature = "files"))]
+        "files" => {
+            return Err(SourceBuildError::Validation(
+                "handler `files` is not enabled in this build (recompile with `--features files`)"
+                    .to_owned(),
+            ));
+        }
         other => {
             return Err(SourceBuildError::Validation(format!(
                 "unsupported handler `{other}`"
@@ -999,6 +1059,18 @@ pub async fn build_source_entry_with_policy(
             secret.session_token_env.as_deref(),
         ) {
             obj.insert("session_token".to_owned(), serde_json::Value::String(st));
+        }
+        if let Some(pk) = resolve_optional_secret(
+            secret.private_key.as_deref(),
+            secret.private_key_env.as_deref(),
+        ) {
+            obj.insert("private_key".to_owned(), serde_json::Value::String(pk));
+        }
+        if let Some(pp) = resolve_optional_secret(
+            secret.passphrase.as_deref(),
+            secret.passphrase_env.as_deref(),
+        ) {
+            obj.insert("passphrase".to_owned(), serde_json::Value::String(pp));
         }
         if !obj.is_empty() {
             vault
