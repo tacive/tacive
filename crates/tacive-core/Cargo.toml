@@ -12,14 +12,15 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-default = ["postgres", "mysql", "mcp", "sidecar"]
+default = ["postgres", "mysql", "mcp", "sidecar", "files"]
 sql = ["dep:sqlparser"]
 postgres = ["sql", "dep:tokio-postgres", "dep:deadpool-postgres", "dep:postgres-openssl", "dep:openssl"]
 mysql = ["sql", "dep:mysql_async", "dep:openssl"]
 mcp = []
 sidecar = ["sql", "mcp"]
+files = ["dep:quick-xml", "dep:russh", "dep:russh-sftp"]
 vendored-tls = ["openssl?/vendored"]
-full = ["postgres", "mysql", "mcp", "sidecar"]
+full = ["postgres", "mysql", "mcp", "sidecar", "files"]
 
 [dependencies]
 anyhow.workspace = true
@@ -36,15 +37,18 @@ jsonwebtoken.workspace = true
 mysql_async = { workspace = true, optional = true }
 openssl = { workspace = true, optional = true }
 postgres-openssl = { workspace = true, optional = true }
+quick-xml = { workspace = true, optional = true }
 regex.workspace = true
 reqwest.workspace = true
 ring.workspace = true
+russh = { workspace = true, optional = true }
+russh-sftp = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sqlparser = { workspace = true, optional = true }
 tacive-sdk.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "sync", "net", "macros"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "sync", "net", "macros", "io-util"] }
 tokio-postgres = { workspace = true, optional = true }
 toml.workspace = true
 url.workspace = true

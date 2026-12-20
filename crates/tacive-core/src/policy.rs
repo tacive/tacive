@@ -172,6 +172,7 @@ enum CompiledAction {
 enum CompiledResource {
     Any,
     HttpPath { segments: Vec<String>, rest: bool },
+    FilePath { segments: Vec<String>, rest: bool },
     Glob(String),
 }
 
@@ -1030,11 +1031,15 @@ fn validate_json_statement(
                     format!("Policy statement exceeds max {POLICY_MAX_RESOURCES} resources."),
                 ));
             }
+            let all_file_actions = !actions.is_empty()
+                && actions
+                    .iter()
+                    .all(|a| normalize_action(a).starts_with("file:"));
             for (idx, elem) in arr.iter().enumerate() {
                 let elem_path = format!("{path}.resources[{idx}]");
                 match elem.as_str() {
                     Some(raw) => {
-                        if let Err(msg) = compile_resource(raw) {
+                        if let Err(msg) = compile_resource_for_actions(raw, all_file_actions) {
                             errors.push(PolicyDiagnostic::error(
                                 "invalid_resource",
                                 elem_path,
@@ -1231,8 +1236,13 @@ fn validate_typed_statement(
         ));
     }
 
+    let all_file_actions = !stmt.actions.is_empty()
+        && stmt
+            .actions
+            .iter()
+            .all(|a| normalize_action(a).starts_with("file:"));
     for (idx, raw) in stmt.resources.iter().enumerate() {
-        if let Err(msg) = compile_resource(raw) {
+        if let Err(msg) = compile_resource_for_actions(raw, all_file_actions) {
             errors.push(PolicyDiagnostic::error(
                 "invalid_resource",
                 format!("{path}.resources[{idx}]"),
@@ -1292,6 +1302,8 @@ fn collect_policy_warnings(
         let norm_actions: Vec<String> = stmt.actions.iter().map(|a| normalize_action(a)).collect();
         let all_http_actions =
             !norm_actions.is_empty() && norm_actions.iter().all(|a| a.starts_with("http:"));
+        let all_file_actions =
+            !norm_actions.is_empty() && norm_actions.iter().all(|a| a.starts_with("file:"));
 
         if let Some(hint) = normalized_hint.as_deref() {
             for (a_idx, action) in norm_actions.iter().enumerate() {
@@ -1321,6 +1333,22 @@ fn collect_policy_warnings(
                         Some(idx),
                         format!(
                             "HTTP resource `{trimmed}` does not start with `/`; HTTP paths typically look like `/v1/**`."
+                        ),
+                    ));
+                }
+            }
+        }
+
+        if all_file_actions {
+            for (r_idx, res) in stmt.resources.iter().enumerate() {
+                let trimmed = res.trim();
+                if trimmed != "*" && !trimmed.starts_with('/') {
+                    warnings.push(PolicyDiagnostic::warning(
+                        "file_resource_missing_slash",
+                        format!("{stmt_path}.resources[{r_idx}]"),
+                        Some(idx),
+                        format!(
+                            "File resource `{trimmed}` does not start with `/`; file paths typically look like `/outbound/**`."
                         ),
                     ));
                 }
@@ -1392,7 +1420,7 @@ fn collect_policy_warnings(
         let compiled_resources: Vec<CompiledResource> = stmt
             .resources
             .iter()
-            .filter_map(|r| compile_resource(r).ok())
+            .filter_map(|r| compile_resource_for_actions(r, all_file_actions).ok())
             .collect();
 
         if stmt.effect == PolicyEffect::Deny && stmt.when.is_empty() {
@@ -1469,7 +1497,7 @@ fn compiled_resource_covers(deny: &CompiledResource, allow_raw: &str) -> bool {
             let Ok(CompiledResource::HttpPath {
                 segments: allow_segs,
                 rest: allow_rest,
-            }) = compile_resource(allow_raw)
+            }) = compile_resource_for_actions(allow_raw, false)
             else {
                 return false;
             };
@@ -1486,6 +1514,41 @@ fn compiled_resource_covers(deny: &CompiledResource, allow_raw: &str) -> bool {
                         .iter()
                         .zip(allow_segs.iter())
                         .all(|(ds, asg)| ds == "*" || ds == asg)
+            }
+        }
+        CompiledResource::FilePath {
+            segments: deny_segs,
+            rest: deny_rest,
+        } => {
+            if !allow_raw.starts_with('/') {
+                return false;
+            }
+            if *deny_rest && deny_segs.is_empty() {
+                return true;
+            }
+            if !allow_raw.contains('*') {
+                return resource_matches(deny, allow_raw, false);
+            }
+            let Ok(CompiledResource::FilePath {
+                segments: allow_segs,
+                rest: allow_rest,
+            }) = compile_resource_for_actions(allow_raw, true)
+            else {
+                return false;
+            };
+            if *deny_rest {
+                allow_segs.len() >= deny_segs.len()
+                    && deny_segs
+                        .iter()
+                        .zip(allow_segs.iter())
+                        .all(|(ds, asg)| ds == asg || segment_glob_matches(ds, asg))
+            } else {
+                !allow_rest
+                    && allow_segs.len() == deny_segs.len()
+                    && deny_segs
+                        .iter()
+                        .zip(allow_segs.iter())
+                        .all(|(ds, asg)| ds == asg || segment_glob_matches(ds, asg))
             }
         }
         CompiledResource::Glob(pat) => {
@@ -1800,7 +1863,10 @@ fn statement_matches(
     }
 
     let case_insensitive_glob = normalized_action == "*" || normalized_action.starts_with("sql:");
-    let resource_ok = if stmt.effect == PolicyEffect::Deny && is_ambiguous_http_path(resource) {
+    let resource_ok = if stmt.effect == PolicyEffect::Deny
+        && normalized_action.starts_with("http:")
+        && is_ambiguous_http_path(resource)
+    {
         // Fail closed: any matching-action HTTP Deny blocks ambiguous paths too so
         // `/admin%2fusers` or `/x/..;1/admin` can never sidestep a deny statement.
         stmt.resources
@@ -1870,10 +1936,15 @@ fn compile_statement(
         .iter()
         .map(|a| compile_action(a))
         .collect::<Result<Vec<_>, _>>()?;
+    let all_file_actions = !actions.is_empty()
+        && actions.iter().all(|a| {
+            matches!(a, CompiledAction::ProtocolAny(p) if p == "file")
+                || matches!(a, CompiledAction::Exact(e) if e.starts_with("file:"))
+        });
     let resources = stmt
         .resources
         .iter()
-        .map(|r| compile_resource(r))
+        .map(|r| compile_resource_for_actions(r, all_file_actions))
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut when = Vec::with_capacity(stmt.when.len());
@@ -1967,7 +2038,10 @@ fn action_matches(pattern: &CompiledAction, actual: &str) -> bool {
     }
 }
 
-fn compile_resource(raw: &str) -> Result<CompiledResource, String> {
+fn compile_resource_for_actions(
+    raw: &str,
+    all_file_actions: bool,
+) -> Result<CompiledResource, String> {
     let s = raw.trim();
     if s.is_empty() {
         return Err("policy resource cannot be empty".to_owned());
@@ -1981,6 +2055,9 @@ fn compile_resource(raw: &str) -> Result<CompiledResource, String> {
         return Ok(CompiledResource::Any);
     }
     if s.starts_with('/') {
+        if all_file_actions {
+            return compile_file_path_resource(s);
+        }
         validate_http_path_pattern(s)?;
         let segments = pattern_segments(s);
         let rest = segments.last().is_some_and(|seg| seg == "**");
@@ -1992,6 +2069,46 @@ fn compile_resource(raw: &str) -> Result<CompiledResource, String> {
         return Ok(CompiledResource::HttpPath { segments, rest });
     }
     Ok(CompiledResource::Glob(s.to_owned()))
+}
+
+fn compile_file_path_resource(path: &str) -> Result<CompiledResource, String> {
+    if !path.starts_with('/') {
+        return Err("file path rule must start with `/`".to_owned());
+    }
+    if path.contains(['\0', '\\']) || path.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(format!(
+            "file path `{path}` contains disallowed control characters or backslashes"
+        ));
+    }
+    let segments = pattern_segments(path);
+    for (idx, seg) in segments.iter().enumerate() {
+        if seg.is_empty() {
+            return Err(format!(
+                "file path `{path}` cannot contain empty segments `//`"
+            ));
+        }
+        if matches!(seg.as_str(), "." | "..") {
+            return Err(format!(
+                "file path `{path}` cannot contain `.` or `..` segments"
+            ));
+        }
+        if seg == "**" {
+            if idx + 1 != segments.len() {
+                return Err("`**` is only allowed at the end of a file path".to_owned());
+            }
+        } else if seg.contains("**") {
+            return Err(
+                "double wildcard `**` must stand for an entire file path segment".to_owned(),
+            );
+        }
+    }
+    let rest = segments.last().is_some_and(|seg| seg == "**");
+    let segments = if rest {
+        segments[..segments.len() - 1].to_vec()
+    } else {
+        segments
+    };
+    Ok(CompiledResource::FilePath { segments, rest })
 }
 
 fn validate_http_path_pattern(path: &str) -> Result<(), String> {
@@ -2149,6 +2266,23 @@ fn resource_matches(pattern: &CompiledResource, actual: &str, case_insensitive_g
                 .zip(actual_segs.iter())
                 .all(|(want, got)| want == "*" || want == got)
         }
+        CompiledResource::FilePath { segments, rest } => {
+            if !actual.starts_with('/') {
+                return false;
+            }
+            let actual_segs = pattern_segments(actual);
+            if *rest {
+                if actual_segs.len() < segments.len() {
+                    return false;
+                }
+            } else if actual_segs.len() != segments.len() {
+                return false;
+            }
+            segments
+                .iter()
+                .zip(actual_segs.iter())
+                .all(|(want, got)| segment_glob_matches(want, got))
+        }
         CompiledResource::Glob(pat) => {
             if case_insensitive_glob {
                 dotted_glob_matches(&pat.to_ascii_lowercase(), &actual.to_ascii_lowercase())
@@ -2225,6 +2359,48 @@ fn dotted_glob_matches(pattern: &str, text: &str) -> bool {
             }
         }
         dp = next;
+    }
+
+    dp[n]
+}
+
+/// Non-backtracking O(|P|*|T|) single-segment wildcard matcher where `*` matches
+/// zero or more bytes (including `.`), case-sensitive. Used for file path segments
+/// like `*.csv` or `invoice-*.json`.
+fn segment_glob_matches(pattern: &str, text: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    let pat = pattern.as_bytes();
+    let txt = text.as_bytes();
+    let n = txt.len();
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+    let mut prev_star = false;
+
+    for &b in pat {
+        if b == b'*' {
+            if prev_star {
+                continue;
+            }
+            prev_star = true;
+            let mut active = false;
+            for flag in &mut dp {
+                if *flag {
+                    active = true;
+                }
+                *flag = active;
+            }
+        } else {
+            prev_star = false;
+            let mut next = vec![false; n + 1];
+            for j in 0..n {
+                if dp[j] && txt[j] == b {
+                    next[j + 1] = true;
+                }
+            }
+            dp = next;
+        }
     }
 
     dp[n]
@@ -3527,5 +3703,138 @@ mod tests {
         let report = validate_source_policy(&invalid, Some("http"));
         assert!(!report.valid);
         assert!(report.errors.len() >= 2);
+    }
+
+    #[test]
+    fn file_path_policies_support_globs_spaces_deny_and_multi_resource_move() {
+        let policy = SourcePolicy {
+            statements: vec![
+                PolicyStatement {
+                    id: Some("allow-outbound-csv".into()),
+                    description: None,
+                    effect: PolicyEffect::Allow,
+                    actions: vec!["file:list".into(), "file:stat".into(), "file:read".into()],
+                    resources: vec!["/outbound/*.csv".into(), "/outbound/**".into()],
+                    when: BTreeMap::new(),
+                },
+                PolicyStatement {
+                    id: Some("deny-payroll".into()),
+                    description: None,
+                    effect: PolicyEffect::Deny,
+                    actions: vec!["file:*".into()],
+                    resources: vec!["/outbound/payroll/**".into()],
+                    when: BTreeMap::new(),
+                },
+                PolicyStatement {
+                    id: Some("allow-archive-move".into()),
+                    description: None,
+                    effect: PolicyEffect::Allow,
+                    actions: vec!["file:move".into()],
+                    resources: vec!["/outbound/**".into(), "/archive/**".into()],
+                    when: BTreeMap::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        let compiled = CompiledPolicy::compile(&policy).expect("file policy should compile");
+        let caller = CallerIdentity::default();
+
+        // Spaces and glob extension match
+        assert!(
+            compiled
+                .evaluate(
+                    &caller,
+                    &PolicyInput {
+                        action: "file:read".into(),
+                        resources: vec!["/outbound/daily shipments.csv".into()],
+                        attrs: BTreeMap::new(),
+                    },
+                )
+                .allowed
+        );
+
+        // Explicit deny beats broader allow
+        assert!(
+            !compiled
+                .evaluate(
+                    &caller,
+                    &PolicyInput {
+                        action: "file:read".into(),
+                        resources: vec!["/outbound/payroll/2026-12.csv".into()],
+                        attrs: BTreeMap::new(),
+                    },
+                )
+                .allowed
+        );
+
+        // Multi-resource move requires both endpoints allowed and neither denied
+        assert!(
+            compiled
+                .evaluate(
+                    &caller,
+                    &PolicyInput {
+                        action: "file:move".into(),
+                        resources: vec![
+                            "/outbound/shipments.csv".into(),
+                            "/archive/shipments.csv".into(),
+                        ],
+                        attrs: BTreeMap::new(),
+                    },
+                )
+                .allowed
+        );
+        assert!(
+            !compiled
+                .evaluate(
+                    &caller,
+                    &PolicyInput {
+                        action: "file:move".into(),
+                        resources: vec![
+                            "/outbound/shipments.csv".into(),
+                            "/other/shipments.csv".into(),
+                        ],
+                        attrs: BTreeMap::new(),
+                    },
+                )
+                .allowed
+        );
+
+        // Validation flags invalid traversal patterns and warns on missing leading slash
+        let bad = SourcePolicy {
+            statements: vec![PolicyStatement {
+                id: None,
+                description: None,
+                effect: PolicyEffect::Allow,
+                actions: vec!["file:read".into()],
+                resources: vec!["/outbound/../secret".into()],
+                when: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        let report = validate_source_policy(&bad, Some("file"));
+        assert!(!report.valid);
+        assert!(report.errors.iter().any(|d| d.code == "invalid_resource"));
+
+        let missing_slash = SourcePolicy {
+            statements: vec![PolicyStatement {
+                id: None,
+                description: None,
+                effect: PolicyEffect::Allow,
+                actions: vec!["file:read".into()],
+                resources: vec!["outbound/**".into()],
+                when: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        let warn_report = validate_source_policy(&missing_slash, Some("file"));
+        assert!(warn_report.valid);
+        assert!(
+            warn_report
+                .warnings
+                .iter()
+                .any(|d| d.code == "file_resource_missing_slash"),
+            "warnings: {:?}",
+            warn_report.warnings
+        );
     }
 }

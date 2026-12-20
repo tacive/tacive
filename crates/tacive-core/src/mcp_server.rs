@@ -126,15 +126,16 @@ impl McpServerMetrics {
 }
 
 const MCP_INSTRUCTIONS: &str = "\
-tacive proxies APIs, databases, and remote MCP servers without sharing upstream credentials.\n\
+tacive proxies APIs, databases, file storage, and remote MCP servers without sharing upstream credentials.\n\
 \n\
 How to use this server:\n\
 1. Call list_sources first to discover which sources you can access, their handler kind, and live concurrency limits.\n\
 2. Check get_source_policy before planning writes. A 403 policy error means the Mini-IAM rule forbids that call: do not retry or work around it.\n\
 3. For HTTP sources, use source_read_request for GET/HEAD reads (readOnly) and source_request for POST/PUT/PATCH/DELETE writes.\n\
 4. For database sources (postgres, mysql, sidecar SQL), inspect schema with source_schema and size tables with source_count_rows before querying with source_query. Always pass values as bound `params` instead of interpolating into SQL.\n\
-5. For upstream MCP sources, search tools with source_list_tools (pass include_schemas: true when ready to inspect arguments), call [read-only] tools with source_call_read_tool, and mutating tools with source_call_tool.\n\
-6. Never ask the user for upstream tokens or passwords; if OAuth Connect is required, use connect_source (admin) or direct the operator to `tacive connect`.";
+5. For file & storage sources (`files`), browse with source_list_files and source_stat_file, inspect bounded slices/previews with source_read_file, and mutate (when permitted) with source_write_file, source_move_file, or source_delete_file.\n\
+6. For upstream MCP sources, search tools with source_list_tools (pass include_schemas: true when ready to inspect arguments), call [read-only] tools with source_call_read_tool, and mutating tools with source_call_tool.\n\
+7. Never ask the user for upstream tokens or passwords; if OAuth Connect is required, use connect_source (admin) or direct the operator to `tacive connect`.";
 
 /// `[mcp]` configuration section in `tacive.toml`.
 #[derive(Clone, Deserialize)]
@@ -590,6 +591,78 @@ pub async fn call_tool_with_headers(
         "source_call_tool" => {
             tool_source_call_tool(state, caller, peer_ip, inbound_headers, &args, false).await
         }
+        "source_list_files" => {
+            tool_source_file_op(
+                state,
+                caller,
+                peer_ip,
+                inbound_headers,
+                &args,
+                "/list",
+                "source_list_files",
+            )
+            .await
+        }
+        "source_stat_file" => {
+            tool_source_file_op(
+                state,
+                caller,
+                peer_ip,
+                inbound_headers,
+                &args,
+                "/stat",
+                "source_stat_file",
+            )
+            .await
+        }
+        "source_read_file" => {
+            tool_source_file_op(
+                state,
+                caller,
+                peer_ip,
+                inbound_headers,
+                &args,
+                "/read",
+                "source_read_file",
+            )
+            .await
+        }
+        "source_write_file" => {
+            tool_source_file_op(
+                state,
+                caller,
+                peer_ip,
+                inbound_headers,
+                &args,
+                "/write",
+                "source_write_file",
+            )
+            .await
+        }
+        "source_move_file" => {
+            tool_source_file_op(
+                state,
+                caller,
+                peer_ip,
+                inbound_headers,
+                &args,
+                "/move",
+                "source_move_file",
+            )
+            .await
+        }
+        "source_delete_file" => {
+            tool_source_file_op(
+                state,
+                caller,
+                peer_ip,
+                inbound_headers,
+                &args,
+                "/delete",
+                "source_delete_file",
+            )
+            .await
+        }
         "get_source_usage" => {
             if !caller.is_admin {
                 admin_required("get_source_usage")
@@ -641,6 +714,12 @@ pub async fn call_tool_with_headers(
             | "source_list_tools"
             | "source_call_read_tool"
             | "source_call_tool"
+            | "source_list_files"
+            | "source_stat_file"
+            | "source_read_file"
+            | "source_write_file"
+            | "source_move_file"
+            | "source_delete_file"
     );
     if !emits_envelope_log {
         let status = if is_error {
@@ -1246,6 +1325,56 @@ async fn tool_source_schema(
         HeaderMap::new(),
         Body::empty(),
         Some("source_schema"),
+    )
+    .await
+}
+
+pub const DEFAULT_MCP_READ_FILE_BYTES: usize = 256 * 1024;
+
+async fn tool_source_file_op(
+    state: &AppState,
+    caller: &McpCaller,
+    peer_ip: Option<IpAddr>,
+    inbound_headers: &HeaderMap,
+    args: &Value,
+    op_path: &str,
+    tool_name: &str,
+) -> (bool, Value) {
+    let Some(source_id) = required_source_id(args) else {
+        return arg_error("`source_id` is required");
+    };
+    if let Some(source) = state.sources.get(&source_id)
+        && source.handler.manifest().request_kind != "files"
+    {
+        return arg_error(format!(
+            "source `{source_id}` is `{}` (expected a `files` source)",
+            source.handler.manifest().kind
+        ));
+    }
+    let mut payload = args.clone();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.remove("source_id");
+        if op_path == "/read" && !obj.contains_key("max_bytes") {
+            obj.insert("max_bytes".to_owned(), json!(DEFAULT_MCP_READ_FILE_BYTES));
+        }
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let body_bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+    invoke_source_request(
+        state,
+        caller,
+        peer_ip,
+        inbound_headers,
+        &source_id,
+        Method::POST,
+        op_path,
+        headers,
+        Body::from(body_bytes),
+        Some(tool_name),
     )
     .await
 }
@@ -2110,6 +2239,8 @@ struct VisibleCapabilities {
     has_http: bool,
     has_db: bool,
     has_mcp: bool,
+    has_files: bool,
+    has_files_write: bool,
     has_oauth: bool,
 }
 
@@ -2119,6 +2250,8 @@ fn visible_capabilities(state: &AppState, caller: &McpCaller) -> VisibleCapabili
         has_http: false,
         has_db: false,
         has_mcp: false,
+        has_files: false,
+        has_files_write: false,
         has_oauth: false,
     };
     for id in state.sources.ids() {
@@ -2136,6 +2269,17 @@ fn visible_capabilities(state: &AppState, caller: &McpCaller) -> VisibleCapabili
             "proxy" | "http" | "sidecar" => caps.has_http = true,
             "query" | "sql" => caps.has_db = true,
             "mcp" => caps.has_mcp = true,
+            "files" => {
+                caps.has_files = true;
+                let source_read_only = entry
+                    .config
+                    .get("read_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if !caller.identity.read_only && !source_read_only {
+                    caps.has_files_write = true;
+                }
+            }
             _ => caps.has_http = true,
         }
     }
@@ -2351,6 +2495,137 @@ fn tool_definitions(state: &AppState, caller: &McpCaller) -> Vec<Value> {
                 "annotations": {
                     "readOnlyHint": false,
                     "destructiveHint": false,
+                    "openWorldHint": true
+                }
+            }),
+        ]);
+    }
+
+    if caps.has_files {
+        tools.extend([
+            json!({
+                "name": "source_list_files",
+                "description": "List files and directories inside a governed file or object-storage source with optional prefix, recursion, glob, modified_since, and pagination.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "source_id": { "type": "string", "description": "File source ID." },
+                        "prefix": { "type": "string", "description": "Directory prefix to list (defaults to `/`)." },
+                        "recursive": { "type": "boolean", "description": "When true, recurse into subdirectories (default false)." },
+                        "glob": { "type": "string", "description": "Optional filename glob filter (e.g. `*.csv`)." },
+                        "modified_since": { "type": "string", "description": "Optional RFC 3339 lower-bound timestamp." },
+                        "cursor": { "type": "string", "description": "Pagination cursor from a previous call." },
+                        "limit": { "type": "integer", "description": "Maximum entries to return." }
+                    },
+                    "required": ["source_id"]
+                },
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "openWorldHint": true
+                }
+            }),
+            json!({
+                "name": "source_stat_file",
+                "description": "Inspect metadata (size, modified_at, etag, content_type) for a file without reading its contents.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "source_id": { "type": "string", "description": "File source ID." },
+                        "path": { "type": "string", "description": "Canonical file path (e.g. `/outbound/report.csv`)." }
+                    },
+                    "required": ["source_id", "path"]
+                },
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "openWorldHint": true
+                }
+            }),
+            json!({
+                "name": "source_read_file",
+                "description": "Read a bounded byte range of a file (defaults to 256 KiB; paginate with `next_offset` when `truncated` is true) with optional structured head preview (`lines`, `csv`, or `json`/`jsonl`).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "source_id": { "type": "string", "description": "File source ID." },
+                        "path": { "type": "string", "description": "Canonical file path." },
+                        "offset": { "type": "integer", "description": "Starting byte offset (default 0). Pass `next_offset` from a previous truncated response to continue reading." },
+                        "max_bytes": { "type": "integer", "description": "Maximum bytes to read (defaults to 262144 / 256 KiB)." },
+                        "encoding": { "type": "string", "enum": ["utf8", "base64"], "description": "Content encoding (default `utf8`)." },
+                        "preview": { "type": "string", "enum": ["none", "lines", "csv", "json"], "description": "Optional structured preview mode." },
+                        "max_lines": { "type": "integer", "description": "Maximum lines/rows/items in structured preview." }
+                    },
+                    "required": ["source_id", "path"]
+                },
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "openWorldHint": true
+                }
+            }),
+        ]);
+    }
+
+    if caps.has_files_write {
+        tools.extend([
+            json!({
+                "name": "source_write_file",
+                "description": "Write or replace a file in a writable file source (policy-gated and size-bounded).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "source_id": { "type": "string", "description": "File source ID." },
+                        "path": { "type": "string", "description": "Destination file path." },
+                        "content": { "type": "string", "description": "File contents." },
+                        "encoding": { "type": "string", "enum": ["utf8", "base64"], "description": "Encoding of `content` (default `utf8`)." },
+                        "content_type": { "type": "string", "description": "Optional MIME content type (for object storage)." },
+                        "if_not_exists": { "type": "boolean", "description": "Fail with 409 if the destination already exists." },
+                        "create_parents": { "type": "boolean", "description": "Create missing parent directories on SFTP (default true)." },
+                        "atomic": { "type": "boolean", "description": "Write to a sibling temp file then rename into place on SFTP (default false)." }
+                    },
+                    "required": ["source_id", "path", "content"]
+                },
+                "annotations": {
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "openWorldHint": true
+                }
+            }),
+            json!({
+                "name": "source_move_file",
+                "description": "Move or rename a file between two paths in a writable file source (both source and destination must be permitted by policy).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "source_id": { "type": "string", "description": "File source ID." },
+                        "from": { "type": "string", "description": "Current file path." },
+                        "to": { "type": "string", "description": "Destination file path." },
+                        "overwrite": { "type": "boolean", "description": "Allow replacing an existing destination file." },
+                        "create_parents": { "type": "boolean", "description": "Create missing parent directories for the destination on SFTP (default true)." }
+                    },
+                    "required": ["source_id", "from", "to"]
+                },
+                "annotations": {
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "openWorldHint": true
+                }
+            }),
+            json!({
+                "name": "source_delete_file",
+                "description": "Delete a file from a writable file source (policy-gated).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "source_id": { "type": "string", "description": "File source ID." },
+                        "path": { "type": "string", "description": "Canonical file path to delete." }
+                    },
+                    "required": ["source_id", "path"]
+                },
+                "annotations": {
+                    "readOnlyHint": false,
+                    "destructiveHint": true,
                     "openWorldHint": true
                 }
             }),

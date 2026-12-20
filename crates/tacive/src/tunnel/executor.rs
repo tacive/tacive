@@ -36,6 +36,14 @@ use uuid::Uuid;
 const DB_POOL_IDLE_TTL: Duration = Duration::from_secs(300);
 const MAX_CACHED_DB_POOLS: usize = 256;
 const MAX_LOCAL_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(feature = "files")]
+const MAX_LOCAL_FILE_JSON_BODY_BYTES: usize = 48 * 1024 * 1024;
+
+#[cfg(feature = "files")]
+enum TunnelFileBody {
+    Buffered(Bytes),
+    Stream(mpsc::Receiver<Bytes>),
+}
 
 #[derive(Debug)]
 pub enum StreamItem {
@@ -78,11 +86,20 @@ struct ActiveRequestControl {
     sql_handler: Option<Arc<CachedSqlHandler>>,
 }
 
+#[cfg(feature = "files")]
+struct CachedFilesHandlerEntry {
+    fingerprint: [u8; 32],
+    last_used: Instant,
+    handler: Arc<tacive_core::FilesHandler>,
+}
+
 pub struct TunnelExecutor {
     guardrails: Arc<TunnelGuardrails>,
     dns_resolver: Arc<TunnelDnsResolver>,
     http_client: reqwest::Client,
     db_pools: TokioMutex<HashMap<String, CachedPoolEntry>>,
+    #[cfg(feature = "files")]
+    files_handlers: TokioMutex<HashMap<String, CachedFilesHandlerEntry>>,
     active: Mutex<HashMap<String, ActiveRequestControl>>,
     #[cfg(test)]
     env_overrides: Option<Arc<HashMap<String, String>>>,
@@ -109,6 +126,8 @@ impl TunnelExecutor {
             dns_resolver,
             http_client,
             db_pools: TokioMutex::new(HashMap::new()),
+            #[cfg(feature = "files")]
+            files_handlers: TokioMutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
             #[cfg(test)]
             env_overrides: None,
@@ -125,6 +144,12 @@ impl TunnelExecutor {
         let now = Instant::now();
         let mut guard = self.db_pools.lock().await;
         guard.retain(|_, entry| now.duration_since(entry.last_used) < DB_POOL_IDLE_TTL);
+        drop(guard);
+        #[cfg(feature = "files")]
+        {
+            let mut fguard = self.files_handlers.lock().await;
+            fguard.retain(|_, entry| now.duration_since(entry.last_used) < DB_POOL_IDLE_TTL);
+        }
     }
 
     /// Synchronously register an in-flight request before spawning its execution task
@@ -205,28 +230,47 @@ impl TunnelExecutor {
             return;
         }
 
+        #[cfg(feature = "files")]
+        let is_streaming_file_op = handler_name == "files"
+            && head
+                .path
+                .as_deref()
+                .is_some_and(|p| p.starts_with("/object/"));
+        #[cfg(not(feature = "files"))]
+        let is_streaming_file_op = false;
+
         let mut req_body_bytes = Vec::new();
-        let max_req_bytes = head.max_body_bytes.clamp(1024, MAX_LOCAL_HTTP_BODY_BYTES);
-        loop {
-            tokio::select! {
-                _ = cancel_rx.changed() => {
-                    return;
-                }
-                chunk_opt = req_body_rx.recv() => {
-                    match chunk_opt {
-                        Some(chunk) => {
-                            if req_body_bytes.len().saturating_add(chunk.len()) > max_req_bytes {
-                                let _ = out_tx.send(StreamItem::Error {
-                                    status: 413,
-                                    code: "payload_too_large".to_owned(),
-                                    message: format!("request body exceeded {max_req_bytes} byte limit"),
-                                    retryable: false,
-                                }).await;
-                                return;
+        if !is_streaming_file_op {
+            #[cfg(feature = "files")]
+            let cap = if handler_name == "files" {
+                MAX_LOCAL_FILE_JSON_BODY_BYTES
+            } else {
+                MAX_LOCAL_HTTP_BODY_BYTES
+            };
+            #[cfg(not(feature = "files"))]
+            let cap = MAX_LOCAL_HTTP_BODY_BYTES;
+            let max_req_bytes = head.max_body_bytes.clamp(1024, cap);
+            loop {
+                tokio::select! {
+                    _ = cancel_rx.changed() => {
+                        return;
+                    }
+                    chunk_opt = req_body_rx.recv() => {
+                        match chunk_opt {
+                            Some(chunk) => {
+                                if req_body_bytes.len().saturating_add(chunk.len()) > max_req_bytes {
+                                    let _ = out_tx.send(StreamItem::Error {
+                                        status: 413,
+                                        code: "payload_too_large".to_owned(),
+                                        message: format!("request body exceeded {max_req_bytes} byte limit"),
+                                        retryable: false,
+                                    }).await;
+                                    return;
+                                }
+                                req_body_bytes.extend_from_slice(&chunk);
                             }
-                            req_body_bytes.extend_from_slice(&chunk);
+                            None => break,
                         }
-                        None => break,
                     }
                 }
             }
@@ -284,6 +328,16 @@ impl TunnelExecutor {
                     cancel_rx,
                 )
                 .await;
+            }
+            #[cfg(feature = "files")]
+            "files" => {
+                let input_body = if is_streaming_file_op {
+                    TunnelFileBody::Stream(req_body_rx)
+                } else {
+                    TunnelFileBody::Buffered(Bytes::from(req_body_bytes))
+                };
+                self.execute_files(head, input_body, resolved_secrets, out_tx, cancel_rx)
+                    .await;
             }
             other => {
                 let _ = out_tx
@@ -474,6 +528,420 @@ impl TunnelExecutor {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[cfg(feature = "files")]
+    async fn get_or_build_files_handler(
+        &self,
+        source_id: &str,
+        files_cfg: tacive_core::FilesSourceConfig,
+        resolved_secrets: Option<&serde_json::Value>,
+    ) -> Result<Arc<tacive_core::FilesHandler>, (u16, &'static str, String)> {
+        let max_in_flight = self.guardrails.max_in_flight.clamp(1, 4);
+        let cfg_value = serde_json::json!({
+            "config": &files_cfg,
+            "maxInFlight": max_in_flight,
+        });
+        let fingerprint =
+            compute_pool_fingerprint(source_id, "files", &cfg_value, resolved_secrets);
+
+        let mut cache = self.files_handlers.lock().await;
+        if let Some(entry) = cache.get_mut(source_id) {
+            if entry.fingerprint == fingerprint {
+                entry.last_used = Instant::now();
+                return Ok(Arc::clone(&entry.handler));
+            }
+            cache.remove(source_id);
+        }
+
+        if cache.len() >= MAX_CACHED_DB_POOLS
+            && let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest_key);
+        }
+
+        let vault = Arc::new(Vault::new(
+            SecretSealer::ephemeral().map_err(|e| {
+                (
+                    500,
+                    "internal_error",
+                    format!("failed initializing tunnel secret store: {e}"),
+                )
+            })?,
+            Arc::new(MemoryVaultStore::default()),
+            self.http_client.clone(),
+        ));
+        if let Some(sec) = resolved_secrets {
+            vault.put_secret(source_id, sec).await.map_err(|e| {
+                (
+                    500,
+                    "internal_error",
+                    format!("failed sealing tunnel secret: {e}"),
+                )
+            })?;
+        }
+
+        let guardrails = Arc::clone(&self.guardrails);
+        let resolver: tacive_core::SftpHostResolver = Arc::new(move |host, port| {
+            let g = Arc::clone(&guardrails);
+            Box::pin(async move {
+                let addrs = g.validate_and_resolve(&host, port).await?;
+                addrs
+                    .first()
+                    .copied()
+                    .ok_or_else(|| "SFTP host resolved to no addresses".to_owned())
+            })
+        });
+
+        let handler = tacive_core::FilesHandler::new_with_policy(
+            source_id.to_owned(),
+            files_cfg,
+            self.http_client.clone(),
+            vault,
+            max_in_flight,
+            false,
+        )
+        .and_then(|h| h.with_sftp_host_resolver(resolver))
+        .map_err(|msg| (400, "invalid_config", msg))?;
+
+        let arc = Arc::new(handler);
+        cache.insert(
+            source_id.to_owned(),
+            CachedFilesHandlerEntry {
+                fingerprint,
+                last_used: Instant::now(),
+                handler: Arc::clone(&arc),
+            },
+        );
+        Ok(arc)
+    }
+
+    #[cfg(feature = "files")]
+    async fn execute_files(
+        &self,
+        head: DispatchHead,
+        input_body: TunnelFileBody,
+        resolved_secrets: Option<serde_json::Value>,
+        out_tx: mpsc::Sender<StreamItem>,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) {
+        let mut files_cfg =
+            match tacive_core::FilesSourceConfig::from_json_value(&head.config, None) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = out_tx
+                        .send(StreamItem::Error {
+                            status: 400,
+                            code: "invalid_config".to_owned(),
+                            message: format!("invalid files config: {e}"),
+                            retryable: false,
+                        })
+                        .await;
+                    return;
+                }
+            };
+        if let Err(e) = files_cfg.validate() {
+            let _ = out_tx
+                .send(StreamItem::Error {
+                    status: 400,
+                    code: "invalid_config".to_owned(),
+                    message: e,
+                    retryable: false,
+                })
+                .await;
+            return;
+        }
+        if self.guardrails.read_only || head.read_only {
+            files_cfg.read_only = true;
+        }
+
+        // Enforce tunnel guardrails against the exact target host/endpoint that the handler connects to.
+        let check_target = match files_cfg.protocol {
+            tacive_core::FileProtocol::Sftp => files_cfg
+                .host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|h| (h.to_owned(), files_cfg.port)),
+            tacive_core::FileProtocol::S3 => {
+                files_cfg.s3_base_url().ok().and_then(|(url_str, _)| {
+                    let u = url::Url::parse(&url_str).ok()?;
+                    let host = u.host_str()?.to_owned();
+                    let port = u.port_or_known_default().unwrap_or(443);
+                    Some((host, port))
+                })
+            }
+        };
+        let Some((target_host, target_port)) = check_target else {
+            let _ = out_tx
+                .send(StreamItem::Error {
+                    status: 403,
+                    code: "tunnel_guardrail_denied".to_owned(),
+                    message: "could not determine file source target host for guardrail check"
+                        .to_owned(),
+                    retryable: false,
+                })
+                .await;
+            return;
+        };
+        if let Err(msg) = self
+            .guardrails
+            .validate_and_resolve(&target_host, target_port)
+            .await
+        {
+            let _ = out_tx
+                .send(StreamItem::Error {
+                    status: 403,
+                    code: "tunnel_guardrail_denied".to_owned(),
+                    message: msg,
+                    retryable: false,
+                })
+                .await;
+            return;
+        }
+
+        let handler = match self
+            .get_or_build_files_handler(&head.source_id, files_cfg, resolved_secrets.as_ref())
+            .await
+        {
+            Ok(h) => h,
+            Err((status, code, message)) => {
+                let _ = out_tx
+                    .send(StreamItem::Error {
+                        status,
+                        code: code.to_owned(),
+                        message,
+                        retryable: false,
+                    })
+                    .await;
+                return;
+            }
+        };
+
+        let path = head.path.as_deref().unwrap_or("/list");
+        let is_stream_op = path.starts_with("/object/");
+        let timeout_cap = if is_stream_op { 1_800_000 } else { 120_000 };
+        let timeout = Duration::from_millis(head.timeout_ms.clamp(100, timeout_cap));
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        if path == "/__tunnel_preflight" {
+            let ctx = ControlCtx {
+                source_id: head.source_id.clone(),
+                config: Arc::new(head.config.clone()),
+            };
+            let outcome = tokio::select! {
+                _ = cancel_rx.changed() => return,
+                r = tokio::time::timeout_at(deadline, handler.control_action(ctx, "preflight", serde_json::json!({}))) => r,
+            };
+            match outcome {
+                Ok(Ok(val)) => {
+                    let bytes = Bytes::from(serde_json::to_vec(&val).unwrap_or_default());
+                    let _ = send_buffered_json_response(&out_tx, 200, bytes).await;
+                }
+                Ok(Err(err)) => {
+                    let _ = out_tx
+                        .send(StreamItem::Error {
+                            status: err.status.as_u16(),
+                            code: err.code.to_owned(),
+                            message: err.message,
+                            retryable: false,
+                        })
+                        .await;
+                }
+                Err(_) => {
+                    let _ = out_tx
+                        .send(StreamItem::Error {
+                            status: 504,
+                            code: "tunnel_timeout".to_owned(),
+                            message: "file preflight timed out".to_owned(),
+                            retryable: false,
+                        })
+                        .await;
+                }
+            }
+            return;
+        }
+
+        let effective_read_only = self.guardrails.read_only || head.read_only;
+        let caller = CallerIdentity {
+            subject: Some(format!("tunnel:{}", head.req_id)),
+            read_only: effective_read_only,
+            ..Default::default()
+        };
+        let runtime = Arc::new(TunnelLocalRuntime {
+            deadline,
+            secret: resolved_secrets,
+        });
+        let ctx = RequestCtx::new(
+            head.source_id.clone(),
+            caller,
+            Arc::new(head.config.clone()),
+            runtime,
+        );
+        let method = if is_stream_op {
+            head.method
+                .as_deref()
+                .and_then(|m| Method::from_bytes(m.as_bytes()).ok())
+                .unwrap_or(Method::GET)
+        } else {
+            Method::POST
+        };
+        let mut req_builder = http::Request::builder().method(method).uri(path);
+        if is_stream_op {
+            for (k, v) in &head.headers {
+                if let (Ok(name), Ok(val)) = (
+                    HeaderName::from_bytes(k.as_bytes()),
+                    HeaderValue::from_str(v),
+                ) {
+                    req_builder = req_builder.header(name, val);
+                }
+            }
+        } else {
+            req_builder = req_builder.header(http::header::CONTENT_TYPE, "application/json");
+        }
+        let body = match input_body {
+            TunnelFileBody::Buffered(b) => Body::from(b),
+            TunnelFileBody::Stream(rx) => {
+                let s = futures_util::stream::unfold(rx, |mut rx| async {
+                    rx.recv()
+                        .await
+                        .map(|chunk| (Ok::<Bytes, std::io::Error>(chunk), rx))
+                });
+                Body::from_stream(s)
+            }
+        };
+        let http_req = match req_builder.body(body) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = out_tx
+                    .send(StreamItem::Error {
+                        status: 400,
+                        code: "invalid_request".to_owned(),
+                        message: e.to_string(),
+                        retryable: false,
+                    })
+                    .await;
+                return;
+            }
+        };
+
+        let outcome = tokio::select! {
+            _ = cancel_rx.changed() => return,
+            r = tokio::time::timeout_at(deadline, handler.handle(ctx, http_req)) => r,
+        };
+        match outcome {
+            Ok(Ok(resp)) => {
+                let status = resp.status().as_u16();
+                if is_stream_op {
+                    let header_pairs: Vec<(String, String)> = resp
+                        .headers()
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            v.to_str()
+                                .ok()
+                                .map(|s| (k.as_str().to_owned(), s.to_owned()))
+                        })
+                        .collect();
+                    if out_tx
+                        .send(StreamItem::ResponseHead {
+                            status,
+                            headers: header_pairs,
+                            rate_hint: None,
+                            log_attrs: BTreeMap::new(),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    use futures_util::StreamExt as _;
+                    let mut stream = resp.into_body().into_data_stream();
+                    loop {
+                        tokio::select! {
+                            _ = cancel_rx.changed() => return,
+                            next = tokio::time::timeout_at(deadline, stream.next()) => {
+                                match next {
+                                    Ok(Some(Ok(chunk))) => {
+                                        let mut offset = 0;
+                                        while offset < chunk.len() {
+                                            let end = (offset + MAX_CHUNK_BYTES).min(chunk.len());
+                                            if out_tx.send(StreamItem::Chunk(chunk.slice(offset..end))).await.is_err() {
+                                                return;
+                                            }
+                                            offset = end;
+                                        }
+                                    }
+                                    Ok(Some(Err(err))) => {
+                                        let _ = out_tx.send(StreamItem::Error {
+                                            status: 502,
+                                            code: "bad_upstream_response".to_owned(),
+                                            message: format!("file stream error: {err}"),
+                                            retryable: false,
+                                        }).await;
+                                        return;
+                                    }
+                                    Ok(None) => {
+                                        let _ = out_tx.send(StreamItem::End).await;
+                                        return;
+                                    }
+                                    Err(_) => {
+                                        let _ = out_tx.send(StreamItem::Error {
+                                            status: 504,
+                                            code: "tunnel_timeout".to_owned(),
+                                            message: "file stream timed out".to_owned(),
+                                            retryable: false,
+                                        }).await;
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let max_res_bytes = head
+                        .max_body_bytes
+                        .clamp(64 * 1024, MAX_LOCAL_FILE_JSON_BODY_BYTES);
+                    match to_bytes(resp.into_body(), max_res_bytes).await {
+                        Ok(bytes) => {
+                            let _ = send_buffered_json_response(&out_tx, status, bytes).await;
+                        }
+                        Err(_) => {
+                            let _ = out_tx
+                                .send(StreamItem::Error {
+                                    status: 502,
+                                    code: "response_too_large".to_owned(),
+                                    message: "file response exceeded tunnel size limit".to_owned(),
+                                    retryable: false,
+                                })
+                                .await;
+                        }
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                let _ = out_tx
+                    .send(StreamItem::Error {
+                        status: err.status.as_u16(),
+                        code: err.code.to_owned(),
+                        message: err.message,
+                        retryable: false,
+                    })
+                    .await;
+            }
+            Err(_) => {
+                let _ = out_tx
+                    .send(StreamItem::Error {
+                        status: 504,
+                        code: "tunnel_timeout".to_owned(),
+                        message: "file operation timed out".to_owned(),
+                        retryable: false,
+                    })
+                    .await;
             }
         }
     }
@@ -1416,5 +1884,105 @@ mod tests {
         assert!(!msg.contains("secretpass"));
         assert!(!msg.contains("private-path"));
         assert!(!msg.contains("supersecret"));
+    }
+
+    #[cfg(feature = "files")]
+    #[tokio::test]
+    async fn files_handler_cache_reuses_instance_and_invalidates_on_change() {
+        let executor = TunnelExecutor::new(Arc::new(TunnelGuardrails::default())).unwrap();
+        let cfg = tacive_core::FilesSourceConfig {
+            protocol: tacive_core::FileProtocol::S3,
+            bucket: Some("demo-bucket".to_owned()),
+            region: Some("us-east-1".to_owned()),
+            endpoint: Some("https://storage.example.com".to_owned()),
+            path_style: false,
+            access_key_id: None,
+            host: None,
+            port: 22,
+            username: None,
+            host_key_fingerprint: None,
+            verify_host_key: true,
+            max_connections: None,
+            root_prefix: None,
+            read_only: true,
+            max_list_entries: 100,
+            max_read_bytes: 1024 * 1024,
+            max_write_bytes: 1024 * 1024,
+            max_stream_bytes: 16 * 1024 * 1024,
+            timeout_ms: 5_000,
+            stream_timeout_ms: 60_000,
+        };
+        let sec1 = serde_json::json!({ "access_key_id": "A", "secret_access_key": "S1" });
+        let sec2 = serde_json::json!({ "access_key_id": "A", "secret_access_key": "S2" });
+
+        let h1 = executor
+            .get_or_build_files_handler("src-1", cfg.clone(), Some(&sec1))
+            .await
+            .unwrap();
+        let h2 = executor
+            .get_or_build_files_handler("src-1", cfg.clone(), Some(&sec1))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&h1, &h2), "expected cached FilesHandler reuse");
+
+        let h3 = executor
+            .get_or_build_files_handler("src-1", cfg, Some(&sec2))
+            .await
+            .unwrap();
+        assert!(
+            !Arc::ptr_eq(&h1, &h3),
+            "expected invalidation on secret change"
+        );
+    }
+
+    #[cfg(feature = "files")]
+    #[tokio::test]
+    async fn execute_files_guardrail_checks_virtual_hosted_custom_endpoint() {
+        let guardrails = Arc::new(TunnelGuardrails {
+            allow_hosts: vec![tacive_core::HostPattern::parse("storage.example.com").unwrap()],
+            ..TunnelGuardrails::default()
+        });
+        let executor = TunnelExecutor::new(guardrails).unwrap();
+        let head = DispatchHead {
+            req_id: "req-vh-1".to_owned(),
+            source_id: "vh-src".to_owned(),
+            handler: "files".to_owned(),
+            origin: String::new(),
+            config: serde_json::json!({
+                "protocol": "s3",
+                "bucket": "other-bucket",
+                "region": "us-east-1",
+                "endpoint": "https://storage.example.com",
+                "path_style": false,
+                "read_only": true
+            }),
+            secrets_or_refs: None,
+            timeout_ms: 5_000,
+            max_rows: None,
+            max_body_bytes: 64 * 1024,
+            read_only: true,
+            method: Some("POST".to_owned()),
+            path: Some("/list".to_owned()),
+            headers: Vec::new(),
+            query_id: None,
+        };
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        executor
+            .execute_files(
+                head,
+                TunnelFileBody::Buffered(Bytes::new()),
+                None,
+                out_tx,
+                cancel_rx,
+            )
+            .await;
+        match out_rx.recv().await {
+            Some(StreamItem::Error { status, code, .. }) => {
+                assert_eq!(status, 403);
+                assert_eq!(code, "tunnel_guardrail_denied");
+            }
+            other => panic!("expected 403 tunnel_guardrail_denied, got {other:?}"),
+        }
     }
 }

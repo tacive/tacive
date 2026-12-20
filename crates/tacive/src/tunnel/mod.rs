@@ -130,6 +130,8 @@ impl TunnelArgs {
                     "mysql".to_owned(),
                     "http".to_owned(),
                     "mcp".to_owned(),
+                    #[cfg(feature = "files")]
+                    "files".to_owned(),
                 ]
             } else {
                 from_env

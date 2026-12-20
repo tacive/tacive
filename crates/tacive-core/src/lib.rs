@@ -31,11 +31,17 @@ pub use config::{
     build_source_entry_with_policy, default_http_client, hardened_http_client,
 };
 pub use connectors::ConnectorRegistry;
+#[cfg(feature = "files")]
+pub use connectors::files::{S3FilesConnector, SftpFilesConnector};
 pub use envelope::ResolverMode;
 pub use governor::GovernorHandle;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 pub use handlers::DbSslMode;
 pub use handlers::HttpHandler;
+#[cfg(feature = "files")]
+pub use handlers::{
+    FileProtocol, FilesHandler, FilesSourceConfig, SftpHostResolver, apply_object_security_headers,
+};
 #[cfg(feature = "mcp")]
 pub use handlers::{McpHandler, McpPinMode, McpSourceConfig};
 #[cfg(feature = "mysql")]

@@ -1018,6 +1018,14 @@ fn safe_log_op(handler: &str, head: &tacive_core::tunnel::DispatchHead) -> Strin
         } else {
             cleaned
         }
+    } else if handler == "files" {
+        let raw = head.path.as_deref().unwrap_or("/list");
+        let cleaned = sanitize_message(raw, 24);
+        if cleaned.is_empty() {
+            "/list".to_owned()
+        } else {
+            cleaned
+        }
     } else {
         head.method
             .as_deref()
@@ -1043,6 +1051,32 @@ fn safe_log_target(handler: &str, head: &tacive_core::tunnel::DispatchHead) -> S
         let cleaned = sanitize_message(&raw, 128);
         if !cleaned.is_empty() {
             return cleaned;
+        }
+    }
+
+    if handler == "files" {
+        if let Some(bucket) = head
+            .config
+            .get("bucket")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return sanitize_message(&format!("s3:{bucket}"), 128);
+        }
+        if let Some(host) = head
+            .config
+            .get("host")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let port = head
+                .config
+                .get("port")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(22);
+            return sanitize_message(&format!("{host}:{port}"), 128);
         }
     }
 
