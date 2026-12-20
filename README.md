@@ -39,12 +39,24 @@
 
 ### Install
 
-Install `tacive` on macOS or Linux:
+Install `tacive` on macOS or Linux (see [tacive.com/cli](https://tacive.com/cli) for all commands and downloads):
 
 ```bash
 curl -fsSL https://tacive.com/install.sh | sh
-# Or via Cargo: cargo binstall tacive  |  cargo install tacive
 ```
+
+<details>
+<summary><strong>Advanced: Install with Cargo or build from source</strong></summary>
+
+```bash
+# Fast prebuilt binary via cargo-binstall (from GitHub Releases)
+cargo binstall tacive
+
+# Or compile from crates.io (requires Rust 1.95 or newer)
+cargo install tacive
+```
+
+</details>
 
 ### Initialize & Run
 
@@ -145,7 +157,7 @@ cargo run -- token mint \
 
 | Crate | Role | Highlights |
 |---|---|---|
-| [`crates/tacive`](crates/tacive) | CLI binary | `tacive init`, `tacive serve`, `tacive mcp serve`, `tacive top`, `tacive add`, `tacive connect`, `tacive explain`, `tacive mcp pin`, `tacive agents`, `tacive update`, `tacive check`, `tacive keygen`, `tacive token`, `tacive connectors` |
+| [`crates/tacive`](crates/tacive) | CLI binary | `tacive cloud`, `tacive init`, `tacive serve`, `tacive status`, `tacive logs`, `tacive mcp serve`, `tacive top`, `tacive add`, `tacive connect`, `tacive explain`, `tacive mcp pin`, `tacive agents`, `tacive completions`, `tacive update`, `tacive check`, `tacive keygen`, `tacive token`, `tacive connectors` |
 | [`crates/tacive-core`](crates/tacive-core) | Runtime & gateway | Non-bypassable Axum envelope (`Resolve` -> `AuthZ` -> `AccessLog`), Tokio `Governor` + AIMD adaptive concurrency, Mini-IAM policy engine, OIDC/Cloudflare Access auth providers, response cache, capacity groups, AES-256-GCM Vault + OAuth2 PKCE Connect, Live WebSocket metrics, and built-in `http`, `postgres`, `mysql`, `mcp`, and `sidecar` handlers |
 | [`crates/tacive-sdk`](crates/tacive-sdk) | Public plugin traits | `Handler`, `RequestCtx`, `SlotGuard`, `Connector`, `HttpHooks`, `AuthVerifier`, `ResponseCache`, `CapacityCoordinator`, `LogBatchExporter` |
 

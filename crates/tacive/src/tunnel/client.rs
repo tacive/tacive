@@ -392,7 +392,16 @@ async fn run_single_connection(
             cfg.tunnel_version
         );
     }
-    eprintln!("[tacive-tunnel] Connected (conn_id={conn_id})");
+    if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        let s = crate::term::TermStyle::for_stderr();
+        eprintln!(
+            "  {}  {}",
+            s.status_on("connected"),
+            s.dim(&format!("(conn_id={conn_id})"))
+        );
+    } else {
+        eprintln!("[tacive-tunnel] Connected (conn_id={conn_id})");
+    }
 
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(256);
     let writer_handle = tokio::spawn(async move {

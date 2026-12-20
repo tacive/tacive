@@ -44,7 +44,6 @@ impl AdminClient {
         format!("{ws_base}{}", ensure_leading_slash(path))
     }
 
-    #[cfg_attr(not(feature = "tui"), allow(dead_code))]
     pub async fn get_json(&self, path: &str) -> anyhow::Result<serde_json::Value> {
         let target = format!("{}{}", self.base_url, ensure_leading_slash(path));
         let resp = self
@@ -54,6 +53,20 @@ impl AdminClient {
             .send()
             .await
             .with_context(|| format!("GET {target}"))?;
+        parse_admin_response(resp, "GET", &target).await
+    }
+
+    pub async fn get_json_query(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> anyhow::Result<serde_json::Value> {
+        let target = format!("{}{}", self.base_url, ensure_leading_slash(path));
+        let mut req = self.client.get(&target).bearer_auth(&self.token);
+        if !query.is_empty() {
+            req = req.query(query);
+        }
+        let resp = req.send().await.with_context(|| format!("GET {target}"))?;
         parse_admin_response(resp, "GET", &target).await
     }
 

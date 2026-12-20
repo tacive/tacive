@@ -3,15 +3,21 @@
 //! interactively configure sources (`tacive add`), connect OAuth flows (`tacive connect`),
 //! explain Mini-IAM policies (`tacive explain`), pin MCP tools (`tacive mcp pin`),
 //! generate workspace agent instructions (`tacive agents`),
+//! inspect runtime health & logs (`tacive status`, `tacive logs`),
+//! operate `tacive-cloud` (`tacive cloud`), generate shell completions (`tacive completions`),
 //! validate configs (`tacive check`), generate keys (`tacive keygen`), mint `tc_at_`
 //! tokens (`tacive token`), self-update (`tacive update`), or inspect connectors (`tacive connectors`).
 
 mod admin_client;
 mod agents;
+mod cloud_client;
+mod cloud_cmd;
+mod completions;
 mod connect;
 mod explain;
 mod init;
 mod mcp_cmd;
+mod ops;
 mod prompt;
 mod term;
 #[cfg(feature = "tui")]
@@ -36,22 +42,28 @@ use tacive_core::{ConnectorRegistry, ResolverMode, TaciveConfig, build_router};
 use uuid::Uuid;
 
 use agents::{AgentsArgs, run_agents};
+use cloud_cmd::{CloudCommand, run_cloud};
+use completions::{CompletionsArgs, run_completions};
 use connect::{ConnectArgs, run_connect};
 use explain::{ExplainArgs, run_explain};
 use init::{InitArgs, load_dotenv_if_present, run_init};
 #[cfg(feature = "tui")]
 use mcp_cmd::McpPinArgs;
 use mcp_cmd::{McpCommand, run_mcp};
+use ops::{LogsArgs, StatusArgs, run_logs, run_status};
 #[cfg(feature = "tui")]
 use prompt::SelectOption;
 #[cfg(feature = "tui")]
 use top::{TopArgs, run_top};
-#[cfg(feature = "cloud")]
-use tunnel::{TunnelArgs, run_tunnel};
 use update::{UpdateArgs, run_update};
 use wizard::{AddArgs, generate_ed25519_pair, run_add, run_add_preselected};
 
 const CLI_AFTER_LONG_HELP: &str = "\
+tacive Cloud:
+  tacive cloud login                                          Authenticate with a Control API token
+  tacive cloud sources list                                   List cloud sources
+  tacive cloud tunnel                                         Connect private VPC/local services
+
 Non-Interactive / Agent Setup:
   1. tacive init --yes                                        Create .env (0600), tacive.toml, and .gitignore
   2. tacive connectors --json                                 Inspect connector slugs, settings, and secret fields
@@ -61,6 +73,7 @@ Non-Interactive / Agent Setup:
   6. tacive serve  (HTTP + POST /mcp)  or  tacive mcp serve   (stdio MCP for agent harnesses)
 
 Docs:
+  CLI home:     https://tacive.com/cli
   Agent setup:  https://github.com/tacive/tacive/blob/main/docs/agents.md
   Config & CLI: https://github.com/tacive/tacive/blob/main/docs/configuration.md
   Auth & IAM:   https://github.com/tacive/tacive/blob/main/docs/auth-and-policies.md
@@ -101,7 +114,11 @@ enum Command {
     /// Live terminal dashboard (disabled in this build; rebuild with --features tui).
     #[cfg(not(feature = "tui"))]
     Top,
-    /// Connect and operate resources in `tacive-cloud` (for example `tacive cloud tunnel`).
+    /// Check live health and Governor snapshots for a running tacive gateway.
+    Status(StatusArgs),
+    /// Query recent access logs from a running tacive gateway.
+    Logs(LogsArgs),
+    /// Connect and operate resources in `tacive-cloud` (login, sources, sessions, tunnels, api).
     Cloud {
         #[command(subcommand)]
         action: CloudCommand,
@@ -130,6 +147,8 @@ enum Command {
     Agents(AgentsArgs),
     /// Self-update the tacive CLI binary from GitHub Releases.
     Update(UpdateArgs),
+    /// Generate shell completion scripts for bash, zsh, fish, or PowerShell.
+    Completions(CompletionsArgs),
     /// Generate Ed25519 token signing keys or an AES-256-GCM Vault master key.
     Keygen {
         /// Generate a 32-byte AES-256-GCM master key (for `TACIVE_CREDENTIALS_KEY`) instead of an Ed25519 pair.
@@ -159,16 +178,6 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-}
-
-#[derive(Subcommand)]
-enum CloudCommand {
-    /// Run a private outbound tunnel connecting your VPC or host to `tacive-cloud`.
-    #[cfg(feature = "cloud")]
-    Tunnel(TunnelArgs),
-    /// Private outbound tunnel (disabled in this build; rebuild with `--features cloud`).
-    #[cfg(not(feature = "cloud"))]
-    Tunnel,
 }
 
 #[derive(Subcommand)]
@@ -348,6 +357,24 @@ async fn run_command_palette() -> anyhow::Result<()> {
             detail: Some("Monitor Governor slots, queue depth, and live access logs".to_owned()),
         },
         SelectOption {
+            value: "status".to_owned(),
+            label: "Inspect local gateway health & slots".to_owned(),
+            badge: Some("ops".to_owned()),
+            detail: Some("Check /__admin/health and per-source Governor stats".to_owned()),
+        },
+        SelectOption {
+            value: "logs".to_owned(),
+            label: "Query recent local access logs".to_owned(),
+            badge: Some("ops".to_owned()),
+            detail: Some("View the latest requests from /__admin/logs/recent".to_owned()),
+        },
+        SelectOption {
+            value: "cloud status".to_owned(),
+            label: "Check tacive Cloud connection & org".to_owned(),
+            badge: Some("cloud".to_owned()),
+            detail: Some("Verify Control API credentials and active organization".to_owned()),
+        },
+        SelectOption {
             value: "add".to_owned(),
             label: "Add an API, database, MCP, or sidecar source".to_owned(),
             badge: Some("wizard".to_owned()),
@@ -433,6 +460,14 @@ async fn run_command_palette() -> anyhow::Result<()> {
             .await
         }
         "top" => run_cli(Command::Top(TopArgs::default_for_cli())).await,
+        "status" => run_cli(Command::Status(StatusArgs::default_for_cli())).await,
+        "logs" => run_cli(Command::Logs(LogsArgs::default_for_cli())).await,
+        "cloud status" => {
+            run_cli(Command::Cloud {
+                action: CloudCommand::Status(cloud_cmd::CloudStatusArgs::default_for_cli()),
+            })
+            .await
+        }
         "add" => run_cli(Command::Add(AddArgs::default_for_cli())).await,
         "check" => {
             run_cli(Command::Check {
@@ -496,6 +531,12 @@ async fn run_cli(cmd: Command) -> anyhow::Result<()> {
         Command::Init(args) => run_init(args),
         Command::Agents(args) => run_agents(args),
         Command::Update(args) => run_update(args).await,
+        Command::Completions(args) => {
+            let root = Cli::command();
+            run_completions(args, &root)
+        }
+        Command::Status(args) => run_status(args).await,
+        Command::Logs(args) => run_logs(args).await,
         Command::Serve {
             config,
             listen,
@@ -657,14 +698,7 @@ async fn run_cli(cmd: Command) -> anyhow::Result<()> {
         Command::Top => anyhow::bail!(
             "`tacive top` is not enabled in this build (recompile with `--features tui`)"
         ),
-        Command::Cloud { action } => match action {
-            #[cfg(feature = "cloud")]
-            CloudCommand::Tunnel(args) => run_tunnel(args).await,
-            #[cfg(not(feature = "cloud"))]
-            CloudCommand::Tunnel => anyhow::bail!(
-                "`tacive cloud tunnel` is not enabled in this build (recompile with `--features cloud`)"
-            ),
-        },
+        Command::Cloud { action } => run_cloud(action).await,
         Command::Add(args) => run_add(args),
         Command::Connect(args) => run_connect(args).await,
         Command::Explain(args) => {
@@ -1146,5 +1180,22 @@ mod tests {
                 _ => panic!("expected Command::Cloud(CloudCommand::Tunnel)"),
             }
         }
+    }
+
+    #[test]
+    fn new_cloud_ops_and_completions_commands_parse() {
+        assert!(Cli::try_parse_from(["tacive", "cloud", "login", "--token", "tca_123"]).is_ok());
+        assert!(Cli::try_parse_from(["tacive", "cloud", "sources", "list", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["tacive", "cloud", "sessions", "revoke", "ses_abc"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["tacive", "cloud", "tunnels", "mint-token", "prod-vpc"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["tacive", "cloud", "budgets", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["tacive", "cloud", "api", "get", "/sources"]).is_ok());
+        assert!(Cli::try_parse_from(["tacive", "status", "--json"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["tacive", "logs", "--status", "4xx", "--limit", "20"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["tacive", "completions", "zsh"]).is_ok());
     }
 }

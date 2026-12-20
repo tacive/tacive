@@ -14,6 +14,10 @@ Run from `tacive/` (or using the compiled `tacive` binary directly). All command
 | `tacive init [--dir .] [--listen 127.0.0.1:8080] [--no-playground] [--force] [-y/--yes]` | Interactive workspace setup on TTYs (or instant defaults with `-y`): generate `.env` secrets (`0600`), validated `tacive.toml` (with `[logs]`), `.gitignore`, and optionally launch `tacive add`. |
 | `tacive serve [--config tacive.toml] [--listen 127.0.0.1:8080] [--no-mcp]` | Validate config (offering one-key `init` on a TTY when `tacive.toml` is missing), start HTTP gateway + `/mcp`, and flush logs on shutdown. |
 | `tacive top [--url http://127.0.0.1:8080] [--source *]` | Launch the live terminal dashboard (`ratatui`) streaming Governor stats, `/live` WS access logs, JSON inspection, and 1-key `preflight`/cache purge. |
+| `tacive status [--url http://127.0.0.1:8080] [--json]` | Print live health and per-source Governor snapshots from `/__admin/health` and `/__admin/sources/*`. |
+| `tacive logs [--source <id>] [--status 4xx] [--limit 50] [--json]` | Query recent access logs from `/__admin/logs/recent`. |
+| `tacive cloud <login\|logout\|status\|sources\|sessions\|tunnels\|budgets\|api\|tunnel>` | Operate `tacive-cloud` via the Control API (`/api/v1/*`) or run an outbound Private Tunnel. |
+| `tacive completions <bash\|zsh\|fish\|powershell>` | Print shell completion scripts to stdout. |
 | `tacive add [--config tacive.toml] [--print-only]` | Interactive searchable arrow-key wizard on TTYs (with piped/line fallback) walking through plain HTTP + auth or any connector's dynamic `FormField` prompts and writing validated TOML. |
 | `tacive connect [<source>] [--url ...]` | Pick a source interactively (or pass `<source>`) to trigger `/connect/start` and launch OAuth2 PKCE consent. |
 | `tacive explain [--source <id>] [--action <act>] [--resource <res>]` | Interactive protocol-aware policy dry-run when flags are omitted on a TTY, or one-shot offline/live (`--url`) evaluation (exits `2` on DENY). |
