@@ -7,7 +7,7 @@
 
   <h1>tacive</h1>
 
-  <p><strong>Connect AI agents securely and safely to databases, APIs, and internal tools.</strong></p>
+  <p><strong>Give Claude, Cursor, and AI agents read-only access to databases, APIs, and MCP servers—without putting credentials in their context.</strong></p>
 
   <p>
     <a href="https://github.com/tacive/tacive/actions/workflows/ci.yml"><img src="https://github.com/tacive/tacive/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
@@ -26,7 +26,27 @@
   </p>
 </div>
 
-`tacive` is a governed source runtime and MCP gateway in Rust. Instead of handing agents raw database passwords, API keys, or unrestricted network access, you put `tacive` in front of your Postgres/MySQL databases, REST/GraphQL APIs, and upstream MCP servers.
+`tacive` is a single-binary, Apache-2.0 Rust proxy and MCP gateway. Put `tacive` in front of PostgreSQL, MySQL, REST/GraphQL APIs, and upstream MCP servers so agents never see database passwords, API keys, or OAuth tokens—and writes, mutating CTEs, tool rug-pulls, and runaway loops are blocked before they touch your system.
+
+## What it looks like
+
+```text
+# Agent tries to read orders and delete a record via one MCP endpoint:
+  SELECT id, status FROM orders LIMIT 5   ->  200 OK · 14ms  (READ ONLY tx)
+  WITH d AS (DELETE FROM orders) SELECT * ->  403 policy_denied · 0ms  (blocked pre-DB)
+  GET /customers                          ->  200 OK · 18ms  (key injected at edge)
+  DELETE /customers/cus_123               ->  403 policy_denied · 0ms  (never sent)
+```
+
+Drop one entry into your client's `mcp.json` (zero daemon required locally):
+
+```json
+{
+  "mcpServers": {
+    "tacive": { "command": "tacive", "args": ["mcp", "serve"] }
+  }
+}
+```
 
 ## Why tacive?
 
@@ -183,6 +203,17 @@ cargo build -p tacive --no-default-features
 | [Connectors & Sidecars](docs/connectors-and-sidecars.md) | Declarative `.toml` templates, Rust `tacive-sdk` traits, and registered HTTP/Unix-socket sidecars (`http`, `sql`/JDBC, `mcp`) |
 | [Admin API, Logging & Telemetry](docs/admin-and-observability.md) | `/healthz`, `/__admin/*` endpoints, rotating JSONL batch logging, and WebSocket live metrics |
 | [Deployment & Self-Hosting](docs/deployment.md) | Reverse proxies (Caddy, NGINX, Tailscale), Docker builds, `systemd`, and `/__admin/*` isolation |
+
+## Self-Hosted OSS vs. tacive Cloud
+
+| | Self-Hosted `tacive` (Apache-2.0) | [tacive Cloud](https://tacive.com) |
+|---|---|---|
+| **Runtime & MCP** | Single Rust binary, local stdio or HTTP `/mcp` | Managed OAuth `https://tacive.com/mcp` for Claude, ChatGPT & Cursor |
+| **Databases & Warehouses** | PostgreSQL & MySQL with SQL AST read-only guardrails | Plus 33+ JDBC presets (Snowflake, Databricks, BigQuery, Redshift, NetSuite, Oracle, SQL Server) |
+| **Private VPC Access** | Run inside your network | Outbound-only Private Tunnels (`tacive cloud tunnel`) with zero open ports |
+| **Connectors & OAuth** | 14 bundled connectors + bring-your-own OAuth | Plus managed one-click OAuth apps, Amazon SP-API & NetSuite TBA |
+| **Team Governance** | TOML policies, Ed25519 `tc_at_` tokens, JSONL logs | Team groups, SSO, session timelines, instant revocation & dashboards |
+| **Pricing** | Free forever (Apache-2.0) | Flat per-company pricing — no per-seat or per-agent-identity fees |
 
 ## License & Contributing
 
