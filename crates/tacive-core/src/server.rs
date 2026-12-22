@@ -194,7 +194,7 @@ pub(crate) fn valid_source_id(id: &str) -> bool {
 struct SourceIdentityKey {
     connector: Option<String>,
     handler: Option<String>,
-    origin: Option<String>,
+    origins: Vec<tacive_sdk::OriginRoute>,
 }
 
 fn admin_mutation_lock(state: &AppState) -> Arc<tokio::sync::Mutex<()>> {
@@ -221,7 +221,7 @@ fn record_source_identity(state: &AppState, id: &str, cfg: &SourceConfig) {
     let val = SourceIdentityKey {
         connector: cfg.connector.clone(),
         handler: cfg.handler.clone(),
-        origin: cfg.origin.clone(),
+        origins: cfg.explicit_origins(),
     };
     if let Ok(mut guard) = source_identity_map().lock() {
         guard.insert(key, val);
@@ -233,7 +233,7 @@ fn take_source_identity_changed(state: &AppState, id: &str, cfg: &SourceConfig) 
     let next = SourceIdentityKey {
         connector: cfg.connector.clone(),
         handler: cfg.handler.clone(),
-        origin: cfg.origin.clone(),
+        origins: cfg.explicit_origins(),
     };
     source_identity_map()
         .lock()

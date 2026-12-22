@@ -146,6 +146,8 @@ pub struct SourceConfig {
     #[serde(default)]
     pub origin: Option<String>,
     #[serde(default)]
+    pub origins: Vec<OriginRoute>,
+    #[serde(default)]
     pub auth: Option<HttpOutboundAuth>,
     #[serde(default)]
     pub retry_max: Option<u8>,
@@ -185,6 +187,7 @@ impl std::fmt::Debug for SourceConfig {
             .field("connector", &self.connector)
             .field("handler", &self.handler)
             .field("origin", &self.origin)
+            .field("origins", &self.origins)
             .field("auth", &self.auth)
             .field("retry_max", &self.retry_max)
             .field("settings", &"[REDACTED]")
@@ -206,6 +209,44 @@ impl std::fmt::Debug for SourceConfig {
 }
 
 impl SourceConfig {
+    /// Resolve explicitly configured origin routes from `origins` (falling back to single `origin`).
+    pub fn explicit_origins(&self) -> Vec<OriginRoute> {
+        let routes: Vec<OriginRoute> = self
+            .origins
+            .iter()
+            .filter_map(|route| {
+                let origin = route.origin.trim();
+                if origin.is_empty() {
+                    return None;
+                }
+                let path_prefix = route
+                    .path_prefix
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned);
+                Some(OriginRoute {
+                    origin: origin.to_owned(),
+                    path_prefix,
+                })
+            })
+            .collect();
+        if !routes.is_empty() {
+            return routes;
+        }
+        self.origin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|origin| {
+                vec![OriginRoute {
+                    origin: origin.to_owned(),
+                    path_prefix: None,
+                }]
+            })
+            .unwrap_or_default()
+    }
+
     /// Reject host environment-variable indirection (`*_env` fields) on dynamic HTTP admin mutations.
     pub fn reject_env_indirection(&self) -> Result<(), String> {
         if self
@@ -682,6 +723,8 @@ pub async fn build_source_entry_with_policy(
     #[cfg(not(feature = "sidecar"))]
     let _ = sidecars;
 
+    let explicit_origins = cfg.explicit_origins();
+
     let (handler_kind, mut origins, retry_max, oauth_connect_spec, mut http_hooks) = if let Some(
         slug,
     ) =
@@ -714,30 +757,20 @@ pub async fn build_source_entry_with_policy(
     } else {
         let kind = cfg.handler.clone().unwrap_or_else(|| "http".to_owned());
         let origins = if kind == "http" {
-            let origin = cfg.origin.clone().ok_or_else(|| {
-                SourceBuildError::Validation(format!("source `{id}` needs `origin` or `connector`"))
-            })?;
-            vec![OriginRoute {
-                origin,
-                path_prefix: None,
-            }]
+            if explicit_origins.is_empty() {
+                return Err(SourceBuildError::Validation(format!(
+                    "source `{id}` needs `origin`, `origins`, or `connector`"
+                )));
+            }
+            explicit_origins.clone()
         } else {
             Vec::new()
         };
         (kind, origins, cfg.retry_max.unwrap_or(0), None, None)
     };
 
-    if cfg.connector.is_some()
-        && let Some(override_origin) = cfg
-            .origin
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        origins = vec![OriginRoute {
-            origin: override_origin.to_owned(),
-            path_prefix: None,
-        }];
+    if cfg.connector.is_some() && !explicit_origins.is_empty() {
+        origins = explicit_origins;
     }
 
     if let Some(auth) = &cfg.auth {
