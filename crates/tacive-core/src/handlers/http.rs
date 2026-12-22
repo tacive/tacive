@@ -77,13 +77,28 @@ impl HttpHandler {
             !origins.is_empty(),
             "http handler requires at least one origin"
         );
-        for route in &origins {
-            crate::net_guard::validate_outbound_url(&route.origin, false, block_private)
-                .map_err(|e| anyhow::anyhow!("invalid origin `{}`: {e}", route.origin))?;
+        let mut normalized = Vec::with_capacity(origins.len());
+        for route in origins {
+            let origin = route.origin.trim().to_owned();
+            crate::net_guard::validate_outbound_url(&origin, false, block_private)
+                .map_err(|e| anyhow::anyhow!("invalid origin `{origin}`: {e}"))?;
+            let path_prefix = route
+                .path_prefix
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned);
+            if let Some(prefix) = &path_prefix {
+                validate_origin_path_prefix(prefix)?;
+            }
+            normalized.push(OriginRoute {
+                origin,
+                path_prefix,
+            });
         }
         Ok(Self {
             transport: Arc::new(ReqwestOutboundTransport::new(client)),
-            origins,
+            origins: normalized,
             retry_max,
             hooks,
         })
@@ -94,7 +109,11 @@ impl HttpHandler {
         self
     }
 
-    fn resolve_target(&self, path_and_query: &str) -> Result<String, HandlerError> {
+    fn resolve_target(
+        &self,
+        path_and_query: &str,
+        requested_origin: Option<&HeaderValue>,
+    ) -> Result<(String, String), HandlerError> {
         let path_only = path_and_query.split('?').next().unwrap_or(path_and_query);
         if path_only.contains('\\') || path_only.split('/').any(|seg| matches!(seg, "." | "..")) {
             return Err(HandlerError::new(
@@ -103,21 +122,54 @@ impl HttpHandler {
                 "dot-segments and backslashes are not permitted in request paths",
             ));
         }
-        let best = self
-            .origins
-            .iter()
-            .filter_map(|route| {
-                let prefix = route.path_prefix.as_deref()?;
-                if path_only.starts_with(prefix) {
-                    Some((prefix.len(), route))
-                } else {
-                    None
-                }
-            })
-            .max_by_key(|(len, _)| *len)
-            .map(|(_, r)| r)
-            .or_else(|| self.origins.iter().find(|r| r.path_prefix.is_none()))
-            .unwrap_or(&self.origins[0]);
+
+        let best = if let Some(header_val) = requested_origin {
+            let raw = header_val.to_str().map(str::trim).unwrap_or("");
+            let requested_key = canonical_origin_key(raw).ok_or_else(|| {
+                HandlerError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_origin",
+                    "X-Tacive-Origin must be a valid http:// or https:// origin matching a configured origin",
+                )
+            })?;
+            self.origins
+                .iter()
+                .find(|route| canonical_origin_key(&route.origin).as_ref() == Some(&requested_key))
+                .ok_or_else(|| {
+                    HandlerError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_origin",
+                        "X-Tacive-Origin does not match any configured origin for this source",
+                    )
+                })?
+        } else {
+            self.origins
+                .iter()
+                .filter_map(|route| {
+                    let prefix = route.path_prefix.as_deref()?;
+                    let norm = prefix.trim_end_matches('/');
+                    let matched = if norm.is_empty() {
+                        path_only.starts_with('/')
+                    } else {
+                        path_only == norm || path_only.starts_with(&format!("{norm}/"))
+                    };
+                    if matched {
+                        Some((norm.len(), route))
+                    } else {
+                        None
+                    }
+                })
+                .max_by_key(|(len, _)| *len)
+                .map(|(_, r)| r)
+                .or_else(|| self.origins.iter().find(|r| r.path_prefix.is_none()))
+                .ok_or_else(|| {
+                    HandlerError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_origin",
+                        "No configured origin matched this request; send X-Tacive-Origin matching a configured origin",
+                    )
+                })?
+        };
 
         let origin = best.origin.trim_end_matches('/');
         let base_url = reqwest::Url::parse(origin).map_err(|_| {
@@ -165,7 +217,7 @@ impl HttpHandler {
             ));
         }
 
-        Ok(target_url.into())
+        Ok((best.origin.clone(), target_url.into()))
     }
 }
 
@@ -180,6 +232,17 @@ impl Handler for HttpHandler {
                 "type": "object",
                 "properties": {
                     "origin": { "type": "string" },
+                    "origins": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "origin": { "type": "string" },
+                                "path_prefix": { "type": "string" }
+                            },
+                            "required": ["origin"]
+                        }
+                    },
                     "retry_max": { "type": "integer", "minimum": 0, "maximum": 3 },
                     "max_response_bytes": { "type": "integer", "minimum": 1024, "maximum": 16777216 }
                 }
@@ -194,7 +257,20 @@ impl Handler for HttpHandler {
     ) -> Result<Response, HandlerError> {
         let (parts, body) = req.into_parts();
         let path_and_query = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
-        let target_url = self.resolve_target(path_and_query)?;
+        let mut origin_headers = parts.headers.get_all("x-tacive-origin").iter();
+        let requested_origin = origin_headers.next();
+        if origin_headers.next().is_some() {
+            return Err(HandlerError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_origin",
+                "Duplicate X-Tacive-Origin headers are not permitted",
+            ));
+        }
+        let (selected_origin, target_url) =
+            self.resolve_target(path_and_query, requested_origin)?;
+        if self.origins.len() > 1 {
+            ctx.log_attr("origin", selected_origin);
+        }
 
         let needs_policy_body = ctx.policy_needs_attr_prefix("http.json.")
             || ctx.policy_needs_attr_prefix("request.body_bytes");
@@ -794,4 +870,135 @@ pub(crate) async fn read_reqwest_bytes_limited(
     }
 
     Ok(out)
+}
+
+fn validate_origin_path_prefix(prefix: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        prefix.starts_with('/'),
+        "origin path_prefix `{prefix}` must start with `/`"
+    );
+    anyhow::ensure!(
+        prefix.len() <= 256,
+        "origin path_prefix `{prefix}` exceeds 256 characters"
+    );
+    anyhow::ensure!(
+        !prefix.chars().any(char::is_whitespace)
+            && !prefix.contains('?')
+            && !prefix.contains('#')
+            && !prefix.contains('\\')
+            && !prefix.split('/').any(|seg| matches!(seg, "." | "..")),
+        "origin path_prefix `{prefix}` contains invalid path characters"
+    );
+    Ok(())
+}
+
+fn canonical_origin_key(raw: &str) -> Option<(String, String, Option<u16>, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let path = parsed.path().trim_end_matches('/').to_owned();
+    Some((
+        parsed.scheme().to_owned(),
+        host,
+        parsed.port_or_known_default(),
+        path,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_handler(origins: Vec<OriginRoute>) -> HttpHandler {
+        HttpHandler::new(reqwest::Client::new(), origins, 0, None).unwrap()
+    }
+
+    #[test]
+    fn resolve_target_honors_x_tacive_origin_longest_prefix_and_default() {
+        let handler = test_handler(vec![
+            OriginRoute {
+                origin: "https://primary.example.com".to_owned(),
+                path_prefix: None,
+            },
+            OriginRoute {
+                origin: "https://restlets.example.com".to_owned(),
+                path_prefix: Some("/restlets".to_owned()),
+            },
+            OriginRoute {
+                origin: "https://restlets-v2.example.com".to_owned(),
+                path_prefix: Some("/restlets/v2".to_owned()),
+            },
+        ]);
+
+        // 1. Explicit X-Tacive-Origin header overrides path prefix (case/trailing-slash normalized).
+        let hdr = HeaderValue::from_static("https://RESTLETS.example.com/");
+        let (orig, url) = handler
+            .resolve_target("/services/rest/record/v1/customer?limit=5", Some(&hdr))
+            .unwrap();
+        assert_eq!(orig, "https://restlets.example.com");
+        assert_eq!(
+            url,
+            "https://restlets.example.com/services/rest/record/v1/customer?limit=5"
+        );
+
+        // 2. Unconfigured X-Tacive-Origin fails closed with 400 invalid_origin.
+        let evil = HeaderValue::from_static("https://evil.example.com");
+        let err = handler.resolve_target("/items", Some(&evil)).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "invalid_origin");
+
+        // 3. Longest matching path_prefix wins when no header is supplied.
+        let (orig, url) = handler.resolve_target("/restlets/v2/run", None).unwrap();
+        assert_eq!(orig, "https://restlets-v2.example.com");
+        assert_eq!(url, "https://restlets-v2.example.com/restlets/v2/run");
+
+        let (orig, url) = handler.resolve_target("/restlets/run", None).unwrap();
+        assert_eq!(orig, "https://restlets.example.com");
+        assert_eq!(url, "https://restlets.example.com/restlets/run");
+
+        // 4. Segment boundary: /restlets2 must NOT match /restlets, falls back to default origin.
+        let (orig, url) = handler.resolve_target("/restlets2/run", None).unwrap();
+        assert_eq!(orig, "https://primary.example.com");
+        assert_eq!(url, "https://primary.example.com/restlets2/run");
+    }
+
+    #[test]
+    fn resolve_target_returns_400_when_all_origins_have_prefixes_and_none_match() {
+        let handler = test_handler(vec![
+            OriginRoute {
+                origin: "https://a.example.com".to_owned(),
+                path_prefix: Some("/v1".to_owned()),
+            },
+            OriginRoute {
+                origin: "https://b.example.com".to_owned(),
+                path_prefix: Some("/v2".to_owned()),
+            },
+        ]);
+
+        let err = handler.resolve_target("/v3/items", None).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "invalid_origin");
+
+        // Explicit X-Tacive-Origin still works.
+        let hdr = HeaderValue::from_static("https://b.example.com");
+        let (orig, url) = handler.resolve_target("/v3/items", Some(&hdr)).unwrap();
+        assert_eq!(orig, "https://b.example.com");
+        assert_eq!(url, "https://b.example.com/v3/items");
+    }
 }

@@ -100,7 +100,7 @@ pub struct ConnectorManifest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OriginRoute {
     pub origin: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "pathPrefix")]
     pub path_prefix: Option<String>,
 }
 

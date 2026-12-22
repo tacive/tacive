@@ -6538,3 +6538,136 @@ async fn mcp_supports_large_responses_and_per_source_max_response_bytes() {
     let default_metrics = McpServerMetrics::new(true);
     assert_eq!(default_metrics.max_response_bytes(), 4 * 1024 * 1024);
 }
+
+#[tokio::test]
+async fn multi_origin_http_source_routes_by_header_prefix_and_default() {
+    let primary_srv = spawn_app(Router::new().fallback(
+        |req: axum::http::Request<Body>| async move {
+            let leaked_header = req.headers().contains_key("x-tacive-origin");
+            Json(serde_json::json!({
+                "upstream": "primary",
+                "path": req.uri().path(),
+                "leakedHeader": leaked_header,
+            }))
+        },
+    ))
+    .await;
+
+    let secondary_srv = spawn_app(Router::new().fallback(
+        |req: axum::http::Request<Body>| async move {
+            let leaked_header = req.headers().contains_key("x-tacive-origin");
+            Json(serde_json::json!({
+                "upstream": "secondary",
+                "path": req.uri().path(),
+                "leakedHeader": leaked_header,
+            }))
+        },
+    ))
+    .await;
+
+    let http_client = tacive_core::default_http_client().unwrap();
+    let vault = Arc::new(Vault::ephemeral(http_client.clone()).unwrap());
+    let mcp_cfg = tacive_core::McpServerConfig::default();
+    let state = Arc::new(AppState {
+        resolver: ResolverMode::Path,
+        sources: SourceRegistry::new(),
+        connectors: Arc::new(ConnectorRegistry::with_official()),
+        auth_providers: Arc::new(AuthProviderRegistry::with_official()),
+        sidecars: Arc::new(SidecarRegistry::new()),
+        vault,
+        response_cache: Arc::new(MemoryResponseCache::new()),
+        capacity: Arc::new(MemoryCapacityCoordinator::new()),
+        http_client,
+        oauth_connect: Arc::new(OAuthConnectEngine::new()),
+        public_base_url: None,
+        log_sink: Arc::new(MemoryAccessLogSink::default()),
+        log_batcher: None,
+        log_store: None,
+        live_hub: Arc::new(LiveMetricsHub::new()),
+        admin_token: Some("adm".to_owned()),
+        mcp_auth: Arc::new(TokenMcpAuthVerifier::from_config(&mcp_cfg)),
+        mcp_metrics: Arc::new(McpServerMetrics::new(false)),
+    });
+    let gateway = spawn_app(build_router(state)).await;
+    let client = reqwest::Client::new();
+
+    // Configure multi-origin source via admin PUT with pathPrefix alias.
+    assert_eq!(
+        client
+            .put(format!("{gateway}/__admin/sources/multi-api"))
+            .header("authorization", "Bearer adm")
+            .json(&serde_json::json!({
+                "origins": [
+                    { "origin": primary_srv },
+                    { "origin": secondary_srv, "pathPrefix": "/restlets" }
+                ],
+                "allow_anonymous": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // 1. Default route hits primary origin.
+    let r1: serde_json::Value = client
+        .get(format!("{gateway}/multi-api/records/1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1["upstream"], "primary");
+    assert_eq!(r1["path"], "/records/1");
+
+    // 2. Path prefix route hits secondary origin.
+    let r2: serde_json::Value = client
+        .get(format!("{gateway}/multi-api/restlets/run"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r2["upstream"], "secondary");
+    assert_eq!(r2["path"], "/restlets/run");
+
+    // 3. Explicit X-Tacive-Origin overrides default/prefix and is stripped before reaching upstream.
+    let r3: serde_json::Value = client
+        .get(format!("{gateway}/multi-api/records/2"))
+        .header("x-tacive-origin", &secondary_srv)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r3["upstream"], "secondary");
+    assert_eq!(r3["path"], "/records/2");
+    assert_eq!(r3["leakedHeader"], false);
+
+    // 4. Unconfigured X-Tacive-Origin fails closed with 400 invalid_origin.
+    let r4 = client
+        .get(format!("{gateway}/multi-api/records/3"))
+        .header("x-tacive-origin", "https://evil.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r4.status(), 400);
+    let r4_body: serde_json::Value = r4.json().await.unwrap();
+    assert_eq!(r4_body["error"], "invalid_origin");
+
+    // 5. Duplicate X-Tacive-Origin headers fail closed with 400 invalid_origin.
+    let r5 = client
+        .get(format!("{gateway}/multi-api/records/4"))
+        .header("x-tacive-origin", &primary_srv)
+        .header("x-tacive-origin", &secondary_srv)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r5.status(), 400);
+    let r5_body: serde_json::Value = r5.json().await.unwrap();
+    assert_eq!(r5_body["error"], "invalid_origin");
+}
