@@ -1,0 +1,10 @@
+interface:
+  display_name: "tacive Sources"
+  short_description: "Query databases, APIs & MCP"
+  brand_color: "#0D9488"
+  default_prompt: "List my connected tacive sources and show what I can read or write."
+policy:
+  products:
+    - CHAT
+    - CODEX
+  allow_implicit_invocation: true

@@ -1,0 +1,14 @@
+{
+  "name": "tacive",
+  "owner": {
+    "name": "tacive",
+    "email": "support@tacive.com"
+  },
+  "plugins": [
+    {
+      "name": "tacive",
+      "source": "./plugins/tacive",
+      "description": "Connect AI agents to databases, APIs, and MCP servers through tacive with zero credentials in context."
+    }
+  ]
+}

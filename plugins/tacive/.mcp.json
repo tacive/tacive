@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "tacive": {
+      "type": "http",
+      "url": "https://tacive.com/mcp"
+    }
+  }
+}

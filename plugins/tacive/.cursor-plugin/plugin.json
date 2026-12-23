@@ -1,0 +1,23 @@
+{
+  "name": "tacive",
+  "version": "1.0.0",
+  "description": "Connect Cursor to PostgreSQL, MySQL, SQL warehouses, HTTPS APIs, and upstream MCP servers through tacive with zero credentials in context.",
+  "author": {
+    "name": "tacive",
+    "email": "support@tacive.com"
+  },
+  "homepage": "https://tacive.com/docs/agents",
+  "repository": "https://github.com/tacive/tacive",
+  "license": "Apache-2.0",
+  "keywords": [
+    "tacive",
+    "mcp",
+    "database",
+    "postgres",
+    "mysql",
+    "api-gateway",
+    "security",
+    "governance"
+  ],
+  "logo": "assets/logo.png"
+}

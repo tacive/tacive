@@ -1,0 +1,10 @@
+interface:
+  display_name: "Set up tacive"
+  short_description: "Verify sources & permissions"
+  brand_color: "#0D9488"
+  default_prompt: "Verify my tacive connection and list the sources I can access."
+policy:
+  products:
+    - CHAT
+    - CODEX
+  allow_implicit_invocation: true
