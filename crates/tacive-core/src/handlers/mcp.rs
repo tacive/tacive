@@ -28,7 +28,7 @@ use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use tacive_sdk::{
     ControlCtx, Handler, HandlerError, HandlerManifest, PolicyInput, ReleaseOutcome, RequestCtx,
-    SlotGuard,
+    SlotGuard, SourceCapability,
 };
 
 use crate::governor::now_ms;
@@ -1410,6 +1410,7 @@ impl Handler for McpHandler {
             kind: "mcp",
             request_kind: "mcp",
             enforces_method_scopes: false,
+            capabilities: vec![SourceCapability::Mcp],
             config_schema: serde_json::json!({
                 "type": "object",
                 "required": ["url"],

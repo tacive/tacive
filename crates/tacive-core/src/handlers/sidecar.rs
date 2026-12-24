@@ -14,7 +14,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use tacive_sdk::{
     ControlCtx, Handler, HandlerError, HandlerManifest, PolicyInput, RateHint, ReleaseOutcome,
-    RequestCtx,
+    RequestCtx, SourceCapability,
 };
 use uuid::Uuid;
 
@@ -808,15 +808,19 @@ impl SidecarHandler {
 #[async_trait]
 impl Handler for SidecarHandler {
     fn manifest(&self) -> HandlerManifest {
-        let request_kind = match self.sidecar.mode {
-            SidecarMode::Http => "sidecar",
-            SidecarMode::Sql => "query",
-            SidecarMode::Mcp => "mcp",
+        let (request_kind, capabilities) = match self.sidecar.mode {
+            SidecarMode::Http => ("sidecar", vec![SourceCapability::Http]),
+            SidecarMode::Sql => (
+                "query",
+                vec![SourceCapability::SqlQuery, SourceCapability::CsvExport],
+            ),
+            SidecarMode::Mcp => ("mcp", vec![SourceCapability::Mcp]),
         };
         HandlerManifest {
             kind: "sidecar",
             request_kind,
             enforces_method_scopes: self.sidecar.mode == SidecarMode::Http,
+            capabilities,
             config_schema: serde_json::json!({
                 "type": "object",
                 "required": ["sidecar"],

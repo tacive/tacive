@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tacive_sdk::{
     ControlCtx, Handler, HandlerError, HandlerManifest, PolicyInput, RequestCtx, SlotGuard,
+    SourceCapability,
 };
 
 use crate::handlers::http::acquire_options_from_headers;
@@ -1411,6 +1412,7 @@ impl Handler for FilesHandler {
             kind: "files",
             request_kind: "files",
             enforces_method_scopes: false,
+            capabilities: vec![SourceCapability::FilesRead],
             config_schema: json!({
                 "type": "object",
                 "required": ["protocol"],
@@ -1427,6 +1429,9 @@ impl Handler for FilesHandler {
                     "verify_host_key": { "type": "boolean" },
                     "root_prefix": { "type": "string" },
                     "read_only": { "type": "boolean" },
+                    "sql_query_enabled": { "type": "boolean" },
+                    "managed_dataset": { "type": "boolean" },
+                    "web_upload_enabled": { "type": "boolean" },
                     "max_list_entries": { "type": "integer", "minimum": 1, "maximum": MAX_LIST_ENTRIES_LIMIT },
                     "max_read_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_READ_BYTES_LIMIT },
                     "max_write_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_WRITE_BYTES_LIMIT },
@@ -1436,6 +1441,10 @@ impl Handler for FilesHandler {
                 }
             }),
         }
+    }
+
+    fn capabilities_for_config(&self, config: &Value) -> Vec<SourceCapability> {
+        capabilities_for_files_config(config)
     }
 
     async fn handle(
@@ -2106,4 +2115,70 @@ fn parse_csv_rows(input: &str, max_rows: usize) -> Vec<Vec<String>> {
         rows.push(row);
     }
     rows
+}
+
+/// Computes dynamic capabilities for a `files` handler configuration JSON object.
+pub fn capabilities_for_files_config(config: &Value) -> Vec<SourceCapability> {
+    let mut caps = vec![SourceCapability::FilesRead];
+    let read_only = config
+        .get("read_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if !read_only {
+        caps.push(SourceCapability::FilesWrite);
+    }
+    let managed_dataset = config
+        .get("managed_dataset")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let sql_query_enabled = config
+        .get("sql_query_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let web_upload_enabled = config
+        .get("web_upload_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if managed_dataset || sql_query_enabled {
+        caps.push(SourceCapability::SqlQuery);
+        caps.push(SourceCapability::CsvExport);
+    }
+    if managed_dataset || web_upload_enabled {
+        caps.push(SourceCapability::DatasetUpload);
+    }
+    caps
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    #[test]
+    fn files_capabilities_reflect_read_only_sql_and_managed_flags() {
+        assert_eq!(
+            capabilities_for_files_config(&json!({ "protocol": "s3" })),
+            vec![SourceCapability::FilesRead]
+        );
+        assert_eq!(
+            capabilities_for_files_config(&json!({ "protocol": "s3", "read_only": false })),
+            vec![SourceCapability::FilesRead, SourceCapability::FilesWrite]
+        );
+        assert_eq!(
+            capabilities_for_files_config(&json!({ "protocol": "s3", "sql_query_enabled": true })),
+            vec![
+                SourceCapability::FilesRead,
+                SourceCapability::SqlQuery,
+                SourceCapability::CsvExport,
+            ]
+        );
+        assert_eq!(
+            capabilities_for_files_config(&json!({ "protocol": "s3", "managed_dataset": true })),
+            vec![
+                SourceCapability::FilesRead,
+                SourceCapability::SqlQuery,
+                SourceCapability::CsvExport,
+                SourceCapability::DatasetUpload,
+            ]
+        );
+    }
 }

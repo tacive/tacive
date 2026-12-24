@@ -20,7 +20,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use tacive_sdk::{
     AdmitOptions, CachedResponse, Handler, HandlerError, HandlerManifest, HttpHooks,
     MAX_CACHE_ENTRY_BYTES, OriginRoute, OutboundHttp, PolicyInput, ReleaseOutcome, RequestCtx,
-    ResponseFeedback,
+    ResponseFeedback, SourceCapability,
 };
 
 use crate::cache::{
@@ -228,6 +228,7 @@ impl Handler for HttpHandler {
             kind: "http",
             request_kind: "proxy",
             enforces_method_scopes: true,
+            capabilities: vec![SourceCapability::Http],
             config_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
