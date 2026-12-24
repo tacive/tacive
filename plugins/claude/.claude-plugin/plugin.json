@@ -11,7 +11,6 @@
   "homepage": "https://tacive.com/docs/agents",
   "repository": "https://github.com/tacive/tacive",
   "privacyPolicyUrl": "https://tacive.com/privacy",
-  "icon": ".claude-plugin/icon.png",
   "license": "Apache-2.0",
   "keywords": [
     "tacive",

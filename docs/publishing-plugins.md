@@ -23,14 +23,19 @@ tacive/
 ├── scripts/
 │   ├── validate-plugins.py             # Cross-harness manifest, contrast, PNG, and schema validator
 │   └── package-openai-plugin.sh        # Deterministic ZIP packager for OpenAI submission
+├── plugins/claude/                     # Clean Claude Directory + Claude Code bundle (synced with plugins/tacive)
+│   ├── .claude-plugin/plugin.json      # Claude Plugin Directory + Claude Code manifest
+│   ├── .claude-plugin/icon.png         # 512×512 PNG (auto-discovered by Claude; sole image in folder)
+│   ├── .mcp.json                       # Claude remote MCP declaration
+│   ├── README.md                       # Listing description & data handling disclosure
+│   ├── LICENSE                         # Apache-2.0
+│   └── skills/                         # Identical copies of tacive-sources, tacive-work, tacive-setup
 └── plugins/tacive/
     ├── plugin.json                     # Portable Agent Plugins v1.0.0 manifest + extensions.com.openai
-    ├── mcp.json                        # Portable Agent Plugins v1.0.0 MCP config (OAuth 2.1 DCR)
+    ├── mcp.json                        # Remote MCP config (OpenAI OAuth DCR injected in ZIP by packager)
     ├── .antigravity-plugin/plugin.json # Google Antigravity Marketplace manifest
     ├── mcp_config.json                 # Google Antigravity MCP config (RFC 7591 OAuth DCR)
-    ├── .claude-plugin/plugin.json      # Claude Plugin Directory + Claude Code manifest
     ├── .cursor-plugin/plugin.json      # Grok Build (Cursor) & Grok Bot manifest
-    ├── .mcp.json                       # Claude remote MCP declaration
     ├── README.md                       # Listing description & data handling disclosure
     ├── LICENSE                         # Apache-2.0
     ├── assets/logo.png                 # 512×512 square PNG
@@ -139,12 +144,12 @@ Anthropic recommends submitting **both** the remote MCP server (as an **MCP conn
 
 1. Optional local CLI validation (requires Claude Code v2.1.305+):
    ```bash
-   claude plugin validate ./plugins/tacive --profile directory --strict
+   claude plugin validate ./plugins/claude --profile directory --strict
    ```
 2. Open [claude.ai/directory/manage](https://claude.ai/directory/manage) → **Submit new** → **Plugin bundle**.
 3. **Source:**
    - **Repository:** `tacive/tacive` (must be public before publishing)
-   - **Plugin path:** `plugins/tacive`
+   - **Plugin path:** `plugins/claude`
    - **Branch:** `main`
 4. Click **Validate**, complete **Data handling** and **Compliance**, enable the **GitHub push webhook**, and click **Submit for review**.
 

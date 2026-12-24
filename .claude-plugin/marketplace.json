@@ -7,7 +7,7 @@
   "plugins": [
     {
       "name": "tacive",
-      "source": "./plugins/tacive",
+      "source": "./plugins/claude",
       "description": "Connect AI agents to databases, APIs, and MCP servers through tacive with zero credentials in context."
     }
   ]
