@@ -185,15 +185,15 @@ def validate_portable_and_openai_manifests() -> None:
     if onboarding:
         check(onboarding.startswith("./") and (PLUGIN / onboarding).is_file(), f"OpenAI onboardingSkill missing: {onboarding!r}")
 
+    # Repo mcp.json must stay a minimal remote HTTPS declaration (no oauth/extensions/${...})
+    # so Claude's plugin directory validator allows it alongside .mcp.json.
+    # OpenAI's OAuth DCR metadata is injected by scripts/package-openai-plugin.sh.
     mj = load_json(PLUGIN / "mcp.json")
+    check(set(mj.keys()) == {"mcpServers"}, f"mcp.json: unexpected top-level keys {sorted(mj.keys())}")
     srv = mj.get("mcpServers", {}).get("tacive", {})
-    check(srv.get("type") == "streamable-http", "mcp.json: tacive type must be streamable-http")
+    check(set(srv.keys()) == {"type", "url"}, f"mcp.json: tacive entry must contain only type and url (got {sorted(srv.keys())})")
+    check(srv.get("type") == "http", "mcp.json: tacive type must be http")
     check(srv.get("url") == "https://tacive.com/mcp", "mcp.json: tacive url must be https://tacive.com/mcp")
-    auth = srv.get("extensions", {}).get("com.openai", {}).get("auth", {})
-    check(auth.get("type") == "oauth", "mcp.json: OpenAI auth.type must be oauth")
-    for k in ("authorizationUrl", "tokenUrl", "registrationUrl"):
-        check(auth.get(k, "").startswith("https://"), f"mcp.json: OpenAI auth.{k} must be HTTPS")
-    check(auth.get("client", {}).get("mode") == "dcr", "mcp.json: OpenAI auth.client.mode must be dcr")
 
 
 def validate_claude_and_cursor_manifests() -> None:
@@ -202,6 +202,13 @@ def validate_claude_and_cursor_manifests() -> None:
     check(bool(cp.get("displayName")), ".claude-plugin/plugin.json: displayName required")
     check(bool(SEMVER_RE.match(cp.get("version", ""))), ".claude-plugin/plugin.json: invalid version")
     check(bool(cp.get("license")), ".claude-plugin/plugin.json: license required")
+    check(cp.get("privacyPolicyUrl", "").startswith("https://"), ".claude-plugin/plugin.json: privacyPolicyUrl must be HTTPS")
+    check(cp.get("icon") == ".claude-plugin/icon.png", ".claude-plugin/plugin.json: icon must be .claude-plugin/icon.png")
+    claude_icon = PLUGIN / ".claude-plugin" / "icon.png"
+    check(claude_icon.is_file(), "plugins/tacive/.claude-plugin/icon.png missing")
+    logo = PLUGIN / "assets" / "logo.png"
+    if claude_icon.is_file() and logo.is_file():
+        check(claude_icon.read_bytes() == logo.read_bytes(), ".claude-plugin/icon.png must match assets/logo.png")
 
     cmcp = load_json(PLUGIN / ".mcp.json")
     csrv = cmcp.get("mcpServers", {}).get("tacive", {})
@@ -284,6 +291,8 @@ def validate_skills_and_rules() -> None:
             desc = meta.get("description", "")
             check(0 < len(desc) <= 1024, f"{skill_md.relative_to(ROOT)}: description must be 1..1024 chars")
             check(len(body) > 0, f"{skill_md.relative_to(ROOT)}: body must not be empty")
+            # Avoid standalone "pass" word which trips Claude Directory's Unix `pass` CLI scanner.
+            check(not re.search(r"\bpass\b", body, re.IGNORECASE), f"{skill_md.relative_to(ROOT)}: avoid standalone word 'pass' (trips Claude credential scanner)")
 
         oai_yaml = sdir / "agents" / "openai.yaml"
         check(oai_yaml.is_file(), f"{oai_yaml.relative_to(ROOT)} missing")
@@ -295,6 +304,7 @@ def validate_skills_and_rules() -> None:
         check(meta.get("trigger") in {"always_on", "model_decision", "glob", "manual"}, "tacive-context.md: valid Antigravity trigger required")
         check(bool(meta.get("description")), "tacive-context.md: frontmatter description required")
         check(len(body) > 0, "tacive-context.md: body must not be empty")
+        check(not re.search(r"\bpass\b", body, re.IGNORECASE), "tacive-context.md: avoid standalone word 'pass' (trips Claude credential scanner)")
 
 
 def main() -> int:

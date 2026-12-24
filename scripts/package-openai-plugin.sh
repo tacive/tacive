@@ -14,7 +14,35 @@ trap 'rm -rf "$STAGE_DIR"' EXIT
 # Package only the canonical portable Agent Plugins v1.0.0 surface so OpenAI's
 # uploader sees a clean root plugin.json + mcp.json with no duplicate legacy manifests.
 cp "$PLUGIN_DIR/plugin.json" "$STAGE_DIR/plugin.json"
-cp "$PLUGIN_DIR/mcp.json" "$STAGE_DIR/mcp.json"
+cat > "$STAGE_DIR/mcp.json" <<'JSON'
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "tacive": {
+      "type": "streamable-http",
+      "url": "https://tacive.com/mcp",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "authorizationUrl": "https://tacive.com/oauth/authorize",
+            "tokenUrl": "https://tacive.com/oauth/token",
+            "registrationUrl": "https://tacive.com/oauth/register",
+            "authorizationServerBase": "https://tacive.com",
+            "resource": "https://tacive.com/mcp",
+            "baseScopes": [
+              "mcp:use"
+            ],
+            "client": {
+              "mode": "dcr"
+            }
+          }
+        }
+      }
+    }
+  }
+}
+JSON
 cp "$PLUGIN_DIR/README.md" "$STAGE_DIR/README.md"
 cp "$PLUGIN_DIR/LICENSE" "$STAGE_DIR/LICENSE"
 cp -R "$PLUGIN_DIR/assets" "$STAGE_DIR/assets"
