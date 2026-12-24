@@ -100,25 +100,15 @@ The Official MCP Registry indexes `com.tacive/tacive` and feeds downstream catal
    curl -s "https://registry.modelcontextprotocol.io/v0.1/servers?search=com.tacive" | jq .
    ```
 
-### Adding the OSS `cargo` package on the next crates.io release (`v0.2.3+`)
+### Automatic updates on every release (`v0.2.3+`)
 
-`crates/tacive/README.md` already includes the visible `mcp-name: com.tacive/tacive` ownership token (required by crates.io because crates.io strips HTML comments). After publishing `tacive` `v0.2.3` to crates.io, bump `version` in `server.json` to `"0.2.3"`, add the `packages` array below, and run `mcp-publisher publish`:
+`.github/workflows/release.yml` automatically runs `publish-mcp-registry` right after `publish-crates` on every non-prerelease `v*` tag:
 
-```json
-"packages": [
-  {
-    "registryType": "cargo",
-    "registryBaseUrl": "https://crates.io",
-    "identifier": "tacive",
-    "version": "0.2.3",
-    "transport": { "type": "stdio" },
-    "packageArguments": [
-      { "type": "positional", "value": "mcp" },
-      { "type": "positional", "value": "serve" }
-    ]
-  }
-]
-```
+- Waits for crates.io to serve `crates/tacive/README.md` with the visible `mcp-name: com.tacive/tacive` token.
+- Stamps the release version and the OSS `cargo` package (`tacive mcp serve`) alongside the Cloud remote (`https://tacive.com/mcp`) into `server.json`.
+- Verifies the `mcp-publisher` archive SHA-256 checksum, authenticates via `MCP_REGISTRY_PRIVATE_KEY` (paired with `MCP_REGISTRY_AUTH` on `tacive.com`), and publishes the new version automatically.
+
+Keep `MCP_REGISTRY_AUTH` configured on `tacive.com` so the automated release job continues to authenticate cleanly.
 
 ---
 
