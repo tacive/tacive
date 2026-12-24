@@ -5,7 +5,9 @@ This guide covers publishing the official **tacive** connector, plugin bundle, a
 1. **Official MCP Registry** (`registry.modelcontextprotocol.io` — feeds VS Code / GitHub Copilot, Kiro, and community directories)
 2. **Anthropic / Claude** (Connectors Directory + Claude Plugin Directory for claude.ai, Claude Desktop, Cowork, and Claude Code)
 3. **OpenAI ChatGPT & Codex** (Universal Plugin Directory)
-4. **Cursor Marketplace**
+4. **Google Antigravity** (Plugin Marketplace across Antigravity App, CLI `agy`, Mobile, IDE extensions, and Remote Agents)
+5. **Grok Build (formerly Cursor) & Grok Bot** (Grok Plugin Marketplace)
+6. **Gemini CLI Extension Gallery** (`geminicli.com/extensions/`, auto-indexed for Enterprise / Code Assist users)
 
 ## Repository Layout
 
@@ -14,8 +16,9 @@ All public manifests and bundled skills live in `tacive/tacive`:
 ```text
 tacive/
 ├── server.json                         # Official MCP Registry manifest (com.tacive/tacive)
+├── gemini-extension.json               # Gemini CLI Extension Gallery manifest
 ├── .claude-plugin/marketplace.json     # Claude Code direct marketplace catalog
-├── .cursor-plugin/marketplace.json     # Cursor Marketplace catalog
+├── .cursor-plugin/marketplace.json     # Grok Build (Cursor) marketplace catalog
 ├── .agents/plugins/marketplace.json    # OpenAI / Codex repo marketplace catalog
 ├── scripts/
 │   ├── validate-plugins.py             # Cross-harness manifest, contrast, PNG, and schema validator
@@ -23,13 +26,15 @@ tacive/
 └── plugins/tacive/
     ├── plugin.json                     # Portable Agent Plugins v1.0.0 manifest + extensions.com.openai
     ├── mcp.json                        # Portable Agent Plugins v1.0.0 MCP config (OAuth 2.1 DCR)
+    ├── .antigravity-plugin/plugin.json # Google Antigravity Marketplace manifest
+    ├── mcp_config.json                 # Google Antigravity MCP config (RFC 7591 OAuth DCR)
     ├── .claude-plugin/plugin.json      # Claude Plugin Directory + Claude Code manifest
-    ├── .cursor-plugin/plugin.json      # Cursor Marketplace plugin manifest
+    ├── .cursor-plugin/plugin.json      # Grok Build (Cursor) & Grok Bot manifest
     ├── .mcp.json                       # Claude remote MCP declaration
     ├── README.md                       # Listing description & data handling disclosure
     ├── LICENSE                         # Apache-2.0
     ├── assets/logo.png                 # 512×512 square PNG
-    ├── rules/tacive-context.mdc        # Cursor rule
+    ├── rules/tacive-context.md         # Shared rule (Antigravity + Grok Build/Cursor)
     └── skills/
         ├── tacive-sources/             # Governed SQL, HTTP, file storage, and upstream MCP workflow
         ├── tacive-work/                # Issues, project memories, activity reporting, and handoffs
@@ -234,8 +239,43 @@ OpenAI publishes once to the shared ChatGPT + Codex directory.
 
 ---
 
-## 4. Cursor Marketplace (`cursor.com/marketplace/publish`)
+## 4. Google Antigravity Plugin Marketplace
 
-1. Push `tacive/tacive` (public repo) containing `.cursor-plugin/marketplace.json` and `plugins/tacive/` (`.cursor-plugin/plugin.json`, `mcp.json`, `skills/`, `rules/tacive-context.mdc`, `assets/logo.png`, `README.md`, `LICENSE`).
-2. Test locally in Cursor by copying `plugins/tacive/` into `~/.cursor/plugins/local/tacive` and verifying the MCP server, skills, and rule load cleanly.
-3. Visit [cursor.com/marketplace/publish](https://cursor.com/marketplace/publish) while signed into your Cursor account and submit `https://github.com/tacive/tacive`.
+Google Antigravity lists official partner plugins across the **Antigravity App**, **Antigravity CLI (`agy`)**, **Antigravity Mobile**, **IDE extensions**, and **Remote Agents**.
+
+1. **Validate & test locally** with the Antigravity CLI (note: in a multi-tool repo, `agy plugin validate` warns on other harnesses' files like `.mcp.json` or a shadowed root `plugin.json`; Antigravity's Marketplace pipeline ignores those multi-tool warnings and promotes `.antigravity-plugin/plugin.json` automatically):
+   ```bash
+   agy plugin validate ./plugins/tacive
+   agy plugin install ./plugins/tacive
+   agy plugin list --json
+   ```
+2. **OAuth compatibility (Local + Remote Agents):** Because `https://tacive.com` exposes RFC 7591 Dynamic Client Registration (`/oauth/register`) and accepts HTTPS redirect URIs, Antigravity automatically registers clients for both local surfaces (`https://antigravity.google/oauth-callback`) and Remote Agents (`https://antigravity.google.com/oauth/callback`) with no pre-shared client secret.
+3. **Submit for Marketplace listing:** Open the **Publish to the Antigravity Marketplace** section of [Build plugins | Google Antigravity Docs](https://antigravity.google/docs/build-plugins/) and submit `https://github.com/tacive/tacive` (plugin path `plugins/tacive`) through the **Antigravity Marketplace Partner Intake Form**.
+4. **Immediate user installation (Available Now):** Users can already install directly from GitHub via:
+   ```bash
+   agy plugin install https://github.com/tacive/tacive/tree/main/plugins/tacive
+   ```
+
+---
+
+## 5. Grok Build (formerly Cursor) & Grok Bot Marketplace
+
+On November 30, 2026, SpaceXSI renamed the Cursor desktop app to **Grok Build** (`docs.grok.com/build`), while keeping `.cursor-plugin/plugin.json`, `.cursor-plugin/marketplace.json`, and `mcp.json` as the supported plugin format across **Grok Build** and **Grok Bot**.
+
+1. Push `tacive/tacive` (public repo) containing `.cursor-plugin/marketplace.json` and `plugins/tacive/` (`.cursor-plugin/plugin.json`, `mcp.json`, `skills/`, `rules/tacive-context.md`, `assets/logo.png`, `README.md`, `LICENSE`).
+2. Test locally by copying `plugins/tacive/` into `~/.cursor/plugins/local/tacive` and verifying the MCP server, skills, and rule load cleanly.
+3. Submit through the unified Grok submission form at [grok.com/marketplace/submit-a-plugin](https://grok.com/marketplace/submit-a-plugin) — one submission lets you choose **Grok Bot** and **Cursor / Grok Build** (legacy URL: [cursor.com/marketplace/publish](https://cursor.com/marketplace/publish)).
+   - *Terms note:* Open-source plugin files must use a permissive license (tacive uses Apache-2.0, which qualifies), and marketplace publisher terms prohibit charging users directly or indirectly for the plugin itself—review the terms if any features require a paid tier.
+
+---
+
+## 6. Gemini CLI Extension Gallery (`geminicli.com/extensions/`)
+
+Consumer Gemini CLI migrated to Antigravity CLI in June 2026, while Gemini CLI continues for Gemini Code Assist Standard/Enterprise and API-key users.
+
+1. `gemini-extension.json` at the repository root declares `"httpUrl": "https://tacive.com/mcp"`.
+2. Add the **`gemini-cli-extension`** topic to the `tacive/tacive` GitHub repository's **About** section — the Gemini CLI extension gallery crawls and indexes public repos with that topic automatically (no manual submission form required).
+3. Users install with:
+   ```bash
+   gemini extensions install https://github.com/tacive/tacive
+   ```

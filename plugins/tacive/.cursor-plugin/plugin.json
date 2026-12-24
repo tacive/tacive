@@ -1,7 +1,7 @@
 {
   "name": "tacive",
   "version": "1.0.0",
-  "description": "Connect Cursor to PostgreSQL, MySQL, SQL warehouses, HTTPS APIs, and upstream MCP servers through tacive with zero credentials in context.",
+  "description": "Connect Grok Build (Cursor) and Grok Bot to PostgreSQL, MySQL, SQL warehouses, HTTPS APIs, and upstream MCP servers through tacive with zero credentials in context.",
   "author": {
     "name": "tacive",
     "email": "support@tacive.com"

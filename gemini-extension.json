@@ -1,0 +1,10 @@
+{
+  "name": "tacive",
+  "version": "1.0.0",
+  "description": "Governed MCP gateway for PostgreSQL, MySQL, SQL warehouses, HTTPS APIs, file storage, and upstream MCP servers without credentials in context.",
+  "mcpServers": {
+    "tacive": {
+      "httpUrl": "https://tacive.com/mcp"
+    }
+  }
+}

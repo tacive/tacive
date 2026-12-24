@@ -221,6 +221,54 @@ def validate_claude_and_cursor_manifests() -> None:
     check(agm.get("plugins", [{}])[0].get("source", {}).get("path") == "./plugins/tacive", "root .agents/plugins/marketplace.json source mismatch")
 
 
+ANTIGRAVITY_ALLOWED_KEYS = {
+    "$schema",
+    "name",
+    "displayName",
+    "description",
+    "version",
+    "disabled",
+    "logo",
+    "suggestedPrompts",
+    "skills",
+    "author",
+    "homepage",
+    "repository",
+    "license",
+    "keywords",
+    "extensions",
+}
+
+
+def validate_antigravity_and_gemini() -> None:
+    agp = load_json(PLUGIN / ".antigravity-plugin" / "plugin.json")
+    check(agp.get("$schema") == "https://antigravity.google/schemas/v1/plugin.json", ".antigravity-plugin/plugin.json: invalid $schema")
+    unknown = set(agp.keys()) - ANTIGRAVITY_ALLOWED_KEYS
+    check(not unknown, f".antigravity-plugin/plugin.json: disallowed properties {sorted(unknown)}")
+    check(agp.get("name") == "tacive", ".antigravity-plugin/plugin.json: name must be tacive")
+    check(bool(agp.get("displayName")), ".antigravity-plugin/plugin.json: displayName required")
+    check(bool(agp.get("description")), ".antigravity-plugin/plugin.json: description required")
+    check(bool(SEMVER_RE.match(agp.get("version", ""))), ".antigravity-plugin/plugin.json: invalid semver version")
+    logo_rel = agp.get("logo", "")
+    logo_path = PLUGIN / logo_rel
+    check(bool(logo_rel) and logo_path.is_file(), ".antigravity-plugin/plugin.json: logo file missing")
+    if logo_path.is_file():
+        w, h = png_dimensions(logo_path)
+        check(w == h and w >= 128, f"Antigravity logo must be square >=128x128px (got {w}x{h})")
+    prompts = agp.get("suggestedPrompts", [])
+    check(isinstance(prompts, list) and 1 <= len(prompts) <= 3, ".antigravity-plugin/plugin.json: suggestedPrompts must have 1..3 items")
+
+    ag_mcp = load_json(PLUGIN / "mcp_config.json")
+    ag_srv = ag_mcp.get("mcpServers", {}).get("tacive", {})
+    check(ag_srv.get("url") == "https://tacive.com/mcp", "mcp_config.json: tacive url must be https://tacive.com/mcp")
+
+    gem = load_json(ROOT / "gemini-extension.json")
+    check(gem.get("name") == "tacive", "gemini-extension.json: name must be tacive")
+    check(bool(SEMVER_RE.match(gem.get("version", ""))), "gemini-extension.json: invalid semver version")
+    gem_srv = gem.get("mcpServers", {}).get("tacive", {})
+    check(gem_srv.get("httpUrl") == "https://tacive.com/mcp", "gemini-extension.json: tacive httpUrl must be https://tacive.com/mcp")
+
+
 def validate_skills_and_rules() -> None:
     skills_dir = PLUGIN / "skills"
     skill_dirs = sorted(p for p in skills_dir.iterdir() if p.is_dir())
@@ -240,12 +288,13 @@ def validate_skills_and_rules() -> None:
         oai_yaml = sdir / "agents" / "openai.yaml"
         check(oai_yaml.is_file(), f"{oai_yaml.relative_to(ROOT)} missing")
 
-    rule_md = PLUGIN / "rules" / "tacive-context.mdc"
-    check(rule_md.is_file(), "plugins/tacive/rules/tacive-context.mdc missing")
+    rule_md = PLUGIN / "rules" / "tacive-context.md"
+    check(rule_md.is_file(), "plugins/tacive/rules/tacive-context.md missing")
     if rule_md.is_file():
         meta, body = parse_frontmatter(rule_md.read_text(encoding="utf-8"), str(rule_md.relative_to(ROOT)))
-        check(bool(meta.get("description")), "tacive-context.mdc: frontmatter description required")
-        check(len(body) > 0, "tacive-context.mdc: body must not be empty")
+        check(meta.get("trigger") in {"always_on", "model_decision", "glob", "manual"}, "tacive-context.md: valid Antigravity trigger required")
+        check(bool(meta.get("description")), "tacive-context.md: frontmatter description required")
+        check(len(body) > 0, "tacive-context.md: body must not be empty")
 
 
 def main() -> int:
@@ -253,6 +302,7 @@ def main() -> int:
     validate_plugin_files()
     validate_portable_and_openai_manifests()
     validate_claude_and_cursor_manifests()
+    validate_antigravity_and_gemini()
     validate_skills_and_rules()
 
     if errors:
@@ -261,7 +311,7 @@ def main() -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    print("All plugin manifests, marketplaces, skills, assets, and server.json passed validation.")
+    print("All plugin manifests, marketplaces, skills, assets, server.json, and gemini-extension.json passed validation.")
     return 0
 
 

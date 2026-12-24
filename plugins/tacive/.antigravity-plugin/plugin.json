@@ -1,0 +1,31 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "tacive",
+  "displayName": "tacive",
+  "version": "1.0.0",
+  "description": "Give Antigravity governed access to PostgreSQL, MySQL, SQL warehouses, HTTPS APIs, file storage, and MCP servers with zero credentials in context.",
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "List my connected tacive sources and check which ones are read-only",
+    "Inspect the schema of my database source and summarize recent rows",
+    "Load my tacive Work context, ready issues, and latest handoff"
+  ],
+  "author": {
+    "name": "tacive",
+    "email": "support@tacive.com",
+    "url": "https://tacive.com"
+  },
+  "homepage": "https://tacive.com/docs/agents",
+  "repository": "https://github.com/tacive/tacive",
+  "license": "Apache-2.0",
+  "keywords": [
+    "tacive",
+    "mcp",
+    "database",
+    "postgres",
+    "mysql",
+    "api-gateway",
+    "security",
+    "governance"
+  ]
+}

@@ -1,6 +1,6 @@
 ---
+trigger: model_decision
 description: Route database queries, API requests, storage operations, and upstream MCP calls through tacive sources without placing credentials in context.
-alwaysApply: false
 ---
 
 When accessing external databases, SaaS APIs, object/file storage, or remote MCP servers in a workspace connected to tacive:
