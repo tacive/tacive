@@ -1,0 +1,20 @@
+{
+  "name": "tacive",
+  "interface": {
+    "displayName": "tacive"
+  },
+  "plugins": [
+    {
+      "name": "tacive",
+      "source": {
+        "source": "local",
+        "path": "./plugins/tacive"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

@@ -25,5 +25,8 @@ Thumbs.db
 *.swo
 *~
 
+# Packaged plugin archives
+/dist/
+
 # Internal build plan
 docs/BUILD_PLAN.md

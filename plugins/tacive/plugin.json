@@ -1,0 +1,55 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "tacive",
+  "version": "1.0.0",
+  "description": "Connect AI agents to databases, APIs, and upstream MCP servers through tacive with zero credentials in context.",
+  "author": {
+    "name": "tacive",
+    "email": "support@tacive.com",
+    "url": "https://tacive.com"
+  },
+  "homepage": "https://tacive.com/docs/agents",
+  "repository": "https://github.com/tacive/tacive",
+  "license": "Apache-2.0",
+  "keywords": [
+    "tacive",
+    "mcp",
+    "database",
+    "postgres",
+    "mysql",
+    "api-gateway",
+    "security",
+    "governance"
+  ],
+  "extensions": {
+    "com.openai": {
+      "onboardingSkill": "./skills/tacive-setup/SKILL.md",
+      "interface": {
+        "displayName": "tacive",
+        "shortDescription": "Governed DBs, APIs & MCP",
+        "longDescription": "tacive is the production context layer for AI agents. Connect once via OAuth 2.1 to give your assistant governed access to PostgreSQL, MySQL, SQL data warehouses, REST and GraphQL APIs, and upstream MCP servers—without putting database passwords, API keys, or OAuth refresh tokens in model context.\n\nEvery action runs inside an auditable agent session with read-only SQL AST guardrails, per-route and per-tool policies, adaptive rate limiting, and optional issue, memory, and handoff tracking via tacive Work.",
+        "developerName": "tacive",
+        "category": "Developer Tools",
+        "capabilities": [
+          "Query PostgreSQL, MySQL, and SQL warehouses safely with read-only guardrails",
+          "Call REST and GraphQL APIs with managed edge credentials and per-route policies",
+          "Discover and invoke governed tools across upstream MCP servers",
+          "Coordinate multi-session work with issues, project memories, and handoffs"
+        ],
+        "websiteURL": "https://tacive.com",
+        "privacyPolicyURL": "https://tacive.com/privacy",
+        "termsOfServiceURL": "https://tacive.com/terms",
+        "supportURL": "https://tacive.com/contact",
+        "defaultPrompt": [
+          "List my connected sources and check which databases, APIs, and MCP servers I can access.",
+          "Inspect the schema of my database source and summarize the most recent records.",
+          "Load my current project work context, ready issues, and latest session handoff."
+        ],
+        "brandColor": "#0D9488",
+        "brandColorDark": "#00E8C6",
+        "composerIcon": "./assets/logo.png",
+        "logo": "./assets/logo.png"
+      }
+    }
+  }
+}

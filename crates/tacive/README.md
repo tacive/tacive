@@ -111,6 +111,7 @@ cargo install tacive --no-default-features
 - [Connectors & Sidecars](https://github.com/tacive/tacive/blob/main/docs/connectors-and-sidecars.md)
 - [Admin API, Logging & Telemetry](https://github.com/tacive/tacive/blob/main/docs/admin-and-observability.md)
 - [Deployment & Self-Hosting](https://github.com/tacive/tacive/blob/main/docs/deployment.md)
+- MCP Registry: mcp-name: com.tacive/tacive
 
 ## Related crates
 

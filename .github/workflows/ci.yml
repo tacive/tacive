@@ -132,3 +132,14 @@ jobs:
             CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+  plugins:
+    name: Plugin & MCP Registry Manifests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Validate plugin manifests & server.json
+        run: python3 scripts/validate-plugins.py
+      - name: Package OpenAI plugin ZIP
+        run: bash scripts/package-openai-plugin.sh
+

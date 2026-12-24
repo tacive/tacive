@@ -1,0 +1,10 @@
+interface:
+  display_name: "tacive Work"
+  short_description: "Issues, memories & handoffs"
+  brand_color: "#0D9488"
+  default_prompt: "Load my tacive Work context, ready issues, and latest handoff."
+policy:
+  products:
+    - CHAT
+    - CODEX
+  allow_implicit_invocation: true
