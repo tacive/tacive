@@ -23,14 +23,14 @@ tacive/
 ├── scripts/
 │   ├── validate-plugins.py             # Cross-harness manifest, contrast, PNG, and schema validator
 │   └── package-openai-plugin.sh        # Deterministic ZIP packager for OpenAI submission
-├── plugins/claude/                     # Clean Claude Directory + Claude Code bundle (synced with plugins/tacive)
+├── plugins/tacive/                     # Clean Claude Directory + Claude Code bundle (synced with plugins/universal)
 │   ├── .claude-plugin/plugin.json      # Claude Plugin Directory + Claude Code manifest
 │   ├── .claude-plugin/icon.png         # 512×512 PNG (auto-discovered by Claude; sole image in folder)
 │   ├── .mcp.json                       # Claude remote MCP declaration
 │   ├── README.md                       # Listing description & data handling disclosure
 │   ├── LICENSE                         # Apache-2.0
 │   └── skills/                         # Identical copies of tacive-sources, tacive-work, tacive-setup
-└── plugins/tacive/
+└── plugins/universal/                  # OpenAI (ChatGPT/Codex), Google Antigravity, and Grok Build/Bot bundle
     ├── plugin.json                     # Portable Agent Plugins v1.0.0 manifest + extensions.com.openai
     ├── mcp.json                        # Remote MCP config (OpenAI OAuth DCR injected in ZIP by packager)
     ├── .antigravity-plugin/plugin.json # Google Antigravity Marketplace manifest
@@ -135,7 +135,7 @@ Anthropic recommends submitting **both** the remote MCP server (as an **MCP conn
    - **Documentation URL:** `https://tacive.com/docs/agents`
    - **Privacy Policy URL:** `https://tacive.com/privacy`
    - **Support Contact:** `support@tacive.com` (or `https://tacive.com/contact`)
-   - **Icon:** `plugins/tacive/assets/logo.png` (512×512 PNG)
+   - **Icon:** `plugins/tacive/.claude-plugin/icon.png` (512×512 PNG)
    - **Note on MCP App UI (`show_work_board`):** Because `tacive` exposes the interactive Work Board MCP App resource, prepare 3–5 PNG screenshots (≥1000px wide, cropped to the app card) if prompted by the MCP App carousel step.
 5. **Authentication:** Required · OAuth 2.0 (DCR / CIMD supported out of the box; no pre-shared client secret required unless you opt into Anthropic-held credentials).
 6. **Test & Launch + Compliance:** Confirm you tested the connector in Claude, complete the 7 policy acknowledgements, and submit.
@@ -144,12 +144,12 @@ Anthropic recommends submitting **both** the remote MCP server (as an **MCP conn
 
 1. Optional local CLI validation (requires Claude Code v2.1.305+):
    ```bash
-   claude plugin validate ./plugins/claude --profile directory --strict
+   claude plugin validate ./plugins/tacive --profile directory --strict
    ```
 2. Open [claude.ai/directory/manage](https://claude.ai/directory/manage) → **Submit new** → **Plugin bundle**.
 3. **Source:**
    - **Repository:** `tacive/tacive` (must be public before publishing)
-   - **Plugin path:** `plugins/claude`
+   - **Plugin path:** `plugins/tacive`
    - **Branch:** `main`
 4. Click **Validate**, complete **Data handling** and **Compliance**, enable the **GitHub push webhook**, and click **Submit for review**.
 
@@ -238,17 +238,17 @@ OpenAI publishes once to the shared ChatGPT + Codex directory.
 
 Google Antigravity lists official partner plugins across the **Antigravity App**, **Antigravity CLI (`agy`)**, **Antigravity Mobile**, **IDE extensions**, and **Remote Agents**.
 
-1. **Validate & test locally** with the Antigravity CLI (note: in a multi-tool repo, `agy plugin validate` warns on other harnesses' files like `.mcp.json` or a shadowed root `plugin.json`; Antigravity's Marketplace pipeline ignores those multi-tool warnings and promotes `.antigravity-plugin/plugin.json` automatically):
+1. **Validate & test locally** with the Antigravity CLI (note: in a multi-tool repo, `agy plugin validate` warns on other harnesses' files like a shadowed root `plugin.json`; Antigravity's Marketplace pipeline ignores those multi-tool warnings and promotes `.antigravity-plugin/plugin.json` automatically):
    ```bash
-   agy plugin validate ./plugins/tacive
-   agy plugin install ./plugins/tacive
+   agy plugin validate ./plugins/universal
+   agy plugin install ./plugins/universal
    agy plugin list --json
    ```
 2. **OAuth compatibility (Local + Remote Agents):** Because `https://tacive.com` exposes RFC 7591 Dynamic Client Registration (`/oauth/register`) and accepts HTTPS redirect URIs, Antigravity automatically registers clients for both local surfaces (`https://antigravity.google/oauth-callback`) and Remote Agents (`https://antigravity.google.com/oauth/callback`) with no pre-shared client secret.
-3. **Submit for Marketplace listing:** Open the **Publish to the Antigravity Marketplace** section of [Build plugins | Google Antigravity Docs](https://antigravity.google/docs/build-plugins/) and submit `https://github.com/tacive/tacive` (plugin path `plugins/tacive`) through the **Antigravity Marketplace Partner Intake Form**.
+3. **Submit for Marketplace listing:** Open the **Publish to the Antigravity Marketplace** section of [Build plugins | Google Antigravity Docs](https://antigravity.google/docs/build-plugins/) and submit `https://github.com/tacive/tacive` (plugin path `plugins/universal`) through the **Antigravity Marketplace Partner Intake Form**.
 4. **Immediate user installation (Available Now):** Users can already install directly from GitHub via:
    ```bash
-   agy plugin install https://github.com/tacive/tacive/tree/main/plugins/tacive
+   agy plugin install https://github.com/tacive/tacive/tree/main/plugins/universal
    ```
 
 ---
@@ -257,8 +257,8 @@ Google Antigravity lists official partner plugins across the **Antigravity App**
 
 On November 30, 2026, SpaceXSI renamed the Cursor desktop app to **Grok Build** (`docs.grok.com/build`), while keeping `.cursor-plugin/plugin.json`, `.cursor-plugin/marketplace.json`, and `mcp.json` as the supported plugin format across **Grok Build** and **Grok Bot**.
 
-1. Push `tacive/tacive` (public repo) containing `.cursor-plugin/marketplace.json` and `plugins/tacive/` (`.cursor-plugin/plugin.json`, `mcp.json`, `skills/`, `rules/tacive-context.md`, `assets/logo.png`, `README.md`, `LICENSE`).
-2. Test locally by copying `plugins/tacive/` into `~/.cursor/plugins/local/tacive` and verifying the MCP server, skills, and rule load cleanly.
+1. Push `tacive/tacive` (public repo) containing `.cursor-plugin/marketplace.json` and `plugins/universal/` (`.cursor-plugin/plugin.json`, `mcp.json`, `skills/`, `rules/tacive-context.md`, `assets/logo.png`, `README.md`, `LICENSE`).
+2. Test locally by copying `plugins/universal/` into `~/.cursor/plugins/local/tacive` and verifying the MCP server, skills, and rule load cleanly.
 3. Submit through the unified Grok submission form at [grok.com/marketplace/submit-a-plugin](https://grok.com/marketplace/submit-a-plugin) — one submission lets you choose **Grok Bot** and **Cursor / Grok Build** (legacy URL: [cursor.com/marketplace/publish](https://cursor.com/marketplace/publish)).
    - *Terms note:* Open-source plugin files must use a permissive license (tacive uses Apache-2.0, which qualifies), and marketplace publisher terms prohibit charging users directly or indirectly for the plugin itself—review the terms if any features require a paid tier.
 

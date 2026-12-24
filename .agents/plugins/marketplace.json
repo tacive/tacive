@@ -8,7 +8,7 @@
       "name": "tacive",
       "source": {
         "source": "local",
-        "path": "./plugins/tacive"
+        "path": "./plugins/universal"
       },
       "policy": {
         "installation": "AVAILABLE",

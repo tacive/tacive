@@ -12,8 +12,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PLUGIN = ROOT / "plugins" / "tacive"
-CLAUDE_PLUGIN = ROOT / "plugins" / "claude"
+PLUGIN = ROOT / "plugins" / "universal"
+CLAUDE_PLUGIN = ROOT / "plugins" / "tacive"
 
 OPENAI_CATEGORIES = {
     "Productivity",
@@ -198,23 +198,23 @@ def validate_portable_and_openai_manifests() -> None:
 
 
 def validate_claude_and_cursor_manifests() -> None:
-    check(CLAUDE_PLUGIN.is_dir(), "plugins/claude directory missing")
-    check(not (PLUGIN / ".claude-plugin").exists(), "plugins/tacive/.claude-plugin should not exist (use plugins/claude)")
-    check(not (PLUGIN / ".mcp.json").exists(), "plugins/tacive/.mcp.json should not exist (use plugins/claude)")
+    check(CLAUDE_PLUGIN.is_dir(), "plugins/tacive directory missing")
+    check(not (PLUGIN / ".claude-plugin").exists(), "plugins/universal/.claude-plugin should not exist (use plugins/tacive)")
+    check(not (PLUGIN / ".mcp.json").exists(), "plugins/universal/.mcp.json should not exist (use plugins/tacive)")
 
     cp = load_json(CLAUDE_PLUGIN / ".claude-plugin" / "plugin.json")
-    check(cp.get("name") == "tacive", "plugins/claude/.claude-plugin/plugin.json: name must be tacive")
-    check(bool(cp.get("displayName")), "plugins/claude/.claude-plugin/plugin.json: displayName required")
-    check(bool(SEMVER_RE.match(cp.get("version", ""))), "plugins/claude/.claude-plugin/plugin.json: invalid version")
-    check(bool(cp.get("license")), "plugins/claude/.claude-plugin/plugin.json: license required")
-    check(cp.get("privacyPolicyUrl", "").startswith("https://"), "plugins/claude/.claude-plugin/plugin.json: privacyPolicyUrl must be HTTPS")
-    check("icon" not in cp, "plugins/claude/.claude-plugin/plugin.json: omit 'icon' (Claude auto-discovers .claude-plugin/icon.png without warning)")
+    check(cp.get("name") == "tacive", "plugins/tacive/.claude-plugin/plugin.json: name must be tacive")
+    check(bool(cp.get("displayName")), "plugins/tacive/.claude-plugin/plugin.json: displayName required")
+    check(bool(SEMVER_RE.match(cp.get("version", ""))), "plugins/tacive/.claude-plugin/plugin.json: invalid version")
+    check(bool(cp.get("license")), "plugins/tacive/.claude-plugin/plugin.json: license required")
+    check(cp.get("privacyPolicyUrl", "").startswith("https://"), "plugins/tacive/.claude-plugin/plugin.json: privacyPolicyUrl must be HTTPS")
+    check("icon" not in cp, "plugins/tacive/.claude-plugin/plugin.json: omit 'icon' (Claude auto-discovers .claude-plugin/icon.png without warning)")
 
     claude_icon = CLAUDE_PLUGIN / ".claude-plugin" / "icon.png"
-    check(claude_icon.is_file(), "plugins/claude/.claude-plugin/icon.png missing")
+    check(claude_icon.is_file(), "plugins/tacive/.claude-plugin/icon.png missing")
     logo = PLUGIN / "assets" / "logo.png"
     if claude_icon.is_file() and logo.is_file():
-        check(claude_icon.read_bytes() == logo.read_bytes(), "plugins/claude/.claude-plugin/icon.png must match plugins/tacive/assets/logo.png")
+        check(claude_icon.read_bytes() == logo.read_bytes(), "plugins/tacive/.claude-plugin/icon.png must match plugins/universal/assets/logo.png")
 
     # Enforce Claude Directory policy: sole image is .claude-plugin/icon.png, no fonts,
     # no other-harness manifests, and no text file referencing image paths.
@@ -225,27 +225,27 @@ def validate_claude_and_cursor_manifests() -> None:
         if p.is_file():
             rel = p.relative_to(CLAUDE_PLUGIN).as_posix()
             if p.suffix.lower() in media_exts:
-                check(rel == ".claude-plugin/icon.png", f"plugins/claude/{rel}: unexpected extra image/font (Claude Directory allows only .claude-plugin/icon.png)")
+                check(rel == ".claude-plugin/icon.png", f"plugins/tacive/{rel}: unexpected extra image/font (Claude Directory allows only .claude-plugin/icon.png)")
             else:
                 text = p.read_text(encoding="utf-8")
-                check("icon.png" not in text and "logo.png" not in text, f"plugins/claude/{rel}: must not reference image files in text")
-                check(not re.search(r"\bpass\b", text, re.IGNORECASE) or rel == "LICENSE", f"plugins/claude/{rel}: avoid standalone word 'pass'")
+                check("icon.png" not in text and "logo.png" not in text, f"plugins/tacive/{rel}: must not reference image files in text")
+                check(not re.search(r"\bpass\b", text, re.IGNORECASE) or rel == "LICENSE", f"plugins/tacive/{rel}: avoid standalone word 'pass'")
 
-    # Keep shared files byte-for-byte synced between plugins/claude and plugins/tacive
+    # Keep shared files byte-for-byte synced between plugins/tacive (Claude) and plugins/universal
     for shared_rel in ("README.md", "LICENSE"):
         a, b = CLAUDE_PLUGIN / shared_rel, PLUGIN / shared_rel
-        check(a.is_file() and b.is_file() and a.read_bytes() == b.read_bytes(), f"plugins/claude/{shared_rel} must match plugins/tacive/{shared_rel}")
+        check(a.is_file() and b.is_file() and a.read_bytes() == b.read_bytes(), f"plugins/tacive/{shared_rel} must match plugins/universal/{shared_rel}")
     tacive_skills = sorted(p.name for p in (PLUGIN / "skills").iterdir() if p.is_dir())
     claude_skills = sorted(p.name for p in (CLAUDE_PLUGIN / "skills").iterdir() if p.is_dir())
-    check(claude_skills == tacive_skills, f"plugins/claude/skills {claude_skills} must match plugins/tacive/skills {tacive_skills}")
+    check(claude_skills == tacive_skills, f"plugins/tacive/skills {claude_skills} must match plugins/universal/skills {tacive_skills}")
     for sname in tacive_skills:
         a, b = CLAUDE_PLUGIN / "skills" / sname / "SKILL.md", PLUGIN / "skills" / sname / "SKILL.md"
-        check(a.is_file() and b.is_file() and a.read_bytes() == b.read_bytes(), f"plugins/claude/skills/{sname}/SKILL.md must match plugins/tacive/skills/{sname}/SKILL.md")
+        check(a.is_file() and b.is_file() and a.read_bytes() == b.read_bytes(), f"plugins/tacive/skills/{sname}/SKILL.md must match plugins/universal/skills/{sname}/SKILL.md")
 
     cmcp = load_json(CLAUDE_PLUGIN / ".mcp.json")
     csrv = cmcp.get("mcpServers", {}).get("tacive", {})
-    check(csrv.get("type") == "http", "plugins/claude/.mcp.json: type must be http")
-    check(csrv.get("url") == "https://tacive.com/mcp", "plugins/claude/.mcp.json: url must be https://tacive.com/mcp")
+    check(csrv.get("type") == "http", "plugins/tacive/.mcp.json: type must be http")
+    check(csrv.get("url") == "https://tacive.com/mcp", "plugins/tacive/.mcp.json: url must be https://tacive.com/mcp")
 
     curp = load_json(PLUGIN / ".cursor-plugin" / "plugin.json")
     check(curp.get("name") == "tacive", ".cursor-plugin/plugin.json: name must be tacive")
@@ -253,11 +253,11 @@ def validate_claude_and_cursor_manifests() -> None:
 
     # Root marketplace files
     cm = load_json(ROOT / ".claude-plugin" / "marketplace.json")
-    check(cm.get("plugins", [{}])[0].get("source") == "./plugins/claude", "root .claude-plugin/marketplace.json source mismatch")
+    check(cm.get("plugins", [{}])[0].get("source") == "./plugins/tacive", "root .claude-plugin/marketplace.json source mismatch")
     curm = load_json(ROOT / ".cursor-plugin" / "marketplace.json")
-    check(curm.get("plugins", [{}])[0].get("source") == "plugins/tacive", "root .cursor-plugin/marketplace.json source mismatch")
+    check(curm.get("plugins", [{}])[0].get("source") == "plugins/universal", "root .cursor-plugin/marketplace.json source mismatch")
     agm = load_json(ROOT / ".agents" / "plugins" / "marketplace.json")
-    check(agm.get("plugins", [{}])[0].get("source", {}).get("path") == "./plugins/tacive", "root .agents/plugins/marketplace.json source mismatch")
+    check(agm.get("plugins", [{}])[0].get("source", {}).get("path") == "./plugins/universal", "root .agents/plugins/marketplace.json source mismatch")
 
 
 ANTIGRAVITY_ALLOWED_KEYS = {

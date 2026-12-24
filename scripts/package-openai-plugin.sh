@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PLUGIN_DIR="$ROOT_DIR/plugins/tacive"
+PLUGIN_DIR="$ROOT_DIR/plugins/universal"
 OUT_DIR="$ROOT_DIR/dist"
 VERSION="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$PLUGIN_DIR/plugin.json")"
 OUT_ZIP="$OUT_DIR/tacive-openai-plugin-v${VERSION}.zip"
