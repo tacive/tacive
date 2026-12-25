@@ -18,7 +18,12 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use openssl::x509::X509;
 #[cfg(feature = "postgres")]
 use openssl::x509::store::X509StoreBuilderRef;
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "sidecar",
+    feature = "datasets"
+))]
 use serde::Deserialize;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 use serde::Serialize;
@@ -74,7 +79,12 @@ impl std::fmt::Debug for DbSecret {
     }
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "sidecar",
+    feature = "datasets"
+))]
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RowFormat {
@@ -450,10 +460,10 @@ pub(crate) fn validate_pem_certs(pem: &str, field_name: &str) -> Result<(), Stri
     Ok(())
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "datasets"))]
 struct JsonByteCounter(usize);
 
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "datasets"))]
 impl std::io::Write for JsonByteCounter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.0 = self.0.saturating_add(buf.len());
@@ -466,7 +476,7 @@ impl std::io::Write for JsonByteCounter {
 }
 
 /// Exact compact-JSON byte length without allocating an intermediate `Vec<u8>`.
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "datasets"))]
 pub(crate) fn json_encoded_len(value: &serde_json::Value) -> usize {
     let mut counter = JsonByteCounter(0);
     if serde_json::to_writer(&mut counter, value).is_ok() {

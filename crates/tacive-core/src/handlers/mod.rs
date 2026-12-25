@@ -4,7 +4,8 @@
     feature = "postgres",
     feature = "mysql",
     feature = "mcp",
-    feature = "sidecar"
+    feature = "sidecar",
+    feature = "datasets"
 ))]
 pub mod db;
 #[cfg(feature = "files")]

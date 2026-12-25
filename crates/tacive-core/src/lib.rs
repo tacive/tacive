@@ -7,6 +7,8 @@ pub mod cache;
 pub mod capacity;
 pub mod config;
 pub mod connectors;
+#[cfg(feature = "datasets")]
+pub mod datasets;
 pub mod envelope;
 pub mod governor;
 pub mod handlers;
