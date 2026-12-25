@@ -59,7 +59,7 @@ jobs:
       - name: Dry-run cargo publish
         run: cargo publish --workspace --dry-run --locked
 
-  build-binaries:
+  build-linux:
     name: Build (${{ matrix.target }})
     needs: verify
     runs-on: ${{ matrix.os }}
@@ -69,12 +69,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
-            target: aarch64-apple-darwin
-            musl: false
-          - os: macos-15
-            target: x86_64-apple-darwin
-            musl: false
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             musl: true
@@ -94,7 +88,6 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
         run: |
           if [ "${{ matrix.musl }}" = "true" ]; then
             sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential perl musl-tools
@@ -112,8 +105,6 @@ jobs:
             echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc" >> "${GITHUB_ENV}"
           fi
       - name: Build release binary
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
           cargo build --release --locked \
             -p tacive --bin tacive \
@@ -127,20 +118,49 @@ jobs:
           mkdir -p dist
           ARCHIVE="tacive-${TAG}-${TARGET}.tar.gz"
           tar -C "target/${TARGET}/release" -czf "dist/${ARCHIVE}" tacive
-          if command -v sha256sum >/dev/null 2>&1; then
-            (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
-          else
-            (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
-          fi
+          (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
       - uses: actions/upload-artifact@v6
         with:
-          name: dist-${{ matrix.target }}
+          name: dist-linux-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
 
-  upload-release-assets:
-    name: Upload Release Assets
-    needs: [verify, build-binaries]
+  build-macos:
+    name: Build (macOS arm64 + x86_64)
+    needs: verify
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build and package macOS release binaries
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          mkdir -p dist
+          for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked \
+              -p tacive --bin tacive \
+              --features vendored-tls \
+              --target "${TARGET}"
+            ARCHIVE="tacive-${TAG}-${TARGET}.tar.gz"
+            tar -C "target/${TARGET}/release" -czf "dist/${ARCHIVE}" tacive
+            (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          done
+      - uses: actions/upload-artifact@v6
+        with:
+          name: dist-macos
+          path: dist/*
+          if-no-files-found: error
+
+  upload-linux-release-assets:
+    name: Upload Linux Release Assets
+    needs: [verify, build-linux]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -150,25 +170,70 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v7
         with:
-          pattern: dist-*
+          pattern: dist-linux-*
           merge-multiple: true
           path: dist
-      - name: Generate SHA256SUMS.txt
-        run: |
-          cd dist
-          sha256sum tacive-*.tar.gz | LC_ALL=C sort -k 2 > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-      - name: Attest build provenance
+      - name: Attest Linux build provenance
         if: ${{ !github.event.repository.private }}
         uses: actions/attest@v4
         with:
           subject-path: 'dist/tacive-*.tar.gz'
-      - name: Create or publish GitHub Release
+      - name: Publish Linux assets to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.verify.outputs.tag }}
         run: |
+          mkdir -p release-sums
+          (cd dist && sha256sum tacive-*.tar.gz > ../release-sums/new.txt)
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release download "${TAG}" --pattern 'SHA256SUMS.txt' --dir release-sums 2>/dev/null || true
+          fi
+          cat release-sums/SHA256SUMS.txt release-sums/new.txt 2>/dev/null \
+            | awk 'NF >= 2 { sums[$2] = $0 } END { for (k in sums) print sums[k] }' \
+            | LC_ALL=C sort -k 2 > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/*.tar.gz dist/SHA256SUMS.txt --clobber
+            gh release edit "${TAG}" --draft=false
+          else
+            gh release create "${TAG}" --title "${TAG}" --generate-notes dist/*.tar.gz dist/SHA256SUMS.txt
+          fi
+
+  upload-macos-release-assets:
+    name: Upload macOS Release Assets
+    needs: [verify, build-macos, upload-linux-release-assets]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
+        with:
+          name: dist-macos
+          path: dist
+      - name: Attest macOS build provenance
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest@v4
+        with:
+          subject-path: 'dist/tacive-*.tar.gz'
+      - name: Attach macOS assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          mkdir -p release-sums
+          (cd dist && sha256sum tacive-*.tar.gz > ../release-sums/new.txt)
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release download "${TAG}" --pattern 'SHA256SUMS.txt' --dir release-sums 2>/dev/null || true
+          fi
+          cat release-sums/SHA256SUMS.txt release-sums/new.txt 2>/dev/null \
+            | awk 'NF >= 2 { sums[$2] = $0 } END { for (k in sums) print sums[k] }' \
+            | LC_ALL=C sort -k 2 > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" dist/*.tar.gz dist/SHA256SUMS.txt --clobber
             gh release edit "${TAG}" --draft=false
