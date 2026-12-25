@@ -7,6 +7,8 @@ pub mod cache;
 pub mod capacity;
 pub mod config;
 pub mod connectors;
+#[cfg(feature = "datasets")]
+pub mod datasets;
 pub mod envelope;
 pub mod governor;
 pub mod handlers;
@@ -33,7 +35,7 @@ pub use config::{
 pub use connectors::ConnectorRegistry;
 #[cfg(feature = "files")]
 pub use connectors::files::{S3FilesConnector, SftpFilesConnector};
-pub use envelope::ResolverMode;
+pub use envelope::{ResolverMode, dispatch_source_request};
 pub use governor::GovernorHandle;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 pub use handlers::DbSslMode;

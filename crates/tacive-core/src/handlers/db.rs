@@ -1,35 +1,75 @@
 //! Shared database handler primitives, TLS mode, request/result envelopes, and cancel guards.
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "sidecar",
+    feature = "datasets"
+))]
 use std::collections::HashMap;
 #[cfg(feature = "postgres")]
 use std::collections::HashSet;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 use std::error::Error as StdError;
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "sidecar",
+    feature = "datasets"
+))]
 use std::sync::{Arc, Mutex};
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "sidecar",
+    feature = "datasets"
+))]
 use axum::body::{Body, to_bytes};
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "sidecar",
+    feature = "datasets"
+))]
 use http::StatusCode;
 use http::{HeaderMap, HeaderName, HeaderValue};
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 use openssl::x509::X509;
 #[cfg(feature = "postgres")]
 use openssl::x509::store::X509StoreBuilderRef;
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "sidecar",
+    feature = "datasets"
+))]
 use serde::Deserialize;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 use serde::Serialize;
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "datasets"))]
 use tacive_sdk::RequestCtx;
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "sidecar",
+    feature = "datasets"
+))]
 use tacive_sdk::{CallerIdentity, HandlerError};
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "sidecar",
+    feature = "datasets"
+))]
 pub const MAX_DB_BODY_BYTES: usize = 1024 * 1024;
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "sidecar",
+    feature = "datasets"
+))]
 pub const MAX_BATCH_QUERIES: usize = 16;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
 pub const MAX_ACTIVE_CANCELS: usize = 4_096;
@@ -74,7 +114,12 @@ impl std::fmt::Debug for DbSecret {
     }
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "sidecar",
+    feature = "datasets"
+))]
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RowFormat {
@@ -83,7 +128,12 @@ pub enum RowFormat {
     Arrays,
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "sidecar",
+    feature = "datasets"
+))]
 #[derive(Debug, Deserialize)]
 pub struct QueryRequestBody {
     pub sql: Option<String>,
@@ -97,7 +147,12 @@ pub struct QueryRequestBody {
     pub query_id: Option<String>,
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "sidecar",
+    feature = "datasets"
+))]
 #[derive(Debug, Deserialize)]
 pub struct QueryItemBody {
     pub sql: String,
@@ -105,7 +160,12 @@ pub struct QueryItemBody {
     pub params: Vec<serde_json::Value>,
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "sidecar",
+    feature = "datasets"
+))]
 impl QueryRequestBody {
     pub fn to_items(&self) -> Result<(Vec<QueryItemBody>, bool), HandlerError> {
         if !self.queries.is_empty() {
@@ -150,13 +210,23 @@ impl QueryRequestBody {
     }
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "sidecar",
+    feature = "datasets"
+))]
 #[derive(Debug, Deserialize)]
 pub(crate) struct CancelBody {
     pub query_id: String,
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "sidecar",
+    feature = "datasets"
+))]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LocalCancelPayload {
@@ -234,7 +304,12 @@ pub(crate) fn register_cancel<T>(
     })
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "sidecar",
+    feature = "datasets"
+))]
 pub fn caller_owner_key(caller: &CallerIdentity) -> String {
     if let Some(sub) = &caller.subject {
         return format!("sub:{sub}");
@@ -248,7 +323,12 @@ pub fn caller_owner_key(caller: &CallerIdentity) -> String {
     "anonymous".to_owned()
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "sidecar",
+    feature = "datasets"
+))]
 pub fn validate_query_id(raw: &str) -> Result<&str, HandlerError> {
     let qid = raw.trim();
     if qid.is_empty() || qid.len() > 128 || !qid.bytes().all(|b| b.is_ascii_graphic()) {
@@ -261,12 +341,22 @@ pub fn validate_query_id(raw: &str) -> Result<&str, HandlerError> {
     Ok(qid)
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "sidecar",
+    feature = "datasets"
+))]
 pub fn scoped_cancel_key(owner: &str, qid: &str) -> String {
     format!("{owner}\0{qid}")
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "sidecar",
+    feature = "datasets"
+))]
 pub async fn parse_cancel_request(
     caller: &CallerIdentity,
     req: http::Request<Body>,
@@ -298,7 +388,12 @@ pub async fn parse_cancel_request(
     Ok((caller_owner, qid))
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sidecar"))]
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "sidecar",
+    feature = "datasets"
+))]
 pub fn parse_local_cancel_payload(
     payload: serde_json::Value,
 ) -> Result<(String, String), HandlerError> {
@@ -321,7 +416,7 @@ pub fn parse_local_cancel_payload(
     Ok((owner.to_owned(), qid))
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "datasets"))]
 pub fn structure_table_allowed(ctx: &RequestCtx, dialect: &str, schema: &str, table: &str) -> bool {
     let qualified = format!(
         "{}.{}",
@@ -450,10 +545,10 @@ pub(crate) fn validate_pem_certs(pem: &str, field_name: &str) -> Result<(), Stri
     Ok(())
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "datasets"))]
 struct JsonByteCounter(usize);
 
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "datasets"))]
 impl std::io::Write for JsonByteCounter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.0 = self.0.saturating_add(buf.len());
@@ -466,7 +561,7 @@ impl std::io::Write for JsonByteCounter {
 }
 
 /// Exact compact-JSON byte length without allocating an intermediate `Vec<u8>`.
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "datasets"))]
 pub(crate) fn json_encoded_len(value: &serde_json::Value) -> usize {
     let mut counter = JsonByteCounter(0);
     if serde_json::to_writer(&mut counter, value).is_ok() {

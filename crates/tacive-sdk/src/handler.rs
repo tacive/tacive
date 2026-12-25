@@ -366,6 +366,14 @@ pub trait Handler: Send + Sync + 'static {
         self.manifest().capabilities
     }
 
+    /// Classifies the metering `request_kind` for a specific HTTP method and path.
+    ///
+    /// Multi-capability handlers override this to distinguish analytical SQL (`"dataset_sql"`)
+    /// from lightweight schema or raw file operations (`"schema"` / `"files"`).
+    fn request_kind_for_request(&self, _method: &http::Method, _path: &str) -> &'static str {
+        self.manifest().request_kind
+    }
+
     async fn handle(
         &self,
         ctx: RequestCtx,
