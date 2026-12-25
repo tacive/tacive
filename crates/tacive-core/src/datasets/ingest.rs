@@ -570,6 +570,16 @@ pub fn load_union_parquet_files(
     Ok((merged, out_batches))
 }
 
+/// Encodes aligned Arrow [`RecordBatch`]es into Zstd-compressed Parquet bytes.
+pub fn write_batches_to_zstd_parquet_bytes(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+    max_rows: usize,
+) -> Result<Bytes, DatasetIngestError> {
+    let (bytes, _, _) = encode_zstd_parquet(schema, batches, max_rows, 0)?;
+    Ok(bytes)
+}
+
 /// Converts an Arrow schema into uniform [`DatasetColumnMeta`] entries.
 pub fn schema_to_column_meta(schema: &Schema) -> Vec<DatasetColumnMeta> {
     schema

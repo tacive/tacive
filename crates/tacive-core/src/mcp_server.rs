@@ -1026,13 +1026,16 @@ async fn tool_source_query(
     let Some(sql) = required_str(args, "sql") else {
         return arg_error("`sql` is required");
     };
-    if let Some(source) = state.sources.get(&source_id)
-        && !matches!(source.handler.manifest().request_kind, "query" | "sql")
-    {
-        return arg_error(format!(
-            "source `{source_id}` is `{}` (expected a SQL database source)",
-            source.handler.manifest().kind
-        ));
+    if let Some(source) = state.sources.get(&source_id) {
+        let caps = source.handler.capabilities_for_config(&source.config);
+        let has_sql = caps.contains(&SourceCapability::SqlQuery)
+            || matches!(source.handler.manifest().request_kind, "query" | "sql");
+        if !has_sql {
+            return arg_error(format!(
+                "source `{source_id}` is `{}` (expected a SQL-capable source)",
+                source.handler.manifest().kind
+            ));
+        }
     }
 
     let mut payload = serde_json::Map::new();
@@ -1102,9 +1105,12 @@ async fn tool_source_count_rows(
         );
     };
     let manifest = source.handler.manifest();
-    if !matches!(manifest.request_kind, "query" | "sql") {
+    let caps = source.handler.capabilities_for_config(&source.config);
+    let has_sql = caps.contains(&SourceCapability::SqlQuery)
+        || matches!(manifest.request_kind, "query" | "sql");
+    if !has_sql {
         return arg_error(format!(
-            "source `{source_id}` is `{}` (expected a SQL database source)",
+            "source `{source_id}` is `{}` (expected a SQL-capable source)",
             manifest.kind
         ));
     }
@@ -1294,13 +1300,16 @@ async fn tool_source_schema(
     let Some(source_id) = required_source_id(args) else {
         return arg_error("`source_id` is required");
     };
-    if let Some(source) = state.sources.get(&source_id)
-        && !matches!(source.handler.manifest().request_kind, "query" | "sql")
-    {
-        return arg_error(format!(
-            "source `{source_id}` is `{}` (expected a SQL database source)",
-            source.handler.manifest().kind
-        ));
+    if let Some(source) = state.sources.get(&source_id) {
+        let caps = source.handler.capabilities_for_config(&source.config);
+        let has_sql = caps.contains(&SourceCapability::SqlQuery)
+            || matches!(source.handler.manifest().request_kind, "query" | "sql");
+        if !has_sql {
+            return arg_error(format!(
+                "source `{source_id}` is `{}` (expected a SQL-capable source)",
+                source.handler.manifest().kind
+            ));
+        }
     }
     let path = {
         let mut ser = url::form_urlencoded::Serializer::new(String::new());
@@ -1645,7 +1654,9 @@ async fn invoke_source_request(
     };
 
     let started = Instant::now();
-    let request_kind = source.handler.manifest().request_kind;
+    let request_kind = source
+        .handler
+        .request_kind_for_request(&method, upstream_path);
     let method_str = method.as_str().to_owned();
 
     if let Err(err) = source.auth.ip_policy.check(peer_ip) {

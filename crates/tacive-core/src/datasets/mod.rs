@@ -23,6 +23,7 @@ pub use ingest::{
     IngestSummary, IngestedParquet, align_batch_to_schema, arrow_cell_to_json, arrow_type_label,
     ingest_bytes_to_parquet, load_union_parquet_files, merge_arrow_schemas, schema_to_column_meta,
     validate_parquet_uncompressed_safety, validate_xlsx_zip_safety,
+    write_batches_to_zstd_parquet_bytes,
 };
 pub use memory::{
     BoundedSpillMemoryPool, DEFAULT_NODE_MEMORY_CEILING_BYTES, DEFAULT_PER_QUERY_MEMORY_BYTES,

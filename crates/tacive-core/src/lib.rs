@@ -35,7 +35,7 @@ pub use config::{
 pub use connectors::ConnectorRegistry;
 #[cfg(feature = "files")]
 pub use connectors::files::{S3FilesConnector, SftpFilesConnector};
-pub use envelope::ResolverMode;
+pub use envelope::{ResolverMode, dispatch_source_request};
 pub use governor::GovernorHandle;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 pub use handlers::DbSslMode;

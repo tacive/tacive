@@ -94,7 +94,9 @@ pub async fn handle_envelope(State(state): State<Arc<AppState>>, req: Request<Bo
         .map(|ci| ci.0.ip());
 
     let method_str = req.method().as_str().to_owned();
-    let request_kind = source.handler.manifest().request_kind;
+    let request_kind = source
+        .handler
+        .request_kind_for_request(req.method(), &upstream_path);
     let now_sec = now_ms() / 1000;
 
     let auth_outcome = match authorize_request(
@@ -179,6 +181,41 @@ pub async fn handle_envelope(State(state): State<Arc<AppState>>, req: Request<Bo
     .await
 }
 
+/// Dispatches an already-authenticated caller request directly through Layer 1's
+/// non-bypassable envelope (credential hygiene, handler execution, policy checks,
+/// governor admission, and per-operation access logging).
+pub async fn dispatch_source_request(
+    state: &AppState,
+    source_id: &str,
+    caller: CallerIdentity,
+    upstream_path: String,
+    req: Request<Body>,
+    extra_log_attrs: Option<serde_json::Map<String, serde_json::Value>>,
+) -> Response {
+    let started = Instant::now();
+    let Some(source) = state.sources.get(source_id) else {
+        return HandlerError::new(
+            StatusCode::NOT_FOUND,
+            "unknown_source",
+            format!("no source named `{source_id}`"),
+        )
+        .into_response();
+    };
+    dispatch_to_source(
+        state,
+        source_id.to_owned(),
+        source,
+        caller,
+        upstream_path,
+        req,
+        started,
+        true,
+        &[],
+        extra_log_attrs,
+    )
+    .await
+}
+
 /// Dispatch an already-authorized request through Layer 1's non-bypassable envelope
 /// (credential stripping, handler execution, and access-log emission).
 #[allow(clippy::too_many_arguments)]
@@ -195,7 +232,9 @@ pub(crate) async fn dispatch_to_source(
     extra_log_attrs: Option<serde_json::Map<String, serde_json::Value>>,
 ) -> Response {
     let method_str = req.method().as_str().to_owned();
-    let request_kind = source.handler.manifest().request_kind;
+    let request_kind = source
+        .handler
+        .request_kind_for_request(req.method(), &upstream_path);
     let logged_path = redact_log_path(&upstream_path);
 
     // Enforce credential hygiene in Layer 1 so neither built-in nor community
