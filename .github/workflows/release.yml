@@ -264,7 +264,7 @@ jobs:
 
   publish-crates:
     name: Publish to crates.io
-    needs: [verify, build-binaries, merge-tunnel-image]
+    needs: [verify]
     if: ${{ !contains(needs.verify.outputs.tag, '-') }}
     runs-on: ubuntu-24.04
     permissions:
