@@ -26,7 +26,7 @@ pub use governor::{
 };
 pub use handler::{
     CallerIdentity, ControlCtx, Handler, HandlerError, HandlerManifest, QueryCancelForwarder,
-    RequestCtx, RuntimeHandle,
+    RequestCtx, RuntimeHandle, SourceCapability,
 };
 pub use logs::{AccessLogEntry, AccessLogSink, LogBatchExporter, LogBatcherConfig};
 pub use policy::{

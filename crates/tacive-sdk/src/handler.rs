@@ -7,12 +7,83 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
 use http::{HeaderValue, StatusCode};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use crate::cache::CachedResponse;
 use crate::governor::{AdmitOptions, SlotGuard};
 use crate::policy::{PolicyDecision, PolicyInput};
+
+/// Composable capability advertised by a protocol handler or configured source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceCapability {
+    Http,
+    SqlQuery,
+    SqlWrite,
+    FilesRead,
+    FilesWrite,
+    DatasetUpload,
+    CsvExport,
+    Mcp,
+    MaterializedViews,
+}
+
+impl SourceCapability {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::SqlQuery => "sql_query",
+            Self::SqlWrite => "sql_write",
+            Self::FilesRead => "files_read",
+            Self::FilesWrite => "files_write",
+            Self::DatasetUpload => "dataset_upload",
+            Self::CsvExport => "csv_export",
+            Self::Mcp => "mcp",
+            Self::MaterializedViews => "materialized_views",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "http" => Some(Self::Http),
+            "sql_query" => Some(Self::SqlQuery),
+            "sql_write" => Some(Self::SqlWrite),
+            "files_read" => Some(Self::FilesRead),
+            "files_write" => Some(Self::FilesWrite),
+            "dataset_upload" => Some(Self::DatasetUpload),
+            "csv_export" => Some(Self::CsvExport),
+            "mcp" => Some(Self::Mcp),
+            "materialized_views" => Some(Self::MaterializedViews),
+            _ => None,
+        }
+    }
+
+    /// Returns the Mini-IAM policy protocol namespace governed by this capability, if any.
+    pub const fn policy_protocol(self) -> Option<&'static str> {
+        match self {
+            Self::Http => Some("http"),
+            Self::SqlQuery | Self::SqlWrite => Some("sql"),
+            Self::FilesRead | Self::FilesWrite => Some("file"),
+            Self::Mcp => Some("mcp"),
+            Self::DatasetUpload | Self::CsvExport | Self::MaterializedViews => None,
+        }
+    }
+}
+
+impl std::fmt::Display for SourceCapability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SourceCapability {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| format!("unknown source capability `{s}`"))
+    }
+}
 
 /// Verified caller identity attached by the platform AuthZ envelope.
 #[derive(Debug, Clone, Default)]
@@ -89,6 +160,8 @@ pub struct HandlerManifest {
     pub kind: &'static str,
     pub request_kind: &'static str,
     pub enforces_method_scopes: bool,
+    #[serde(default)]
+    pub capabilities: Vec<SourceCapability>,
     pub config_schema: serde_json::Value,
 }
 
@@ -288,6 +361,11 @@ pub struct ControlCtx {
 pub trait Handler: Send + Sync + 'static {
     fn manifest(&self) -> HandlerManifest;
 
+    /// Returns the dynamic capabilities enabled for a specific source configuration.
+    fn capabilities_for_config(&self, _config: &serde_json::Value) -> Vec<SourceCapability> {
+        self.manifest().capabilities
+    }
+
     async fn handle(
         &self,
         ctx: RequestCtx,
@@ -303,5 +381,41 @@ pub trait Handler: Send + Sync + 'static {
         Err(HandlerError::unsupported(
             "handler exposes no control action",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SourceCapability;
+
+    #[test]
+    fn source_capability_round_trips_and_maps_policy_protocols() {
+        let cases = [
+            (SourceCapability::Http, "http", Some("http")),
+            (SourceCapability::SqlQuery, "sql_query", Some("sql")),
+            (SourceCapability::SqlWrite, "sql_write", Some("sql")),
+            (SourceCapability::FilesRead, "files_read", Some("file")),
+            (SourceCapability::FilesWrite, "files_write", Some("file")),
+            (SourceCapability::DatasetUpload, "dataset_upload", None),
+            (SourceCapability::CsvExport, "csv_export", None),
+            (SourceCapability::Mcp, "mcp", Some("mcp")),
+            (
+                SourceCapability::MaterializedViews,
+                "materialized_views",
+                None,
+            ),
+        ];
+
+        for (cap, slug, proto) in cases {
+            assert_eq!(cap.as_str(), slug);
+            assert_eq!(SourceCapability::parse(slug), Some(cap));
+            assert_eq!(cap.to_string(), slug);
+            assert_eq!(cap.policy_protocol(), proto);
+            let encoded = serde_json::to_string(&cap).unwrap();
+            assert_eq!(encoded, format!("\"{slug}\""));
+            let decoded: SourceCapability = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, cap);
+        }
+        assert_eq!(SourceCapability::parse("unknown"), None);
     }
 }

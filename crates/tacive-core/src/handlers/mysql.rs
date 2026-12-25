@@ -17,6 +17,7 @@ use mysql_async::{OptsBuilder, Params, PoolConstraints, PoolOpts, Row, SslOpts, 
 use serde::{Deserialize, Serialize};
 use tacive_sdk::{
     ControlCtx, Handler, HandlerError, HandlerManifest, PolicyInput, ReleaseOutcome, RequestCtx,
+    SourceCapability,
 };
 use tokio::sync::OnceCell;
 use uuid::Uuid;
@@ -798,6 +799,7 @@ impl Handler for MysqlHandler {
             kind: "mysql",
             request_kind: "query",
             enforces_method_scopes: false,
+            capabilities: vec![SourceCapability::SqlQuery, SourceCapability::CsvExport],
             config_schema: serde_json::json!({
                 "type": "object",
                 "required": ["host", "database"],
@@ -812,6 +814,14 @@ impl Handler for MysqlHandler {
                 }
             }),
         }
+    }
+
+    fn capabilities_for_config(&self, config: &serde_json::Value) -> Vec<SourceCapability> {
+        let mut caps = vec![SourceCapability::SqlQuery, SourceCapability::CsvExport];
+        if config.get("read_only").and_then(|v| v.as_bool()) == Some(false) {
+            caps.push(SourceCapability::SqlWrite);
+        }
+        caps
     }
 
     async fn handle(

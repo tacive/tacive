@@ -42,8 +42,8 @@ use tacive_sdk::{
     AccessLogEntry, AdmitOptions, AuthProviderManifest, AuthVerifier, ConnectionPatch, Connector,
     ConnectorManifest, FormField, Handler, HandlerError, HandlerManifest, HttpHooks,
     LogBatchExporter, LogBatcherConfig, OAuthConnectSpec, OriginRoute, OutboundHttp, RateHint,
-    ReleaseOutcome, RequestCtx, ResolvedSource, ResponseFeedback, RpmMode, SourceLimitConfig,
-    TokenExchangeMetadata, ValidationError, VerifiedAuthClaims,
+    ReleaseOutcome, RequestCtx, ResolvedSource, ResponseFeedback, RpmMode, SourceCapability,
+    SourceLimitConfig, TokenExchangeMetadata, ValidationError, VerifiedAuthClaims,
 };
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -804,6 +804,7 @@ async fn custom_community_handler_wraps_axum_router_behind_envelope() {
                 kind: "custom-echo",
                 request_kind: "query",
                 enforces_method_scopes: false,
+                capabilities: vec![SourceCapability::SqlQuery],
                 config_schema: serde_json::json!({}),
             }
         }

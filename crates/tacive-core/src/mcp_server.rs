@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tacive_sdk::{
     AccessLogEntry, CallerIdentity, ControlCtx, OAuthConnectSpec, PolicyDecision, PolicyInput,
+    SourceCapability,
 };
 
 use crate::auth::{
@@ -809,10 +810,12 @@ async fn tool_list_sources(state: &AppState, caller: &McpCaller) -> Value {
             continue;
         };
         let manifest = entry.handler.manifest();
+        let capabilities = entry.handler.capabilities_for_config(&entry.config);
         items.push(json!({
             "id": id,
             "handler": manifest.kind,
             "requestKind": manifest.request_kind,
+            "capabilities": capabilities,
             "connector": entry.connector_slug,
             "hasPolicy": entry.policy.is_some(),
             "hasOAuthConnect": entry.oauth_connect.is_some(),
@@ -2265,22 +2268,43 @@ fn visible_capabilities(state: &AppState, caller: &McpCaller) -> VisibleCapabili
         if entry.oauth_connect.is_some() {
             caps.has_oauth = true;
         }
-        match entry.handler.manifest().request_kind {
-            "proxy" | "http" | "sidecar" => caps.has_http = true,
-            "query" | "sql" => caps.has_db = true,
-            "mcp" => caps.has_mcp = true,
-            "files" => {
-                caps.has_files = true;
-                let source_read_only = entry
-                    .config
-                    .get("read_only")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                if !caller.identity.read_only && !source_read_only {
-                    caps.has_files_write = true;
+        let source_caps = entry.handler.capabilities_for_config(&entry.config);
+        if source_caps.is_empty() {
+            match entry.handler.manifest().request_kind {
+                "proxy" | "http" | "sidecar" => caps.has_http = true,
+                "query" | "sql" => caps.has_db = true,
+                "mcp" => caps.has_mcp = true,
+                "files" => {
+                    caps.has_files = true;
+                    let source_read_only = entry
+                        .config
+                        .get("read_only")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    if !caller.identity.read_only && !source_read_only {
+                        caps.has_files_write = true;
+                    }
+                }
+                _ => caps.has_http = true,
+            }
+        } else {
+            for cap in source_caps {
+                match cap {
+                    SourceCapability::Http => caps.has_http = true,
+                    SourceCapability::SqlQuery | SourceCapability::SqlWrite => caps.has_db = true,
+                    SourceCapability::Mcp => caps.has_mcp = true,
+                    SourceCapability::FilesRead => caps.has_files = true,
+                    SourceCapability::FilesWrite => {
+                        caps.has_files = true;
+                        if !caller.identity.read_only {
+                            caps.has_files_write = true;
+                        }
+                    }
+                    SourceCapability::DatasetUpload
+                    | SourceCapability::CsvExport
+                    | SourceCapability::MaterializedViews => {}
                 }
             }
-            _ => caps.has_http = true,
         }
     }
     caps

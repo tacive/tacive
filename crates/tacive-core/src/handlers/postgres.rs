@@ -20,6 +20,7 @@ use postgres_openssl::MakeTlsConnector;
 use serde::{Deserialize, Serialize};
 use tacive_sdk::{
     ControlCtx, Handler, HandlerError, HandlerManifest, PolicyInput, ReleaseOutcome, RequestCtx,
+    SourceCapability,
 };
 use tokio::sync::OnceCell;
 use tokio_postgres::Socket;
@@ -977,6 +978,7 @@ impl Handler for PostgresHandler {
             kind: "postgres",
             request_kind: "query",
             enforces_method_scopes: false,
+            capabilities: vec![SourceCapability::SqlQuery, SourceCapability::CsvExport],
             config_schema: serde_json::json!({
                 "type": "object",
                 "required": ["host", "database"],
@@ -992,6 +994,14 @@ impl Handler for PostgresHandler {
                 }
             }),
         }
+    }
+
+    fn capabilities_for_config(&self, config: &serde_json::Value) -> Vec<SourceCapability> {
+        let mut caps = vec![SourceCapability::SqlQuery, SourceCapability::CsvExport];
+        if config.get("read_only").and_then(|v| v.as_bool()) == Some(false) {
+            caps.push(SourceCapability::SqlWrite);
+        }
+        caps
     }
 
     async fn handle(
