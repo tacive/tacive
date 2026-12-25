@@ -684,3 +684,101 @@ async fn cancel_by_query_id_and_drop_abort_release_resources() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn csv_type_drift_past_1000_rows_sandbox_escapes_and_error_scrubbing() {
+    let dir = temp_dir("hardening");
+
+    // 1. Type drift past row 1,000: rows 1..=1019 are integers, row 1020 introduces "TBD".
+    let mut csv = String::from("id,code\n");
+    for i in 1..=1019 {
+        csv.push_str(&format!("{i},{i}\n"));
+    }
+    csv.push_str("1020,TBD\n");
+
+    let ingested = ingest_bytes_to_parquet(
+        DatasetFormat::Csv,
+        csv.as_bytes(),
+        &IngestOptions::default(),
+    )
+    .expect("full-file CSV schema inference must handle type drift past row 1000");
+    assert_eq!(ingested.summary.row_count, 1020);
+    let code_col = ingested
+        .summary
+        .columns
+        .iter()
+        .find(|c| c.name == "code")
+        .unwrap();
+    assert_eq!(code_col.type_name, "text");
+
+    let pq_path = dir.join("drift.parquet");
+    std::fs::write(&pq_path, &ingested.parquet).unwrap();
+
+    // 2. Footer-only file validator succeeds on valid file and rejects tight uncompressed cap.
+    let (uncompressed, rows) = tacive_core::datasets::validate_parquet_file_uncompressed_safety(
+        &pq_path,
+        16 * 1024 * 1024,
+        10_000,
+    )
+    .unwrap();
+    assert_eq!(rows, 1020);
+    assert!(uncompressed > 0);
+    assert!(matches!(
+        tacive_core::datasets::validate_parquet_file_uncompressed_safety(&pq_path, 1, 10_000),
+        Err(DatasetIngestError::ParquetTooLargeUncompressed { .. })
+    ));
+
+    // 3. Sandboxed executor blocks local filesystem reads, URL tables, and COPY/DDL escapes.
+    let executor = InProcessDatasetExecutor::new(DatasetEngineConfig {
+        spill_dir: dir.join("spill"),
+        ..DatasetEngineConfig::default()
+    })
+    .unwrap();
+
+    for blocked_sql in [
+        "SELECT * FROM '/etc/passwd'",
+        "SELECT * FROM read_parquet('/etc/passwd')",
+        "COPY (SELECT 1) TO '/tmp/escape.csv'",
+        "CREATE EXTERNAL TABLE leak STORED AS CSV LOCATION '/etc/passwd'",
+    ] {
+        let res = executor
+            .execute_json(DatasetQueryRequest {
+                sql: blocked_sql.to_owned(),
+                params: vec![],
+                tables: vec![DatasetTableSpec::parquet_file("drift", &pq_path)],
+                max_rows: Some(10),
+                timeout_ms: Some(5_000),
+                row_format: RowFormat::Objects,
+                query_id: None,
+            })
+            .await;
+        assert!(
+            res.is_err(),
+            "sandbox must block filesystem/escape SQL: {blocked_sql}"
+        );
+    }
+
+    // 4. Error sanitization scrubs local spill/cache paths before returning to callers.
+    let err = DatasetQueryError::Execution(
+        "I/O failure reading /tmp/tacive-dataset-cache/abcdef1234.parquet in /tmp/tacive-datafusion-spill/q-1"
+            .to_owned(),
+    )
+    .into_handler_error();
+    assert!(
+        !err.message.contains("/tmp/"),
+        "leaked /tmp/ path: {}",
+        err.message
+    );
+    assert!(
+        !err.message.contains("tacive-dataset-cache"),
+        "leaked cache path: {}",
+        err.message
+    );
+    assert!(
+        !err.message.contains("tacive-datafusion-spill"),
+        "leaked spill path: {}",
+        err.message
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,7 +36,7 @@ use uuid::Uuid;
 use crate::datasets::ingest::{
     DEFAULT_MAX_INGEST_ROWS, DEFAULT_MAX_PARQUET_UNCOMPRESSED_BYTES, DatasetColumnMeta,
     DatasetColumnType, DatasetIngestError, arrow_cell_to_json, load_union_parquet_files,
-    schema_to_column_meta, validate_parquet_uncompressed_safety,
+    schema_to_column_meta, validate_parquet_file_uncompressed_safety,
 };
 use crate::datasets::memory::{
     BoundedSpillMemoryPool, DEFAULT_NODE_MEMORY_CEILING_BYTES, DEFAULT_PER_QUERY_MEMORY_BYTES,
@@ -262,13 +263,39 @@ impl DatasetQueryError {
                     | DatasetIngestError::RowLimitExceeded { .. } => StatusCode::PAYLOAD_TOO_LARGE,
                     _ => StatusCode::BAD_REQUEST,
                 };
-                HandlerError::new(status, "dataset_load_error", err.to_string())
+                HandlerError::new(
+                    status,
+                    "dataset_load_error",
+                    sanitize_query_error_message(&err.to_string()),
+                )
             }
-            Self::Execution(msg) => {
-                HandlerError::new(StatusCode::BAD_REQUEST, "query_execution_error", msg)
-            }
+            Self::Execution(msg) => HandlerError::new(
+                StatusCode::BAD_REQUEST,
+                "query_execution_error",
+                sanitize_query_error_message(&msg),
+            ),
         }
     }
+}
+
+fn sanitize_query_error_message(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    for token in raw.split_inclusive(char::is_whitespace) {
+        let trimmed = token.trim_end();
+        let ws = &token[trimmed.len()..];
+        let looks_like_internal_path = trimmed.contains("/tmp/")
+            || trimmed.contains("/var/")
+            || trimmed.contains("tacive-dataset-cache")
+            || trimmed.contains("tacive-datafusion-spill")
+            || (trimmed.starts_with('/') && trimmed.ends_with(".parquet"));
+        if looks_like_internal_path {
+            cleaned.push_str("<dataset>");
+            cleaned.push_str(ws);
+        } else {
+            cleaned.push_str(token);
+        }
+    }
+    cleaned
 }
 
 /// Abstraction over dataset SQL execution (in-process now, sidecar-extractable later).
@@ -365,7 +392,8 @@ pub struct InProcessDatasetExecutor {
     semaphore: Arc<Semaphore>,
     memory_ledger: Arc<NodeMemoryLedger>,
     compute_runtime: Option<Runtime>,
-    active_queries: Arc<Mutex<HashMap<String, AbortHandle>>>,
+    active_queries: Arc<Mutex<HashMap<String, (u64, AbortHandle)>>>,
+    next_run_id: AtomicU64,
 }
 
 impl Drop for InProcessDatasetExecutor {
@@ -399,6 +427,7 @@ impl InProcessDatasetExecutor {
             memory_ledger: Arc::new(NodeMemoryLedger::new(config.node_memory_ceiling_bytes)),
             compute_runtime: Some(compute_runtime),
             active_queries: Arc::new(Mutex::new(HashMap::new())),
+            next_run_id: AtomicU64::new(1),
             config,
         })
     }
@@ -469,6 +498,7 @@ impl DatasetQueryExecutor for InProcessDatasetExecutor {
         let ledger = Arc::clone(&self.memory_ledger);
         let tables = request.tables;
         let params = request.params;
+        let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
 
         let handle = self.runtime().spawn(async move {
             let _permit = permit;
@@ -490,6 +520,7 @@ impl DatasetQueryExecutor for InProcessDatasetExecutor {
         let _cancel_guard = register_active_query(
             Arc::clone(&self.active_queries),
             query_id,
+            run_id,
             abort_handle.clone(),
         )?;
         let abort_on_drop = AbortOnDrop(Some(abort_handle));
@@ -551,6 +582,7 @@ impl DatasetQueryExecutor for InProcessDatasetExecutor {
         let params = request.params;
         let active_queries = Arc::clone(&self.active_queries);
         let query_id_clone = query_id.clone();
+        let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
 
         let handle = self.runtime().spawn(async move {
             let _permit = permit;
@@ -581,10 +613,8 @@ impl DatasetQueryExecutor for InProcessDatasetExecutor {
                 Ok(Ok(())) => {}
             }
 
-            if let Some(qid) = query_id_clone
-                && let Ok(mut map) = active_queries.lock()
-            {
-                map.remove(&qid);
+            if let Some(qid) = query_id_clone {
+                remove_active_query_if_matching(&active_queries, &qid, run_id);
             }
         });
 
@@ -592,6 +622,7 @@ impl DatasetQueryExecutor for InProcessDatasetExecutor {
         let cancel_guard = register_active_query(
             Arc::clone(&self.active_queries),
             query_id,
+            run_id,
             abort_handle.clone(),
         )?;
 
@@ -608,7 +639,7 @@ impl DatasetQueryExecutor for InProcessDatasetExecutor {
                 .active_queries
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            map.remove(query_id)
+            map.remove(query_id).map(|(_, abort)| abort)
         };
         if let Some(abort) = handle {
             abort.abort();
@@ -653,21 +684,33 @@ impl Drop for AbortOnDrop {
 }
 
 struct ActiveQueryGuard {
-    active: Arc<Mutex<HashMap<String, AbortHandle>>>,
+    active: Arc<Mutex<HashMap<String, (u64, AbortHandle)>>>,
     query_id: String,
+    run_id: u64,
 }
 
 impl Drop for ActiveQueryGuard {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.active.lock() {
-            map.remove(&self.query_id);
-        }
+        remove_active_query_if_matching(&self.active, &self.query_id, self.run_id);
+    }
+}
+
+fn remove_active_query_if_matching(
+    active: &Mutex<HashMap<String, (u64, AbortHandle)>>,
+    query_id: &str,
+    run_id: u64,
+) {
+    if let Ok(mut map) = active.lock()
+        && map.get(query_id).is_some_and(|(id, _)| *id == run_id)
+    {
+        map.remove(query_id);
     }
 }
 
 fn register_active_query(
-    active: Arc<Mutex<HashMap<String, AbortHandle>>>,
+    active: Arc<Mutex<HashMap<String, (u64, AbortHandle)>>>,
     query_id: Option<String>,
+    run_id: u64,
     abort_handle: AbortHandle,
 ) -> Result<Option<ActiveQueryGuard>, DatasetQueryError> {
     let Some(qid) = query_id else {
@@ -678,10 +721,11 @@ fn register_active_query(
         abort_handle.abort();
         return Err(DatasetQueryError::DuplicateQueryId { query_id: qid });
     }
-    map.insert(qid.clone(), abort_handle);
+    map.insert(qid.clone(), (run_id, abort_handle));
     Ok(Some(ActiveQueryGuard {
         active: Arc::clone(&active),
         query_id: qid,
+        run_id,
     }))
 }
 
@@ -693,11 +737,14 @@ impl Drop for TempSpillDirGuard {
     }
 }
 
+/// Returns `(TempSpillDirGuard, SessionContext)` in that exact order so callers destructuring
+/// `let (_spill_guard, ctx) = ...` drop `ctx` (closing all spill files) BEFORE `_spill_guard`
+/// removes the temporary spill directory.
 async fn build_ephemeral_session(
     config: &DatasetEngineConfig,
     ledger: Arc<NodeMemoryLedger>,
     tables: Vec<DatasetTableSpec>,
-) -> Result<(SessionContext, TempSpillDirGuard), DatasetQueryError> {
+) -> Result<(TempSpillDirGuard, SessionContext), DatasetQueryError> {
     let query_spill_dir = config.spill_dir.join(format!("q-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&query_spill_dir).map_err(|e| {
         DatasetQueryError::Execution(format!("failed creating ephemeral spill dir: {e}"))
@@ -734,7 +781,7 @@ async fn build_ephemeral_session(
         register_table_spec(&ctx, spec, config.max_parquet_uncompressed_bytes).await?;
     }
 
-    Ok((ctx, spill_guard))
+    Ok((spill_guard, ctx))
 }
 
 async fn register_table_spec(
@@ -751,9 +798,8 @@ async fn register_table_spec(
 
     match spec.source {
         DatasetTableSource::ParquetFile(path) => {
-            let raw = std::fs::read(&path).map_err(DatasetIngestError::Io)?;
-            validate_parquet_uncompressed_safety(
-                &raw,
+            validate_parquet_file_uncompressed_safety(
+                &path,
                 max_uncompressed_bytes,
                 DEFAULT_MAX_INGEST_ROWS,
             )?;
@@ -777,9 +823,8 @@ async fn register_table_spec(
             }
             if paths.len() == 1 && column_type_overrides.is_empty() {
                 let path = &paths[0];
-                let raw = std::fs::read(path).map_err(DatasetIngestError::Io)?;
-                validate_parquet_uncompressed_safety(
-                    &raw,
+                validate_parquet_file_uncompressed_safety(
+                    path,
                     max_uncompressed_bytes,
                     DEFAULT_MAX_INGEST_ROWS,
                 )?;
@@ -826,7 +871,7 @@ async fn run_json_query_on_compute(
     row_format: RowFormat,
     started: Instant,
 ) -> Result<DatasetQueryResult, DatasetQueryError> {
-    let (ctx, _spill_guard) = build_ephemeral_session(&config, ledger, tables).await?;
+    let (_spill_guard, ctx) = build_ephemeral_session(&config, ledger, tables).await?;
 
     let sql_options = SQLOptions::new()
         .with_allow_ddl(false)
@@ -908,7 +953,7 @@ async fn stream_csv_query_on_compute(
     max_rows: usize,
     tx: mpsc::Sender<Result<Bytes, DatasetQueryError>>,
 ) -> Result<(), DatasetQueryError> {
-    let (ctx, _spill_guard) = build_ephemeral_session(&config, ledger, tables).await?;
+    let (_spill_guard, ctx) = build_ephemeral_session(&config, ledger, tables).await?;
 
     let sql_options = SQLOptions::new()
         .with_allow_ddl(false)

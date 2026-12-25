@@ -366,21 +366,11 @@ pub fn validate_xlsx_zip_safety(
     Ok(actual_total)
 }
 
-/// Inspects ONLY a Parquet file's footer metadata to reject decompression bombs before
-/// decoding any row group.
-pub fn validate_parquet_uncompressed_safety(
-    raw: &[u8],
+fn check_parquet_metadata_safety(
+    metadata: &datafusion::parquet::file::metadata::ParquetMetaData,
     max_uncompressed_bytes: u64,
     max_rows: usize,
 ) -> Result<(u64, u64), DatasetIngestError> {
-    let bytes = Bytes::copy_from_slice(raw);
-    let metadata = ParquetMetaDataReader::new()
-        .parse_and_finish(&bytes)
-        .map_err(|e| DatasetIngestError::InvalidFormat {
-            format: "parquet",
-            message: format!("invalid Parquet footer: {e}"),
-        })?;
-
     let mut total_uncompressed: u64 = 0;
     let mut total_rows: u64 = 0;
     for rg in metadata.row_groups() {
@@ -398,8 +388,41 @@ pub fn validate_parquet_uncompressed_safety(
             return Err(DatasetIngestError::RowLimitExceeded { max_rows });
         }
     }
-
     Ok((total_uncompressed, total_rows))
+}
+
+/// Inspects ONLY a Parquet buffer's footer metadata to reject decompression bombs before
+/// decoding any row group.
+pub fn validate_parquet_uncompressed_safety(
+    raw: &[u8],
+    max_uncompressed_bytes: u64,
+    max_rows: usize,
+) -> Result<(u64, u64), DatasetIngestError> {
+    let bytes = Bytes::copy_from_slice(raw);
+    let metadata = ParquetMetaDataReader::new()
+        .parse_and_finish(&bytes)
+        .map_err(|e| DatasetIngestError::InvalidFormat {
+            format: "parquet",
+            message: format!("invalid Parquet footer: {e}"),
+        })?;
+    check_parquet_metadata_safety(&metadata, max_uncompressed_bytes, max_rows)
+}
+
+/// Inspects ONLY a local Parquet file's footer metadata via seekable I/O without loading
+/// the full file into memory.
+pub fn validate_parquet_file_uncompressed_safety(
+    path: &Path,
+    max_uncompressed_bytes: u64,
+    max_rows: usize,
+) -> Result<(u64, u64), DatasetIngestError> {
+    let file = std::fs::File::open(path)?;
+    let metadata = ParquetMetaDataReader::new()
+        .parse_and_finish(&file)
+        .map_err(|e| DatasetIngestError::InvalidFormat {
+            format: "parquet",
+            message: format!("invalid Parquet footer: {e}"),
+        })?;
+    check_parquet_metadata_safety(&metadata, max_uncompressed_bytes, max_rows)
 }
 
 /// Merges multiple Arrow schemas across a multi-file prefix with safe type widening
@@ -945,12 +968,12 @@ fn parse_delimited(
         .with_header(options.has_header)
         .with_delimiter(delimiter);
 
-    let (inferred_schema, _) = format
-        .infer_schema(Cursor::new(data), Some(1_000))
-        .map_err(|e| DatasetIngestError::InvalidFormat {
+    let (inferred_schema, _) = format.infer_schema(Cursor::new(data), None).map_err(|e| {
+        DatasetIngestError::InvalidFormat {
             format: format_name,
             message: format!("failed inferring schema: {e}"),
-        })?;
+        }
+    })?;
 
     let normalized = normalize_header_names(&inferred_schema);
     let schema = apply_schema_overrides(&normalized, &options.column_type_overrides);
@@ -997,13 +1020,12 @@ fn parse_ndjson(raw: &[u8], options: &IngestOptions) -> Result<ParsedInput, Data
     }
 
     let mut cursor = Cursor::new(data);
-    let (inferred_schema, _) =
-        infer_json_schema_from_seekable(&mut cursor, Some(1_000)).map_err(|e| {
-            DatasetIngestError::InvalidFormat {
-                format: "ndjson",
-                message: format!("failed inferring NDJSON schema: {e}"),
-            }
-        })?;
+    let (inferred_schema, _) = infer_json_schema_from_seekable(&mut cursor, None).map_err(|e| {
+        DatasetIngestError::InvalidFormat {
+            format: "ndjson",
+            message: format!("failed inferring NDJSON schema: {e}"),
+        }
+    })?;
 
     let normalized = normalize_header_names(&inferred_schema);
     let schema = apply_schema_overrides(&normalized, &options.column_type_overrides);
@@ -1226,7 +1248,7 @@ fn parse_xlsx(raw: &[u8], options: &IngestOptions) -> Result<ParsedInput, Datase
                 Data::Bool(_) => XlsxInferredKind::Bool,
                 Data::Int(_) => XlsxInferredKind::Int,
                 Data::Float(v) => {
-                    if v.fract() == 0.0 && *v >= (i64::MIN as f64) && *v <= (i64::MAX as f64) {
+                    if is_exact_f64_int(*v) {
                         XlsxInferredKind::Int
                     } else {
                         XlsxInferredKind::Float
@@ -1346,13 +1368,19 @@ fn build_xlsx_column(
     }
 }
 
+const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0;
+
+fn is_exact_f64_int(v: f64) -> bool {
+    v.is_finite() && v.fract() == 0.0 && (-MAX_EXACT_F64_INT..=MAX_EXACT_F64_INT).contains(&v)
+}
+
 fn xlsx_cell_to_string(cell: &Data) -> Option<String> {
     match cell {
         Data::Empty | Data::Error(_) => None,
         Data::String(s) => Some(s.clone()),
         Data::Int(v) => Some(v.to_string()),
         Data::Float(v) => {
-            if v.fract() == 0.0 && *v >= (i64::MIN as f64) && *v <= (i64::MAX as f64) {
+            if is_exact_f64_int(*v) {
                 Some((*v as i64).to_string())
             } else {
                 Some(v.to_string())
