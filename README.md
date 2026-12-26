@@ -108,7 +108,7 @@ cargo run -- connectors
 # 2. Validate the example config (connectors, sources, sidecars, policies, limits)
 cargo run -- check --config ./tacive.example.toml
 
-# 3. Start the example runtime (loads echo.tacive.com playground + admin API on 127.0.0.1:8080)
+# 3. Start the example runtime (loads echo.tacive.cloud playground + admin API on 127.0.0.1:8080)
 cargo run -- serve --config ./tacive.example.toml
 ```
 
