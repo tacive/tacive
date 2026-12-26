@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt, stream};
@@ -6682,12 +6682,16 @@ async fn mcp_handler_governs_and_proxies_mcp_events() {
         stream_started: Notify,
         stream_release: Notify,
         last_mcp_name: std::sync::Mutex<Option<String>>,
+        last_mcp_method: std::sync::Mutex<Option<String>>,
+        last_mcp_param_repo: std::sync::Mutex<Option<String>>,
     }
 
     let mock_state = Arc::new(EventsMockState {
         stream_started: Notify::new(),
         stream_release: Notify::new(),
         last_mcp_name: std::sync::Mutex::new(None),
+        last_mcp_method: std::sync::Mutex::new(None),
+        last_mcp_param_repo: std::sync::Mutex::new(None),
     });
 
     let mock_app = Router::new()
@@ -6704,6 +6708,12 @@ async fn mcp_handler_governs_and_proxies_mcp_events() {
                         .unwrap_or_default();
                     if let Some(mn) = headers.get("mcp-name").and_then(|v| v.to_str().ok()) {
                         *st.last_mcp_name.lock().unwrap() = Some(mn.to_owned());
+                    }
+                    if let Some(mm) = headers.get("mcp-method").and_then(|v| v.to_str().ok()) {
+                        *st.last_mcp_method.lock().unwrap() = Some(mm.to_owned());
+                    }
+                    if let Some(mp) = headers.get("mcp-param-repo").and_then(|v| v.to_str().ok()) {
+                        *st.last_mcp_param_repo.lock().unwrap() = Some(mp.to_owned());
                     }
 
                     match method {
@@ -7027,6 +7037,21 @@ async fn mcp_handler_governs_and_proxies_mcp_events() {
         .unwrap();
     assert_eq!(denied_arg.status(), 403);
 
+    let bad_method_hdr = client
+        .post(format!("{gateway}/mcp-events/mcp"))
+        .bearer_auth(&ro_tok)
+        .header("mcp-method", "tools/call")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "events/poll",
+            "params": { "name": "issue.created", "arguments": { "repo": "org/public" } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_method_hdr.status(), 400);
+
     let ok_poll: serde_json::Value = client
         .post(format!("{gateway}/mcp-events/mcp"))
         .bearer_auth(&ro_tok)
@@ -7047,6 +7072,40 @@ async fn mcp_handler_governs_and_proxies_mcp_events() {
         mock_state.last_mcp_name.lock().unwrap().as_deref(),
         Some("issue.created")
     );
+    assert_eq!(
+        mock_state.last_mcp_method.lock().unwrap().as_deref(),
+        Some("events/poll")
+    );
+
+    let b64_event_name = format!("=?base64?{}?=", STANDARD.encode("issue.created"));
+    let ok_b64_poll: serde_json::Value = client
+        .post(format!("{gateway}/mcp-events/mcp"))
+        .bearer_auth(&ro_tok)
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "events/poll")
+        .header("mcp-name", &b64_event_name)
+        .header("mcp-param-repo", "org/public")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 51,
+            "method": "events/poll",
+            "params": { "name": "issue.created", "arguments": { "repo": "org/public" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_b64_poll["result"]["cursor"], "cur_1");
+    assert_eq!(
+        mock_state.last_mcp_name.lock().unwrap().as_deref(),
+        Some(b64_event_name.as_str())
+    );
+    assert_eq!(
+        mock_state.last_mcp_param_repo.lock().unwrap().as_deref(),
+        Some("org/public")
+    );
 
     // 4. events/stream holds Governor slot while SSE stream is active and relays frames.
     let client_for_stream = client.clone();
@@ -7066,6 +7125,12 @@ async fn mcp_handler_governs_and_proxies_mcp_events() {
             .await
             .unwrap();
         assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers()
+                .get("x-accel-buffering")
+                .and_then(|v| v.to_str().ok()),
+            Some("no")
+        );
         resp.text().await.unwrap()
     });
     mock_state.stream_started.notified().await;
@@ -7155,6 +7220,47 @@ async fn mcp_handler_governs_and_proxies_mcp_events() {
         .await
         .unwrap();
     assert_eq!(wrong_host_sub.status(), 403);
+
+    let short_secret_sub = client
+        .post(format!("{gateway}/mcp-events/mcp"))
+        .bearer_auth(&rw_tok)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "events/subscribe",
+            "params": {
+                "name": "issue.created",
+                "delivery": {
+                    "mode": "webhook",
+                    "url": "https://hooks.example.com/mcp",
+                    "secret": "whsec_dG9vc2hvcnQ="
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(short_secret_sub.status(), 400);
+
+    let missing_mode_sub = client
+        .post(format!("{gateway}/mcp-events/mcp"))
+        .bearer_auth(&rw_tok)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "events/subscribe",
+            "params": {
+                "name": "issue.created",
+                "delivery": {
+                    "url": "https://hooks.example.com/mcp",
+                    "secret": "whsec_MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_mode_sub.status(), 400);
 
     let ok_sub: serde_json::Value = client
         .post(format!("{gateway}/mcp-events/mcp"))

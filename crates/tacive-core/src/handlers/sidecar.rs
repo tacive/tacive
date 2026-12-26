@@ -51,6 +51,10 @@ pub struct SidecarMcpOptions {
     #[serde(default)]
     pub allowed_tools: Option<Vec<String>>,
     #[serde(default)]
+    pub allowed_events: Option<Vec<String>>,
+    #[serde(default)]
+    pub allow_event_webhooks: Option<bool>,
+    #[serde(default)]
     pub tool_list_cache_ttl_secs: Option<u64>,
     #[serde(default)]
     pub auth_header: Option<String>,
@@ -151,8 +155,8 @@ impl SidecarHandler {
                 pin_mode: mcp_opts.pin_mode.unwrap_or_default(),
                 pinned_tools: mcp_opts.pinned_tools.unwrap_or_default(),
                 allowed_tools: mcp_opts.allowed_tools,
-                allowed_events: None,
-                allow_event_webhooks: true,
+                allowed_events: mcp_opts.allowed_events,
+                allow_event_webhooks: mcp_opts.allow_event_webhooks.unwrap_or(true),
                 tool_list_cache_ttl_secs: mcp_opts.tool_list_cache_ttl_secs.unwrap_or(60),
                 auth_header: mcp_opts.auth_header,
                 auth_prefix: mcp_opts.auth_prefix,

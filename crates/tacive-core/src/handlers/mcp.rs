@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use axum::body::{Body, to_bytes};
 use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
@@ -50,6 +52,7 @@ const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MIN_MAX_BODY_BYTES: usize = 1024;
 const MAX_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+const MCP_MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
 const MAX_PINNED_TOOLS: usize = 4_096;
 const MAX_LIST_CACHE_ENTRIES: usize = 256;
 
@@ -441,10 +444,17 @@ impl McpHandler {
             "mcp-session-id",
             "mcp-protocol-version",
             "last-event-id",
+            "mcp-method",
             "mcp-name",
         ] {
             if let Some(val) = incoming.get(name) {
                 out.insert(HeaderName::from_static(name), val.clone());
+            }
+        }
+        // Per MCP 2026-07-28 Streamable HTTP, intermediaries MUST forward Mcp-Param-* headers.
+        for (name, val) in incoming {
+            if name.as_str().starts_with("mcp-param-") {
+                out.append(name.clone(), val.clone());
             }
         }
         if let Some(sid) = extra_session_id
@@ -1226,8 +1236,9 @@ impl McpHandler {
         let remaining_slots = guard.stats.remaining_slots;
         let deadline = effective_deadline(&guard, self.config.effective_timeout_ms());
 
-        let out_headers =
+        let mut out_headers =
             self.build_upstream_headers(headers, "application/json, text/event-stream", None);
+        ensure_mcp_method_header(&mut out_headers, "events/list");
         let started = Instant::now();
         let (resp, _) = self
             .send_with_auth_retry(
@@ -1434,6 +1445,7 @@ impl McpHandler {
             "application/json, text/event-stream"
         };
         let mut out_headers = self.build_upstream_headers(headers, accept, None);
+        ensure_mcp_method_header(&mut out_headers, method_name);
         ensure_mcp_name_header(&mut out_headers, event_name);
 
         let started = Instant::now();
@@ -1466,6 +1478,12 @@ impl McpHandler {
             let mut out_resp = Response::builder().status(status);
             if let Some(h) = out_resp.headers_mut() {
                 relay_streaming_headers(&res_headers, h);
+                if !h.contains_key("x-accel-buffering") {
+                    h.insert(
+                        HeaderName::from_static("x-accel-buffering"),
+                        HeaderValue::from_static("no"),
+                    );
+                }
                 add_governor_headers(h, queued_ms, remaining_slots);
             }
             return out_resp.body(held_body).map_err(|e| {
@@ -1552,16 +1570,24 @@ impl McpHandler {
                     "`events/subscribe` requires a `params.delivery` object",
                 )
             })?;
-        if let Some(mode) = delivery.get("mode").and_then(|v| v.as_str())
-            && mode != "webhook"
-        {
-            return Err(HandlerError::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                format!(
-                    "unsupported `events/subscribe` delivery mode `{mode}` (expected `webhook`)"
-                ),
-            ));
+        match delivery.get("mode").and_then(|v| v.as_str()) {
+            Some("webhook") => {}
+            Some(mode) => {
+                return Err(HandlerError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    format!(
+                        "unsupported `events/subscribe` delivery mode `{mode}` (expected `webhook`)"
+                    ),
+                ));
+            }
+            None => {
+                return Err(HandlerError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "`events/subscribe` requires `params.delivery.mode` to be `webhook`",
+                ));
+            }
         }
         let raw_url = delivery
             .get("url")
@@ -1584,6 +1610,19 @@ impl McpHandler {
                         format!("invalid webhook delivery URL: {e}"),
                     )
                 })?;
+        let raw_secret = delivery
+            .get("secret")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                HandlerError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_webhook_secret",
+                    "`events/subscribe` requires a Standard Webhooks `params.delivery.secret`",
+                )
+            })?;
+        validate_standard_webhook_secret(raw_secret)?;
 
         let mut attrs = BTreeMap::new();
         attrs.insert(
@@ -1626,6 +1665,7 @@ impl McpHandler {
 
         let mut out_headers =
             self.build_upstream_headers(headers, "application/json, text/event-stream", None);
+        ensure_mcp_method_header(&mut out_headers, "events/subscribe");
         ensure_mcp_name_header(&mut out_headers, event_name);
 
         let started = Instant::now();
@@ -1753,6 +1793,7 @@ impl McpHandler {
 
         let mut out_headers =
             self.build_upstream_headers(headers, "application/json, text/event-stream", None);
+        ensure_mcp_method_header(&mut out_headers, "events/unsubscribe");
         ensure_mcp_name_header(&mut out_headers, event_name);
 
         let started = Instant::now();
@@ -2160,6 +2201,8 @@ impl Handler for McpHandler {
                         "JSON-RPC `method` cannot be empty",
                     ));
                 }
+                validate_mcp_method_header(&parts.headers, method_name)?;
+                validate_mcp_protocol_version_header(&parts.headers, &rpc)?;
                 let rpc_id = obj.get("id").cloned();
                 match method_name {
                     "tools/list" => {
@@ -2185,6 +2228,7 @@ impl Handler for McpHandler {
                                     "`tools/call` params missing string `name`",
                                 )
                             })?;
+                        validate_mcp_name_header(&parts.headers, tool_name)?;
                         let arguments = params.get("arguments").cloned();
                         self.handle_tools_call(
                             ctx,
@@ -2381,33 +2425,218 @@ impl Handler for McpHandler {
             deadline,
         )
         .await?;
-        if !init_status.is_success() {
-            return Err(HandlerError::new(
-                StatusCode::BAD_GATEWAY,
-                "preflight_failed",
-                format!("MCP preflight initialize failed with status {init_status}"),
-            ));
-        }
-        let init_rpc =
-            parse_jsonrpc_response(&init_headers_resp, &init_bytes, init_payload.get("id"))?;
-        let server_info = init_rpc
-            .get("result")
-            .and_then(|r| r.get("serverInfo"))
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
-        let supports_events = init_rpc
-            .get("result")
-            .and_then(|r| r.get("capabilities"))
-            .and_then(|c| c.get("extensions"))
-            .and_then(|e| e.get("io.modelcontextprotocol/events"))
-            .is_some();
 
-        let list_payload = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": "preflight-list",
-            "method": "tools/list",
-            "params": {},
-        });
+        let (server_info, mut supports_events, mut use_modern_headers) = if init_status.is_success()
+            && let Ok(init_rpc) =
+                parse_jsonrpc_response(&init_headers_resp, &init_bytes, init_payload.get("id"))
+        {
+            let info = init_rpc
+                .get("result")
+                .and_then(|r| r.get("serverInfo"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let events = init_rpc
+                .get("result")
+                .and_then(|r| r.get("capabilities"))
+                .and_then(|c| c.get("extensions"))
+                .and_then(|e| e.get("io.modelcontextprotocol/events"))
+                .is_some();
+            (info, events, false)
+        } else {
+            // Fall back to MCP 2026-07-28 `server/discover` for modern-only servers.
+            let discover_payload = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "preflight-discover",
+                "method": "server/discover",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": MCP_MODERN_PROTOCOL_VERSION,
+                        "io.modelcontextprotocol/clientCapabilities": {
+                            "extensions": { "io.modelcontextprotocol/events": {} }
+                        },
+                        "io.modelcontextprotocol/clientInfo": {
+                            "name": "tacive",
+                            "version": env!("CARGO_PKG_VERSION"),
+                        }
+                    }
+                }
+            });
+            let mut discover_headers = HeaderMap::new();
+            for (name, val) in &self.extra_headers {
+                discover_headers.insert(name.clone(), val.clone());
+            }
+            discover_headers.insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            discover_headers.insert(
+                http::header::ACCEPT,
+                HeaderValue::from_static("application/json, text/event-stream"),
+            );
+            discover_headers.insert(
+                HeaderName::from_static("mcp-protocol-version"),
+                HeaderValue::from_static(MCP_MODERN_PROTOCOL_VERSION),
+            );
+            discover_headers.insert(
+                HeaderName::from_static("mcp-method"),
+                HeaderValue::from_static("server/discover"),
+            );
+            auth.apply(&mut discover_headers);
+            let discover_bytes = serde_json::to_vec(&discover_payload).map_err(|e| {
+                HandlerError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "serialization_failed",
+                    e.to_string(),
+                )
+            })?;
+            let discover_resp = self
+                .transport
+                .send(OutboundHttpRequest {
+                    method: Method::POST,
+                    url: self.config.url.clone(),
+                    headers: discover_headers,
+                    body: OutboundRequestBody::Bytes(discover_bytes.into()),
+                    deadline,
+                    timeout_err_code: "preflight_timeout",
+                    timeout_err_msg: "MCP preflight server/discover timed out".to_owned(),
+                    unreachable_err_prefix: "MCP preflight server/discover failed: ".to_owned(),
+                    max_body_bytes: Some(self.config.effective_max_body_bytes()),
+                })
+                .await?;
+            let discover_status = discover_resp.status;
+            let discover_headers_resp = discover_resp.headers;
+            let discover_body = read_stream_bytes_limited(
+                discover_resp.body,
+                self.config.effective_max_body_bytes(),
+                deadline,
+            )
+            .await?;
+            if !discover_status.is_success() {
+                return Err(HandlerError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "preflight_failed",
+                    format!("MCP preflight initialize failed with status {init_status}"),
+                ));
+            }
+            let discover_rpc = parse_jsonrpc_response(
+                &discover_headers_resp,
+                &discover_body,
+                discover_payload.get("id"),
+            )?;
+            let res = discover_rpc.get("result");
+            let info = res
+                .and_then(|r| r.get("_meta"))
+                .and_then(|m| m.get("io.modelcontextprotocol/serverInfo"))
+                .or_else(|| res.and_then(|r| r.get("serverInfo")))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let events = res
+                .and_then(|r| r.get("capabilities"))
+                .and_then(|c| c.get("extensions"))
+                .and_then(|e| e.get("io.modelcontextprotocol/events"))
+                .is_some();
+            (info, events, true)
+        };
+
+        // Dual-era servers may only advertise `io.modelcontextprotocol/events` on `server/discover`.
+        if !supports_events && !use_modern_headers {
+            let discover_payload = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "preflight-discover",
+                "method": "server/discover",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": MCP_MODERN_PROTOCOL_VERSION,
+                        "io.modelcontextprotocol/clientCapabilities": {
+                            "extensions": { "io.modelcontextprotocol/events": {} }
+                        },
+                        "io.modelcontextprotocol/clientInfo": {
+                            "name": "tacive",
+                            "version": env!("CARGO_PKG_VERSION"),
+                        }
+                    }
+                }
+            });
+            let mut discover_headers = HeaderMap::new();
+            for (name, val) in &self.extra_headers {
+                discover_headers.insert(name.clone(), val.clone());
+            }
+            discover_headers.insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            discover_headers.insert(
+                http::header::ACCEPT,
+                HeaderValue::from_static("application/json, text/event-stream"),
+            );
+            discover_headers.insert(
+                HeaderName::from_static("mcp-protocol-version"),
+                HeaderValue::from_static(MCP_MODERN_PROTOCOL_VERSION),
+            );
+            discover_headers.insert(
+                HeaderName::from_static("mcp-method"),
+                HeaderValue::from_static("server/discover"),
+            );
+            auth.apply(&mut discover_headers);
+            if let Ok(discover_bytes) = serde_json::to_vec(&discover_payload)
+                && let Ok(discover_resp) = self
+                    .transport
+                    .send(OutboundHttpRequest {
+                        method: Method::POST,
+                        url: self.config.url.clone(),
+                        headers: discover_headers,
+                        body: OutboundRequestBody::Bytes(discover_bytes.into()),
+                        deadline,
+                        timeout_err_code: "preflight_timeout",
+                        timeout_err_msg: "MCP preflight server/discover timed out".to_owned(),
+                        unreachable_err_prefix: "MCP preflight server/discover failed: ".to_owned(),
+                        max_body_bytes: Some(self.config.effective_max_body_bytes()),
+                    })
+                    .await
+                && discover_resp.status.is_success()
+                && let Ok(discover_body) = read_stream_bytes_limited(
+                    discover_resp.body,
+                    self.config.effective_max_body_bytes(),
+                    deadline,
+                )
+                .await
+                && let Ok(discover_rpc) = parse_jsonrpc_response(
+                    &discover_resp.headers,
+                    &discover_body,
+                    discover_payload.get("id"),
+                )
+                && discover_rpc
+                    .get("result")
+                    .and_then(|r| r.get("capabilities"))
+                    .and_then(|c| c.get("extensions"))
+                    .and_then(|e| e.get("io.modelcontextprotocol/events"))
+                    .is_some()
+            {
+                supports_events = true;
+                use_modern_headers = true;
+            }
+        }
+
+        let list_payload = if use_modern_headers {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "preflight-list",
+                "method": "tools/list",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": MCP_MODERN_PROTOCOL_VERSION,
+                        "io.modelcontextprotocol/clientCapabilities": {},
+                    }
+                },
+            })
+        } else {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "preflight-list",
+                "method": "tools/list",
+                "params": {},
+            })
+        };
         let mut list_headers = self.build_upstream_headers(
             &HeaderMap::new(),
             "application/json, text/event-stream",
@@ -2417,6 +2646,16 @@ impl Handler for McpHandler {
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
+        if use_modern_headers {
+            list_headers.insert(
+                HeaderName::from_static("mcp-protocol-version"),
+                HeaderValue::from_static(MCP_MODERN_PROTOCOL_VERSION),
+            );
+            list_headers.insert(
+                HeaderName::from_static("mcp-method"),
+                HeaderValue::from_static("tools/list"),
+            );
+        }
         auth.apply(&mut list_headers);
 
         let list_req_bytes = serde_json::to_vec(&list_payload).map_err(|e| {
@@ -2481,7 +2720,14 @@ impl Handler for McpHandler {
                 "jsonrpc": "2.0",
                 "id": "preflight-events",
                 "method": "events/list",
-                "params": {},
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": MCP_MODERN_PROTOCOL_VERSION,
+                        "io.modelcontextprotocol/clientCapabilities": {
+                            "extensions": { "io.modelcontextprotocol/events": {} }
+                        }
+                    }
+                },
             });
             let mut events_headers = self.build_upstream_headers(
                 &HeaderMap::new(),
@@ -2491,6 +2737,14 @@ impl Handler for McpHandler {
             events_headers.insert(
                 http::header::CONTENT_TYPE,
                 HeaderValue::from_static("application/json"),
+            );
+            events_headers.insert(
+                HeaderName::from_static("mcp-protocol-version"),
+                HeaderValue::from_static(MCP_MODERN_PROTOCOL_VERSION),
+            );
+            events_headers.insert(
+                HeaderName::from_static("mcp-method"),
+                HeaderValue::from_static("events/list"),
             );
             auth.apply(&mut events_headers);
             if let Ok(events_req_bytes) = serde_json::to_vec(&events_payload)
@@ -2622,8 +2876,7 @@ fn require_event_name(
     params
         .and_then(|p| p.get("name"))
         .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| {
             HandlerError::new(
                 StatusCode::BAD_REQUEST,
@@ -2633,26 +2886,164 @@ fn require_event_name(
         })
 }
 
-fn validate_mcp_name_header(headers: &HeaderMap, event_name: &str) -> Result<(), HandlerError> {
-    if let Some(raw) = headers.get("mcp-name") {
+const MCP_BASE64_PREFIX: &str = "=?base64?";
+const MCP_BASE64_SUFFIX: &str = "?=";
+
+fn decode_mcp_header_value(raw: &HeaderValue, header_name: &str) -> Result<String, HandlerError> {
+    let val = raw.to_str().map_err(|_| {
+        HandlerError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_mcp_header",
+            format!("`{header_name}` header contains invalid characters"),
+        )
+    })?;
+    if val
+        .bytes()
+        .any(|b| b < 0x20 && b != b'\t' || b == 0x7f || !b.is_ascii())
+    {
+        return Err(HandlerError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_mcp_header",
+            format!("`{header_name}` header contains invalid characters"),
+        ));
+    }
+    if let Some(inner) = val
+        .strip_prefix(MCP_BASE64_PREFIX)
+        .and_then(|s| s.strip_suffix(MCP_BASE64_SUFFIX))
+    {
+        let decoded = BASE64_STD.decode(inner).map_err(|_| {
+            HandlerError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_mcp_header",
+                format!("`{header_name}` header has invalid Base64 sentinel encoding"),
+            )
+        })?;
+        return String::from_utf8(decoded).map_err(|_| {
+            HandlerError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_mcp_header",
+                format!("`{header_name}` Base64 sentinel payload is not valid UTF-8"),
+            )
+        });
+    }
+    Ok(val.to_owned())
+}
+
+fn encode_mcp_header_value(val: &str) -> Option<HeaderValue> {
+    let needs_base64 = val.is_empty()
+        || val.starts_with([' ', '\t'])
+        || val.ends_with([' ', '\t'])
+        || (val.starts_with(MCP_BASE64_PREFIX) && val.ends_with(MCP_BASE64_SUFFIX))
+        || val
+            .bytes()
+            .any(|b| !((0x20..=0x7e).contains(&b) || b == b'\t'));
+    if needs_base64 {
+        let encoded = format!(
+            "{MCP_BASE64_PREFIX}{}{MCP_BASE64_SUFFIX}",
+            BASE64_STD.encode(val.as_bytes())
+        );
+        HeaderValue::from_str(&encoded).ok()
+    } else {
+        HeaderValue::from_str(val).ok()
+    }
+}
+
+fn validate_mcp_method_header(headers: &HeaderMap, method_name: &str) -> Result<(), HandlerError> {
+    if let Some(raw) = headers.get("mcp-method") {
         let val = raw.to_str().map(str::trim).unwrap_or("");
-        if val != event_name {
+        if val != method_name {
             return Err(HandlerError::new(
                 StatusCode::BAD_REQUEST,
-                "mcp_name_mismatch",
-                format!("`Mcp-Name` header `{val}` does not match `params.name` `{event_name}`"),
+                "mcp_method_mismatch",
+                format!(
+                    "`Mcp-Method` header `{val}` does not match JSON-RPC method `{method_name}`"
+                ),
             ));
         }
     }
     Ok(())
 }
 
+fn validate_mcp_protocol_version_header(
+    headers: &HeaderMap,
+    rpc: &serde_json::Value,
+) -> Result<(), HandlerError> {
+    if let Some(raw_hdr) = headers.get("mcp-protocol-version")
+        && let Some(meta_ver) = rpc
+            .get("params")
+            .and_then(|p| p.get("_meta"))
+            .and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"))
+            .and_then(|v| v.as_str())
+    {
+        let hdr_ver = raw_hdr.to_str().map(str::trim).unwrap_or("");
+        if hdr_ver != meta_ver {
+            return Err(HandlerError::new(
+                StatusCode::BAD_REQUEST,
+                "protocol_version_mismatch",
+                format!(
+                    "`MCP-Protocol-Version` header `{hdr_ver}` does not match `_meta` protocolVersion `{meta_ver}`"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_mcp_name_header(headers: &HeaderMap, expected_name: &str) -> Result<(), HandlerError> {
+    if let Some(raw) = headers.get("mcp-name") {
+        let decoded = decode_mcp_header_value(raw, "Mcp-Name")?;
+        if decoded != expected_name {
+            return Err(HandlerError::new(
+                StatusCode::BAD_REQUEST,
+                "mcp_name_mismatch",
+                format!(
+                    "`Mcp-Name` header `{decoded}` does not match `params.name` `{expected_name}`"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_mcp_method_header(headers: &mut HeaderMap, method_name: &str) {
+    if !headers.contains_key("mcp-method")
+        && let Ok(val) = HeaderValue::from_str(method_name)
+    {
+        headers.insert(HeaderName::from_static("mcp-method"), val);
+    }
+}
+
 fn ensure_mcp_name_header(headers: &mut HeaderMap, event_name: &str) {
     if !headers.contains_key("mcp-name")
-        && let Ok(val) = HeaderValue::from_str(event_name)
+        && let Some(val) = encode_mcp_header_value(event_name)
     {
         headers.insert(HeaderName::from_static("mcp-name"), val);
     }
+}
+
+fn validate_standard_webhook_secret(secret: &str) -> Result<(), HandlerError> {
+    let Some(b64) = secret.strip_prefix("whsec_") else {
+        return Err(HandlerError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_webhook_secret",
+            "`params.delivery.secret` must use the `whsec_<base64>` Standard Webhooks format",
+        ));
+    };
+    let key_bytes = BASE64_STD.decode(b64).map_err(|_| {
+        HandlerError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_webhook_secret",
+            "`params.delivery.secret` must be valid base64 after `whsec_`",
+        )
+    })?;
+    if !(24..=64).contains(&key_bytes.len()) {
+        return Err(HandlerError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_webhook_secret",
+            "`params.delivery.secret` decoded key must be between 24 and 64 bytes",
+        ));
+    }
+    Ok(())
 }
 
 /// Canonicalize a JSON value (recursively sorting object keys) and compute SHA-256 hex digest
@@ -2753,6 +3144,7 @@ fn is_read_only_mcp_method(method: &str) -> bool {
         method,
         "initialize"
             | "server/discover"
+            | "subscriptions/listen"
             | "notifications/initialized"
             | "notifications/cancelled"
             | "ping"
@@ -3064,10 +3456,113 @@ mod tests {
         assert!(cfg.validate().is_err());
 
         assert!(is_read_only_mcp_method("server/discover"));
+        assert!(is_read_only_mcp_method("subscriptions/listen"));
         assert!(is_read_only_mcp_method("events/list"));
         assert!(is_read_only_mcp_method("events/poll"));
         assert!(is_read_only_mcp_method("events/stream"));
         assert!(!is_read_only_mcp_method("events/subscribe"));
         assert!(!is_read_only_mcp_method("events/unsubscribe"));
+    }
+
+    #[test]
+    fn mcp_2026_headers_base64_sentinel_and_webhook_secret_validation() {
+        // Plain ASCII round-trip
+        let plain = encode_mcp_header_value("work.issue_ready").unwrap();
+        assert_eq!(plain.to_str().unwrap(), "work.issue_ready");
+        assert_eq!(
+            decode_mcp_header_value(&plain, "Mcp-Name").unwrap(),
+            "work.issue_ready"
+        );
+
+        // Non-ASCII, padded, and sentinel-shaped names use =?base64?...?=
+        for special in ["事件.created", " padded ", "=?base64?literal?="] {
+            let encoded = encode_mcp_header_value(special).unwrap();
+            let s = encoded.to_str().unwrap();
+            assert!(s.starts_with("=?base64?") && s.ends_with("?="));
+            assert_eq!(
+                decode_mcp_header_value(&encoded, "Mcp-Name").unwrap(),
+                special
+            );
+
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert(HeaderName::from_static("mcp-name"), encoded);
+            assert!(validate_mcp_name_header(&hdrs, special).is_ok());
+            assert!(validate_mcp_name_header(&hdrs, "other").is_err());
+        }
+
+        // Mcp-Method validation
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            HeaderName::from_static("mcp-method"),
+            HeaderValue::from_static("events/poll"),
+        );
+        assert!(validate_mcp_method_header(&hdrs, "events/poll").is_ok());
+        assert!(validate_mcp_method_header(&hdrs, "events/subscribe").is_err());
+
+        // MCP-Protocol-Version vs _meta validation
+        let mut ver_hdrs = HeaderMap::new();
+        ver_hdrs.insert(
+            HeaderName::from_static("mcp-protocol-version"),
+            HeaderValue::from_static("2026-07-28"),
+        );
+        let rpc_ok = serde_json::json!({
+            "params": { "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } }
+        });
+        let rpc_bad = serde_json::json!({
+            "params": { "_meta": { "io.modelcontextprotocol/protocolVersion": "2025-11-25" } }
+        });
+        assert!(validate_mcp_protocol_version_header(&ver_hdrs, &rpc_ok).is_ok());
+        assert!(validate_mcp_protocol_version_header(&ver_hdrs, &rpc_bad).is_err());
+
+        // Standard Webhooks secret must decode to 24..=64 bytes
+        assert!(
+            validate_standard_webhook_secret("whsec_MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
+                .is_ok()
+        ); // 32 bytes
+        let b23 = format!("whsec_{}", BASE64_STD.encode([7u8; 23]));
+        let b24 = format!("whsec_{}", BASE64_STD.encode([7u8; 24]));
+        let b64 = format!("whsec_{}", BASE64_STD.encode([7u8; 64]));
+        let b65 = format!("whsec_{}", BASE64_STD.encode([7u8; 65]));
+        assert!(validate_standard_webhook_secret(&b23).is_err());
+        assert!(validate_standard_webhook_secret(&b24).is_ok());
+        assert!(validate_standard_webhook_secret(&b64).is_ok());
+        assert!(validate_standard_webhook_secret(&b65).is_err());
+        assert!(validate_standard_webhook_secret("not_whsec").is_err());
+
+        // build_upstream_headers forwards Mcp-Method and Mcp-Param-*
+        let cfg = McpSourceConfig {
+            url: "https://mcp.example.com/mcp".to_owned(),
+            read_only: false,
+            pin_mode: McpPinMode::Off,
+            pinned_tools: BTreeMap::new(),
+            allowed_tools: None,
+            allowed_events: None,
+            allow_event_webhooks: true,
+            tool_list_cache_ttl_secs: 60,
+            auth_header: None,
+            auth_prefix: None,
+            request_timeout_ms: 30_000,
+            max_body_bytes: 1024 * 1024,
+            protocol_version: None,
+        };
+        let handler = test_handler(cfg);
+        let mut incoming = HeaderMap::new();
+        incoming.insert(
+            HeaderName::from_static("mcp-method"),
+            HeaderValue::from_static("events/poll"),
+        );
+        incoming.insert(
+            HeaderName::from_static("mcp-param-region"),
+            HeaderValue::from_static("us-west1"),
+        );
+        let out = handler.build_upstream_headers(&incoming, "application/json", None);
+        assert_eq!(
+            out.get("mcp-method").and_then(|v| v.to_str().ok()),
+            Some("events/poll")
+        );
+        assert_eq!(
+            out.get("mcp-param-region").and_then(|v| v.to_str().ok()),
+            Some("us-west1")
+        );
     }
 }
