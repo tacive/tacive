@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt, stream};
@@ -6671,4 +6671,637 @@ async fn multi_origin_http_source_routes_by_header_prefix_and_default() {
     assert_eq!(r5.status(), 400);
     let r5_body: serde_json::Value = r5.json().await.unwrap();
     assert_eq!(r5_body["error"], "invalid_origin");
+}
+
+#[cfg(feature = "mcp")]
+#[tokio::test]
+async fn mcp_handler_governs_and_proxies_mcp_events() {
+    use tokio::sync::Notify;
+
+    struct EventsMockState {
+        stream_started: Notify,
+        stream_release: Notify,
+        last_mcp_name: std::sync::Mutex<Option<String>>,
+        last_mcp_method: std::sync::Mutex<Option<String>>,
+        last_mcp_param_repo: std::sync::Mutex<Option<String>>,
+    }
+
+    let mock_state = Arc::new(EventsMockState {
+        stream_started: Notify::new(),
+        stream_release: Notify::new(),
+        last_mcp_name: std::sync::Mutex::new(None),
+        last_mcp_method: std::sync::Mutex::new(None),
+        last_mcp_param_repo: std::sync::Mutex::new(None),
+    });
+
+    let mock_app = Router::new()
+        .route(
+            "/mcp",
+            post(
+                |State(st): State<Arc<EventsMockState>>,
+                 headers: HeaderMap,
+                 Json(body): Json<serde_json::Value>| async move {
+                    let id = body.get("id").cloned().unwrap_or(serde_json::json!(1));
+                    let method = body
+                        .get("method")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    if let Some(mn) = headers.get("mcp-name").and_then(|v| v.to_str().ok()) {
+                        *st.last_mcp_name.lock().unwrap() = Some(mn.to_owned());
+                    }
+                    if let Some(mm) = headers.get("mcp-method").and_then(|v| v.to_str().ok()) {
+                        *st.last_mcp_method.lock().unwrap() = Some(mm.to_owned());
+                    }
+                    if let Some(mp) = headers.get("mcp-param-repo").and_then(|v| v.to_str().ok()) {
+                        *st.last_mcp_param_repo.lock().unwrap() = Some(mp.to_owned());
+                    }
+
+                    match method {
+                        "initialize" => Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2026-07-28",
+                                "serverInfo": { "name": "events-mcp", "version": "1.0.0" },
+                                "capabilities": {
+                                    "tools": {},
+                                    "extensions": {
+                                        "io.modelcontextprotocol/events": { "listChanged": false }
+                                    }
+                                }
+                            }
+                        }))
+                        .into_response(),
+                        "tools/list" => Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "tools": [] }
+                        }))
+                        .into_response(),
+                        "events/list" => Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "events": [
+                                    {
+                                        "name": "issue.created",
+                                        "title": "Issue created",
+                                        "description": "Emitted when an issue is created",
+                                        "delivery": ["poll", "push", "webhook"],
+                                        "inputSchema": { "type": "object", "properties": { "repo": { "type": "string" } } },
+                                        "payloadSchema": { "type": "object" }
+                                    },
+                                    {
+                                        "name": "secret.audit",
+                                        "title": "Secret audit",
+                                        "description": "Internal audit event",
+                                        "delivery": ["poll", "push", "webhook"],
+                                        "inputSchema": { "type": "object" },
+                                        "payloadSchema": { "type": "object" }
+                                    }
+                                ]
+                            }
+                        }))
+                        .into_response(),
+                        "events/poll" => Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "events": [{
+                                    "eventId": "ev_1",
+                                    "name": body["params"]["name"],
+                                    "timestamp": "2026-12-19T12:00:00Z",
+                                    "data": { "repo": "org/public" }
+                                }],
+                                "cursor": "cur_1",
+                                "truncated": false,
+                                "hasMore": false,
+                                "nextPollMs": 5000
+                            }
+                        }))
+                        .into_response(),
+                        "events/stream" => {
+                            let st_clone = Arc::clone(&st);
+                            let fut = async move {
+                                st_clone.stream_started.notify_one();
+                                st_clone.stream_release.notified().await;
+                                let active = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "notifications/events/active",
+                                    "params": {
+                                        "cursor": "cur_1",
+                                        "truncated": false,
+                                        "heartbeatMs": 15000,
+                                        "_meta": { "io.modelcontextprotocol/subscriptionId": id }
+                                    }
+                                });
+                                let ev = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "notifications/events/event",
+                                    "params": {
+                                        "eventId": "ev_2",
+                                        "name": "issue.created",
+                                        "timestamp": "2026-12-19T12:01:00Z",
+                                        "data": { "repo": "org/public" },
+                                        "cursor": "cur_2",
+                                        "_meta": { "io.modelcontextprotocol/subscriptionId": id }
+                                    }
+                                });
+                                Ok::<Bytes, std::io::Error>(Bytes::from(format!(
+                                    "event: message\ndata: {active}\n\nevent: message\ndata: {ev}\n\n"
+                                )))
+                            };
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(http::header::CONTENT_TYPE, "text/event-stream")
+                                .body(Body::from_stream(futures_util::stream::once(fut)))
+                                .unwrap()
+                        }
+                        "events/subscribe" => Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "id": "sub_1",
+                                "refreshBefore": "2026-12-20T12:00:00Z",
+                                "cursor": "cur_2",
+                                "truncated": false
+                            }
+                        }))
+                        .into_response(),
+                        "events/unsubscribe" => Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {}
+                        }))
+                        .into_response(),
+                        other => Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": format!("unknown method {other}") }
+                        }))
+                        .into_response(),
+                    }
+                },
+            ),
+        )
+        .with_state(Arc::clone(&mock_state));
+
+    let upstream_url = spawn_app(mock_app).await;
+    let (state, _logs) = empty_state(Some("adm"));
+    let gateway = spawn_app(build_router(state)).await;
+    let client = tacive_core::default_http_client().unwrap();
+
+    let sk = SigningKey::from_bytes(&[77u8; 32]);
+    let pk_b64 = URL_SAFE_NO_PAD.encode(sk.verifying_key().as_bytes());
+
+    let put = client
+        .put(format!("{gateway}/__admin/sources/mcp-events"))
+        .header("authorization", "Bearer adm")
+        .json(&serde_json::json!({
+            "connector": "mcp",
+            "settings": {
+                "url": format!("{upstream_url}/mcp"),
+                "allowed_events": ["issue.created"],
+                "allow_event_webhooks": true
+            },
+            "limits": {
+                "max_concurrent": 1,
+                "max_queue_depth": 0
+            },
+            "token_keys": [{ "kid": "k1", "alg": "ed25519", "public_key": pk_b64 }],
+            "policy": {
+                "statements": [
+                    {
+                        "id": "allow_events_list",
+                        "effect": "allow",
+                        "actions": ["mcp:events/list"],
+                        "resources": ["*"]
+                    },
+                    {
+                        "id": "allow_issue_events_public",
+                        "effect": "allow",
+                        "actions": ["mcp:events/poll", "mcp:events/stream"],
+                        "resources": ["event:issue.created"],
+                        "when": {
+                            "mcp.arg.repo": { "eq": "org/public" }
+                        }
+                    },
+                    {
+                        "id": "allow_issue_webhooks_trusted",
+                        "effect": "allow",
+                        "actions": ["mcp:events/subscribe", "mcp:events/unsubscribe"],
+                        "resources": ["event:issue.created"],
+                        "when": {
+                            "mcp.webhook.host": { "eq": "hooks.example.com" }
+                        }
+                    }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), 200);
+
+    // 1. Preflight discovers io.modelcontextprotocol/events and events/list summary.
+    let preflight: serde_json::Value = client
+        .post(format!(
+            "{gateway}/__admin/sources/mcp-events/actions/preflight"
+        ))
+        .header("authorization", "Bearer adm")
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(preflight["supports_events"], true);
+    assert_eq!(preflight["event_count"], 2);
+    assert_eq!(preflight["events"][0]["name"], "issue.created");
+
+    let now_sec = now_ms() / 1000;
+    let rw_tok = mint_access_token(
+        ACCESS_TOKEN_PREFIX,
+        "k1",
+        &sk,
+        &AccessTokenClaims {
+            ses: None,
+            jti: "jti_ev_rw".into(),
+            src: "mcp-events".into(),
+            sub: Some("agent:rw".into()),
+            key_id: Some("k_rw".into()),
+            key_label: None,
+            ro: false,
+            pri: vec![],
+            via: vec![],
+            allow: vec![],
+            iat: now_sec,
+            exp: now_sec + 300,
+        },
+    )
+    .unwrap();
+    let ro_tok = mint_access_token(
+        ACCESS_TOKEN_PREFIX,
+        "k1",
+        &sk,
+        &AccessTokenClaims {
+            ses: None,
+            jti: "jti_ev_ro".into(),
+            src: "mcp-events".into(),
+            sub: Some("agent:ro".into()),
+            key_id: Some("k_ro".into()),
+            key_label: None,
+            ro: true,
+            pri: vec![],
+            via: vec![],
+            allow: vec![],
+            iat: now_sec,
+            exp: now_sec + 300,
+        },
+    )
+    .unwrap();
+
+    // 2. events/list filters allowed_events and strips webhook for read-only callers.
+    let ro_list: serde_json::Value = client
+        .post(format!("{gateway}/mcp-events/mcp"))
+        .bearer_auth(&ro_tok)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "events/list",
+            "params": {}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ro_events = ro_list["result"]["events"].as_array().unwrap();
+    assert_eq!(ro_events.len(), 1);
+    assert_eq!(ro_events[0]["name"], "issue.created");
+    assert_eq!(
+        ro_events[0]["delivery"],
+        serde_json::json!(["poll", "push"]),
+        "read-only callers must not see webhook delivery mode"
+    );
+
+    let rw_list: serde_json::Value = client
+        .post(format!("{gateway}/mcp-events/mcp"))
+        .bearer_auth(&rw_tok)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "events/list",
+            "params": {}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        rw_list["result"]["events"][0]["delivery"],
+        serde_json::json!(["poll", "push", "webhook"])
+    );
+
+    // 3. events/poll rejects mismatched Mcp-Name, enforces mcp.arg.repo, and forwards Mcp-Name.
+    let bad_hdr = client
+        .post(format!("{gateway}/mcp-events/mcp"))
+        .bearer_auth(&ro_tok)
+        .header("mcp-name", "wrong.event")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "events/poll",
+            "params": { "name": "issue.created", "arguments": { "repo": "org/public" } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_hdr.status(), 400);
+
+    let denied_arg = client
+        .post(format!("{gateway}/mcp-events/mcp"))
+        .bearer_auth(&ro_tok)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "events/poll",
+            "params": { "name": "issue.created", "arguments": { "repo": "org/private" } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_arg.status(), 403);
+
+    let bad_method_hdr = client
+        .post(format!("{gateway}/mcp-events/mcp"))
+        .bearer_auth(&ro_tok)
+        .header("mcp-method", "tools/call")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "events/poll",
+            "params": { "name": "issue.created", "arguments": { "repo": "org/public" } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_method_hdr.status(), 400);
+
+    let ok_poll: serde_json::Value = client
+        .post(format!("{gateway}/mcp-events/mcp"))
+        .bearer_auth(&ro_tok)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "events/poll",
+            "params": { "name": "issue.created", "arguments": { "repo": "org/public" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_poll["result"]["cursor"], "cur_1");
+    assert_eq!(
+        mock_state.last_mcp_name.lock().unwrap().as_deref(),
+        Some("issue.created")
+    );
+    assert_eq!(
+        mock_state.last_mcp_method.lock().unwrap().as_deref(),
+        Some("events/poll")
+    );
+
+    let b64_event_name = format!("=?base64?{}?=", STANDARD.encode("issue.created"));
+    let ok_b64_poll: serde_json::Value = client
+        .post(format!("{gateway}/mcp-events/mcp"))
+        .bearer_auth(&ro_tok)
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "events/poll")
+        .header("mcp-name", &b64_event_name)
+        .header("mcp-param-repo", "org/public")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 51,
+            "method": "events/poll",
+            "params": { "name": "issue.created", "arguments": { "repo": "org/public" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_b64_poll["result"]["cursor"], "cur_1");
+    assert_eq!(
+        mock_state.last_mcp_name.lock().unwrap().as_deref(),
+        Some(b64_event_name.as_str())
+    );
+    assert_eq!(
+        mock_state.last_mcp_param_repo.lock().unwrap().as_deref(),
+        Some("org/public")
+    );
+
+    // 4. events/stream holds Governor slot while SSE stream is active and relays frames.
+    let client_for_stream = client.clone();
+    let gw_for_stream = gateway.clone();
+    let tok_for_stream = ro_tok.clone();
+    let stream_task = tokio::spawn(async move {
+        let resp = client_for_stream
+            .post(format!("{gw_for_stream}/mcp-events/mcp"))
+            .bearer_auth(&tok_for_stream)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "events/stream",
+                "params": { "name": "issue.created", "arguments": { "repo": "org/public" } }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers()
+                .get("x-accel-buffering")
+                .and_then(|v| v.to_str().ok()),
+            Some("no")
+        );
+        resp.text().await.unwrap()
+    });
+    mock_state.stream_started.notified().await;
+    let contended = client
+        .post(format!("{gateway}/mcp-events/mcp"))
+        .bearer_auth(&ro_tok)
+        .header("x-tacive-no-queue", "1")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "events/poll",
+            "params": { "name": "issue.created", "arguments": { "repo": "org/public" } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        contended.status(),
+        429,
+        "active SSE events/stream must hold Governor slot"
+    );
+    mock_state.stream_release.notify_one();
+    let sse_body = stream_task.await.unwrap();
+    assert!(sse_body.contains("notifications/events/active"));
+    assert!(sse_body.contains("notifications/events/event"));
+
+    // 5. events/subscribe enforces read-only, HTTPS URL, and mcp.webhook.host policy.
+    let ro_sub = client
+        .post(format!("{gateway}/mcp-events/mcp"))
+        .bearer_auth(&ro_tok)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "events/subscribe",
+            "params": {
+                "name": "issue.created",
+                "delivery": {
+                    "mode": "webhook",
+                    "url": "https://hooks.example.com/mcp",
+                    "secret": "whsec_MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_sub.status(), 403);
+
+    let insecure_sub = client
+        .post(format!("{gateway}/mcp-events/mcp"))
+        .bearer_auth(&rw_tok)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "events/subscribe",
+            "params": {
+                "name": "issue.created",
+                "delivery": {
+                    "mode": "webhook",
+                    "url": "http://hooks.example.com/mcp",
+                    "secret": "whsec_MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(insecure_sub.status(), 400);
+
+    let wrong_host_sub = client
+        .post(format!("{gateway}/mcp-events/mcp"))
+        .bearer_auth(&rw_tok)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "events/subscribe",
+            "params": {
+                "name": "issue.created",
+                "delivery": {
+                    "mode": "webhook",
+                    "url": "https://evil.example.com/mcp",
+                    "secret": "whsec_MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_host_sub.status(), 403);
+
+    let short_secret_sub = client
+        .post(format!("{gateway}/mcp-events/mcp"))
+        .bearer_auth(&rw_tok)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "events/subscribe",
+            "params": {
+                "name": "issue.created",
+                "delivery": {
+                    "mode": "webhook",
+                    "url": "https://hooks.example.com/mcp",
+                    "secret": "whsec_dG9vc2hvcnQ="
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(short_secret_sub.status(), 400);
+
+    let missing_mode_sub = client
+        .post(format!("{gateway}/mcp-events/mcp"))
+        .bearer_auth(&rw_tok)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "events/subscribe",
+            "params": {
+                "name": "issue.created",
+                "delivery": {
+                    "url": "https://hooks.example.com/mcp",
+                    "secret": "whsec_MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_mode_sub.status(), 400);
+
+    let ok_sub: serde_json::Value = client
+        .post(format!("{gateway}/mcp-events/mcp"))
+        .bearer_auth(&rw_tok)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "events/subscribe",
+            "params": {
+                "name": "issue.created",
+                "delivery": {
+                    "mode": "webhook",
+                    "url": "https://hooks.example.com/mcp",
+                    "secret": "whsec_MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_sub["result"]["id"], "sub_1");
+
+    let ok_unsub = client
+        .post(format!("{gateway}/mcp-events/mcp"))
+        .bearer_auth(&rw_tok)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "events/unsubscribe",
+            "params": {
+                "name": "issue.created",
+                "delivery": {
+                    "url": "https://hooks.example.com/mcp"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_unsub.status(), 200);
 }

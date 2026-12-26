@@ -417,6 +417,8 @@ mod tests {
                 pin_mode: McpPinMode::Tofu,
                 pinned_tools: BTreeMap::new(),
                 allowed_tools: None,
+                allowed_events: None,
+                allow_event_webhooks: true,
                 tool_list_cache_ttl_secs: 60,
                 auth_header: None,
                 auth_prefix: None,

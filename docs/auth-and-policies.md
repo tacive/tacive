@@ -124,7 +124,7 @@ resources = ["tool:create_issue"]
 |---|---|---|---|
 | **HTTP** | `http:GET`, `http:POST`, `http:*` | Normalized decoded path (`/v1/orders/42`) | `http.method`, `http.path`, `http.query.<k>`, `http.header.<k>`, `http.json.<field>` (when referenced by policy), `request.body_bytes` |
 | **SQL** | `sql:select`, `sql:insert`, `sql:update`, `sql:delete`, `sql:*` | Qualified table (`public.orders`) for every referenced table | `sql.op`, `sql.dialect`, `sql.read_only` |
-| **MCP** | `mcp:initialize`, `mcp:tools/list`, `mcp:tools/call` | `*` or `tool:<name>` | `mcp.method`, `mcp.tool`, `mcp.arg.<field>` (deferred during `tools/list` discovery, enforced strictly on `tools/call`) |
+| **MCP** | `mcp:initialize`, `mcp:tools/list`, `mcp:tools/call`, `mcp:events/list`, `mcp:events/poll`, `mcp:events/stream`, `mcp:events/subscribe`, `mcp:events/unsubscribe` | `*`, `tool:<name>`, or `event:<name>` | `mcp.method`, `mcp.tool`, `mcp.event`, `mcp.webhook.url`, `mcp.webhook.host`, `mcp.arg.<field>` (deferred during `tools/list` / `events/list` discovery, enforced strictly on calls and subscriptions) |
 | **Common** | — | — | `caller.subject`, `caller.key_label`, `caller.ip`, `caller.read_only`, plus flattened JWT claims (`jwt.*`) |
 
 ### Security Hardening in Policy Evaluation
