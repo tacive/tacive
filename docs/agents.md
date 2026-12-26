@@ -9,7 +9,7 @@ Use this guide when an AI coding agent has the `tacive` CLI installed and needs 
 1. **Initialize the workspace:**
    ```bash
    tacive init --yes
-   # Or omit the starter `httpbin` playground source:
+   # Or omit the starter `echo` playground source:
    tacive init --yes --no-playground
    ```
    This generates `.env` (`0600` with `TACIVE_ADMIN_TOKEN`, `TACIVE_MCP_TOKEN`, `TACIVE_CREDENTIALS_KEY`, `TACIVE_URL`), `tacive.toml`, and `.gitignore` entries.

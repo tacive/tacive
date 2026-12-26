@@ -411,7 +411,7 @@ mod tests {
     fn base_args(action: &str, resource: &str) -> ExplainArgs {
         let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tacive.example.toml");
         ExplainArgs {
-            source: Some("httpbin".to_owned()),
+            source: Some("echo".to_owned()),
             action: Some(action.to_owned()),
             resources: vec![resource.to_owned()],
             attrs: Vec::new(),
