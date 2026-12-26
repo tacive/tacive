@@ -108,7 +108,7 @@ cargo run -- connectors
 # 2. Validate the example config (connectors, sources, sidecars, policies, limits)
 cargo run -- check --config ./tacive.example.toml
 
-# 3. Start the example runtime (loads httpbin playground + admin API on 127.0.0.1:8080)
+# 3. Start the example runtime (loads echo.tacive.com playground + admin API on 127.0.0.1:8080)
 cargo run -- serve --config ./tacive.example.toml
 ```
 
@@ -119,21 +119,22 @@ In a second terminal, try out the runtime:
 curl http://127.0.0.1:8080/healthz
 curl -H "Authorization: Bearer dev-admin-token" http://127.0.0.1:8080/__admin/health
 
-# Governed HTTP request + pre-Governor response cache (MISS then HIT)
-curl -i http://127.0.0.1:8080/httpbin/get
-curl -i http://127.0.0.1:8080/httpbin/get
+# Governed HTTP request + pre-Governor response cache (MISS then HIT with identical nonce)
+curl -i http://127.0.0.1:8080/echo/get
+curl -i http://127.0.0.1:8080/echo/cache/60
+curl -i http://127.0.0.1:8080/echo/cache/60
 
 # Mini-IAM policy blocks DELETE pre-Governor (returns 403 policy_denied)
-curl -i -X DELETE http://127.0.0.1:8080/httpbin/delete
+curl -i -X DELETE http://127.0.0.1:8080/echo/delete
 
 # Explain why a rule allows or denies a request
-curl -X POST http://127.0.0.1:8080/__admin/sources/httpbin/policy/explain \
+curl -X POST http://127.0.0.1:8080/__admin/sources/echo/policy/explain \
   -H "Authorization: Bearer dev-admin-token" \
   -H "Content-Type: application/json" \
   -d '{"action":"http:DELETE","resource":"/delete"}'
 
 # Inspect live Governor stats & registered connectors
-curl -H "Authorization: Bearer dev-admin-token" http://127.0.0.1:8080/__admin/sources/httpbin
+curl -H "Authorization: Bearer dev-admin-token" http://127.0.0.1:8080/__admin/sources/echo
 curl -H "Authorization: Bearer dev-admin-token" http://127.0.0.1:8080/__admin/connectors
 ```
 
@@ -167,7 +168,7 @@ cargo run -- keygen
 
 # Mint a short-lived read-only token scoped to a source
 cargo run -- token mint \
-  --source httpbin \
+  --source echo \
   --private-key "<PRIVATE_KEY>" \
   --subject "agent:demo" \
   --read-only

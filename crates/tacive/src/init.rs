@@ -15,7 +15,7 @@ use crate::term::TermStyle;
 
 const INIT_AFTER_LONG_HELP: &str = "\
 Examples:
-  tacive init --yes                  Non-interactive setup with starter httpbin source
+  tacive init --yes                  Non-interactive setup with starter echo playground source
   tacive init --yes --no-playground  Non-interactive setup with an empty sources map
 
 Note for agents:
@@ -33,7 +33,7 @@ pub struct InitArgs {
     #[arg(short, long, default_value = "127.0.0.1:8080")]
     pub listen: String,
 
-    /// Skip generating the starter `httpbin` playground source in tacive.toml.
+    /// Skip generating the starter `echo` playground source in tacive.toml.
     #[arg(long)]
     pub no_playground: bool,
 
@@ -70,7 +70,7 @@ pub fn run_init(mut args: InitArgs) -> anyhow::Result<()> {
             let listen = p
                 .input("Listen address", Some(&args.listen), true, None)?
                 .unwrap_or_else(|| args.listen.clone());
-            let pg = p.confirm("Include starter `httpbin` playground source?", true)?;
+            let pg = p.confirm("Include starter `echo` playground source?", true)?;
             Ok((listen, pg))
         })?;
         args.listen = listen;
@@ -177,7 +177,7 @@ pub fn run_init(mut args: InitArgs) -> anyhow::Result<()> {
         println!(
             "    {} {} {}",
             s.arrow(),
-            s.cyan(&format!("curl -s http://{}/httpbin/get", args.listen)),
+            s.cyan(&format!("curl -s http://{}/echo/get", args.listen)),
             s.dim("| head")
         );
     }
@@ -348,24 +348,24 @@ fn render_starter_config(listen: &str, include_playground: bool) -> String {
     if include_playground {
         out.push_str(&format!(
             "\n\
-             # Starter unauthenticated HTTP source (try `curl http://{listen}/httpbin/get`).\n\
+             # Starter unauthenticated HTTP source (try `curl http://{listen}/echo/get`).\n\
              # Run `tacive add` to configure authenticated APIs, Postgres, MySQL, or MCP sources.\n\
-             [sources.httpbin]\n\
+             [sources.echo]\n\
              handler = \"http\"\n\
-             origin = \"https://httpbin.org\"\n\
+             origin = \"https://echo.tacive.com\"\n\
              allow_anonymous = true\n\
              \n\
-             [sources.httpbin.limits]\n\
+             [sources.echo.limits]\n\
              max_concurrent = 10\n\
              max_queue_depth = 50\n\
              queue_timeout_ms = 5000\n\
              \n\
-             [sources.httpbin.cache]\n\
+             [sources.echo.cache]\n\
              enabled = true\n\
              max_ttl_secs = 60\n\
              \n\
-             [sources.httpbin.policy]\n\
-             allow = [\"GET /get\", \"GET /status/*\"]\n\
+             [sources.echo.policy]\n\
+             allow = [\"GET /get\", \"GET /status/*\", \"GET /cache/*\", \"GET /throttle\"]\n\
              deny = [\"DELETE /**\"]\n"
         ));
     }
@@ -505,10 +505,10 @@ mod tests {
         assert_eq!(cfg.listen, "127.0.0.1:9090");
         assert_eq!(cfg.mcp.token_env.as_deref(), Some("TACIVE_MCP_TOKEN"));
         assert!(cfg.mcp.allow_admin_token);
-        assert!(cfg.sources.contains_key("httpbin"));
-        let httpbin = cfg.sources.get("httpbin").expect("httpbin source");
-        assert_eq!(httpbin.origin.as_deref(), Some("https://httpbin.org"));
-        assert!(httpbin.allow_anonymous);
+        assert!(cfg.sources.contains_key("echo"));
+        let echo = cfg.sources.get("echo").expect("echo source");
+        assert_eq!(echo.origin.as_deref(), Some("https://echo.tacive.com"));
+        assert!(echo.allow_anonymous);
 
         let env_raw = fs::read_to_string(&summary.env_path).expect("read .env");
         let parsed = parse_dotenv_lines(&env_raw);
@@ -546,7 +546,7 @@ mod tests {
         let state = rt
             .block_on(cfg.build_state(Some(&dir), None))
             .expect("generated config builds full AppState cleanly");
-        assert_eq!(state.sources.ids(), vec!["httpbin".to_owned()]);
+        assert_eq!(state.sources.ids(), vec!["echo".to_owned()]);
 
         let url = parsed
             .iter()

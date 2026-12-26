@@ -4847,9 +4847,9 @@ async fn health_endpoints_and_example_config_load_cleanly() {
     assert_eq!(admin_json["resolver"], "path");
     assert_eq!(admin_json["sources"], 3);
 
-    // Example httpbin policy blocks DELETE pre-Governor
+    // Example echo policy blocks DELETE pre-Governor
     let del = client
-        .delete(format!("{gateway}/httpbin/delete"))
+        .delete(format!("{gateway}/echo/delete"))
         .send()
         .await
         .unwrap();
