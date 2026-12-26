@@ -352,7 +352,7 @@ fn render_starter_config(listen: &str, include_playground: bool) -> String {
              # Run `tacive add` to configure authenticated APIs, Postgres, MySQL, or MCP sources.\n\
              [sources.echo]\n\
              handler = \"http\"\n\
-             origin = \"https://echo.tacive.com\"\n\
+             origin = \"https://echo.tacive.cloud\"\n\
              allow_anonymous = true\n\
              \n\
              [sources.echo.limits]\n\
@@ -507,7 +507,7 @@ mod tests {
         assert!(cfg.mcp.allow_admin_token);
         assert!(cfg.sources.contains_key("echo"));
         let echo = cfg.sources.get("echo").expect("echo source");
-        assert_eq!(echo.origin.as_deref(), Some("https://echo.tacive.com"));
+        assert_eq!(echo.origin.as_deref(), Some("https://echo.tacive.cloud"));
         assert!(echo.allow_anonymous);
 
         let env_raw = fs::read_to_string(&summary.env_path).expect("read .env");
