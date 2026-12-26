@@ -29,7 +29,7 @@ max_files = 5
 # ---------------------------------------------------------------------------
 [sources.echo]
 handler = "http"
-origin = "https://echo.tacive.com"
+origin = "https://echo.tacive.cloud"
 allow_anonymous = true
 
 [sources.echo.limits]
