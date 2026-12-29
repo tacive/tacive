@@ -147,6 +147,7 @@ pub struct Vault {
     http: reqwest::Client,
     token_cache: RwLock<HashMap<String, CachedToken>>,
     locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    secret_ref_resolver: Option<Arc<crate::tunnel::SecretRefResolver>>,
 }
 
 impl Vault {
@@ -157,7 +158,21 @@ impl Vault {
             http,
             token_cache: RwLock::new(HashMap::new()),
             locks: std::sync::Mutex::new(HashMap::new()),
+            secret_ref_resolver: None,
         }
+    }
+
+    /// Opt in to resolving `env:`, `file:`, `aws-secretsmanager:`, and `gcp-secretmanager:`
+    /// references on demand when reading secrets from this Vault.
+    ///
+    /// Multi-tenant servers MUST leave this unset (`None`) so tenant-supplied secret values
+    /// are never resolved against the host environment or host cloud IAM identity.
+    pub fn with_secret_ref_resolver(
+        mut self,
+        resolver: Arc<crate::tunnel::SecretRefResolver>,
+    ) -> Self {
+        self.secret_ref_resolver = Some(resolver);
+        self
     }
 
     pub fn ephemeral(http: reqwest::Client) -> anyhow::Result<Self> {
@@ -198,6 +213,18 @@ impl Vault {
             .sealer
             .unseal_json(&key, &blob)
             .map_err(vault_crypto_err)?;
+        if let Some(resolver) = &self.secret_ref_resolver
+            && crate::tunnel::has_secret_refs(&value)
+        {
+            let resolved = resolver.resolve_value(&value).await.map_err(|err| {
+                HandlerError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "secret_ref_error",
+                    err.safe_message(),
+                )
+            })?;
+            return Ok(Some(resolved));
+        }
         Ok(Some(value))
     }
 

@@ -2448,6 +2448,7 @@ async fn auth_provider_oidc_jwks_keyless_rotation_and_custom_plugin() {
         .collect();
     assert!(slugs.contains(&"oidc-jwks"));
     assert!(slugs.contains(&"cloudflare-access"));
+    assert!(slugs.contains(&"claude-self-hosted"));
     assert!(slugs.contains(&"tailscale-mock"));
 
     // Part A: Keyless OIDC JWKS in `alternative` mode + key rotation
@@ -7304,4 +7305,366 @@ async fn mcp_handler_governs_and_proxies_mcp_events() {
         .await
         .unwrap();
     assert_eq!(ok_unsub.status(), 200);
+}
+
+#[tokio::test]
+async fn claude_self_hosted_jwt_and_cloud_identity_end_to_end() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ring::rand::SystemRandom;
+    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
+
+    // 1. Spin up mock Anthropic JWKS + mock upstream + mock AWS Secrets Manager / GCP Metadata
+    let rng = SystemRandom::new();
+    let pkcs8 =
+        EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).expect("P-256 key");
+    let kp =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let pub_bytes = kp.public_key().as_ref();
+    let jwks_body = serde_json::json!({
+        "keys": [{
+            "kty": "EC",
+            "crv": "P-256",
+            "kid": "anthropic-ccr-1",
+            "use": "sig",
+            "alg": "ES256",
+            "x": URL_SAFE_NO_PAD.encode(&pub_bytes[1..33]),
+            "y": URL_SAFE_NO_PAD.encode(&pub_bytes[33..65]),
+        }]
+    });
+
+    let mock_srv = Router::new()
+        .route(
+            "/v1/code/.well-known/jwks.json",
+            get({
+                let jwks = jwks_body.clone();
+                move || {
+                    let body = jwks.clone();
+                    async move { Json(body) }
+                }
+            }),
+        )
+        .route(
+            "/v1/orders",
+            get(|headers: axum::http::HeaderMap| async move {
+                Json(serde_json::json!({
+                    "auth": headers.get("authorization").and_then(|v| v.to_str().ok()),
+                    "amzDate": headers.get("x-amz-date").and_then(|v| v.to_str().ok()),
+                }))
+            }),
+        )
+        .route(
+            "/aws-sm",
+            post(|headers: axum::http::HeaderMap| async move {
+                assert_eq!(
+                    headers.get("x-amz-target").and_then(|v| v.to_str().ok()),
+                    Some("secretsmanager.GetSecretValue")
+                );
+                Json(serde_json::json!({
+                    "SecretString": r#"{"token":"sm-secret-bearer-42"}"#
+                }))
+            }),
+        )
+        .route(
+            "/computeMetadata/v1/instance/service-accounts/default/token",
+            get(|| async {
+                Json(serde_json::json!({
+                    "access_token": "ya29.gcp-test-access",
+                    "expires_in": 3600
+                }))
+            }),
+        );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_srv).await;
+    });
+
+    let cloud_env = std::collections::HashMap::from([
+        ("AWS_ACCESS_KEY_ID".to_owned(), "AKIAINTEGRATION".to_owned()),
+        (
+            "AWS_SECRET_ACCESS_KEY".to_owned(),
+            "integration-secret-key".to_owned(),
+        ),
+        ("AWS_REGION".to_owned(), "us-east-1".to_owned()),
+        (
+            "AWS_SECRETSMANAGER_ENDPOINT_URL".to_owned(),
+            format!("http://{mock_addr}/aws-sm"),
+        ),
+        ("GCE_METADATA_HOST".to_owned(), mock_addr.to_string()),
+    ]);
+    let cloud_rt = Arc::new(
+        tacive_core::CloudIdentityRuntime::with_env_lookup(Arc::new(move |k| {
+            cloud_env.get(k).cloned()
+        }))
+        .unwrap(),
+    );
+
+    let logs = Arc::new(MemoryAccessLogSink::default());
+    let http_client = reqwest::Client::new();
+    let vault = Arc::new(
+        Vault::new(
+            tacive_core::vault::SecretSealer::ephemeral().unwrap(),
+            Arc::new(tacive_core::vault::MemoryVaultStore::default()),
+            http_client.clone(),
+        )
+        .with_secret_ref_resolver(Arc::new(tacive_core::SecretRefResolver::new(Some(
+            Arc::clone(&cloud_rt),
+        )))),
+    );
+    let connectors = Arc::new(ConnectorRegistry::with_official());
+    let auth_providers = Arc::new(AuthProviderRegistry::with_official());
+    let sidecars = Arc::new(tacive_core::SidecarRegistry::new());
+    let cache: Arc<dyn tacive_sdk::ResponseCache> = Arc::new(MemoryResponseCache::new());
+    let capacity: Arc<dyn tacive_sdk::CapacityCoordinator> =
+        Arc::new(MemoryCapacityCoordinator::new());
+
+    // Source A: Claude self-hosted JWT inbound auth + AWS Secrets Manager outbound Bearer ref
+    let cfg_claude: tacive_core::SourceConfig = serde_json::from_value(serde_json::json!({
+        "origin": format!("http://{mock_addr}"),
+        "auth": { "type": "bearer" },
+        "secret": { "token": "aws-secretsmanager:prod/orders#token" },
+        "auth_providers": [{
+            "provider": "claude-self-hosted",
+            "mode": "alternative",
+            "settings": {
+                "environment_id": "ccpool_prod01",
+                "org_id": "org_acme",
+                "require_user_creator": true,
+                "jwks_url": format!("http://{mock_addr}/v1/code/.well-known/jwks.json")
+            }
+        }],
+        "policy": {
+            "statements": [{
+                "effect": "allow",
+                "actions": ["http:GET"],
+                "resources": ["/v1/orders"],
+                "when": {
+                    "jwt.ccr:pool_id": { "eq": "ccpool_prod01" },
+                    "jwt.act.sub": { "prefix": "user:" }
+                }
+            }]
+        }
+    }))
+    .unwrap();
+    let entry_claude = tacive_core::build_source_entry_with_cloud_identity(
+        "claude-orders",
+        &cfg_claude,
+        &connectors,
+        &auth_providers,
+        &sidecars,
+        &http_client,
+        &vault,
+        Arc::clone(&cache),
+        Arc::clone(&capacity),
+        None,
+        false,
+        Some(&cloud_rt),
+    )
+    .await
+    .unwrap();
+
+    // Source B: Ambient AWS IAM SigV4 signing + Source C: Ambient GCP access token
+    let cfg_aws: tacive_core::SourceConfig = serde_json::from_value(serde_json::json!({
+        "origin": format!("http://{mock_addr}"),
+        "allow_anonymous": true,
+        "auth": {
+            "type": "aws_sigv4",
+            "region": "us-east-1",
+            "service": "s3",
+            "use_ambient_identity": true
+        }
+    }))
+    .unwrap();
+    let entry_aws = tacive_core::build_source_entry_with_cloud_identity(
+        "aws-iam-src",
+        &cfg_aws,
+        &connectors,
+        &auth_providers,
+        &sidecars,
+        &http_client,
+        &vault,
+        Arc::clone(&cache),
+        Arc::clone(&capacity),
+        None,
+        false,
+        Some(&cloud_rt),
+    )
+    .await
+    .unwrap();
+
+    let cfg_gcp: tacive_core::SourceConfig = serde_json::from_value(serde_json::json!({
+        "origin": format!("http://{mock_addr}"),
+        "allow_anonymous": true,
+        "auth": {
+            "type": "gcp_access_token",
+            "scopes": ["https://www.googleapis.com/auth/bigquery.readonly"]
+        }
+    }))
+    .unwrap();
+    let entry_gcp = tacive_core::build_source_entry_with_cloud_identity(
+        "gcp-wi-src",
+        &cfg_gcp,
+        &connectors,
+        &auth_providers,
+        &sidecars,
+        &http_client,
+        &vault,
+        Arc::clone(&cache),
+        Arc::clone(&capacity),
+        None,
+        false,
+        Some(&cloud_rt),
+    )
+    .await
+    .unwrap();
+
+    // Dynamic HTTP admin mutation guard MUST reject secret refs & ambient cloud identity
+    assert!(cfg_claude.reject_env_indirection().is_err());
+    assert!(cfg_aws.reject_env_indirection().is_err());
+    assert!(cfg_gcp.reject_env_indirection().is_err());
+
+    let sources = SourceRegistry::new();
+    sources.upsert(Arc::new(entry_claude));
+    sources.upsert(Arc::new(entry_aws));
+    sources.upsert(Arc::new(entry_gcp));
+
+    let state = Arc::new(AppState {
+        resolver: ResolverMode::Path,
+        sources,
+        connectors,
+        auth_providers,
+        sidecars,
+        vault,
+        response_cache: cache,
+        capacity,
+        http_client: http_client.clone(),
+        oauth_connect: Arc::new(tacive_core::OAuthConnectEngine::new()),
+        public_base_url: None,
+        log_sink: Arc::clone(&logs) as _,
+        log_batcher: None,
+        log_store: None,
+        live_hub: Arc::new(LiveMetricsHub::new()),
+        admin_token: Some("adm".to_owned()),
+        mcp_auth: Arc::new(tacive_core::TokenMcpAuthVerifier::default()),
+        mcp_metrics: Arc::new(tacive_core::McpServerMetrics::new(false)),
+    });
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(gw_listener, build_router(state)).await;
+    });
+    let gw = format!("http://{gw_addr}");
+
+    // Mint a valid sk-ant-cc-... ES256 Claude self-hosted session JWT
+    let now_sec = now_ms() / 1000;
+    let hdr_b64 = URL_SAFE_NO_PAD.encode(
+        serde_json::to_vec(&serde_json::json!({
+            "alg": "ES256",
+            "typ": "JWT",
+            "kid": "anthropic-ccr-1"
+        }))
+        .unwrap(),
+    );
+    let pay_b64 = URL_SAFE_NO_PAD.encode(
+        serde_json::to_vec(&serde_json::json!({
+            "iss": "ccr",
+            "sub": "ccr:session:cse_99live",
+            "aud": ["anthropic-api", "ccpool_prod01"],
+            "iat": now_sec.saturating_sub(5),
+            "exp": now_sec + 3600,
+            "jti": "jti_live_1",
+            "ccr:role": "session_worker",
+            "ccr:session_id": "cse_99live",
+            "ccr:pool_id": "ccpool_prod01",
+            "ccr:org_id": "org_acme",
+            "act": { "sub": "user:user_maya", "email": "maya@acme.test" }
+        }))
+        .unwrap(),
+    );
+    let signing_input = format!("{hdr_b64}.{pay_b64}");
+    let sig = kp.sign(&rng, signing_input.as_bytes()).unwrap();
+    let claude_tok = format!(
+        "sk-ant-cc-{signing_input}.{}",
+        URL_SAFE_NO_PAD.encode(sig.as_ref())
+    );
+
+    // Claude self-hosted request succeeds, injects AWS Secrets Manager token, and logs session ID
+    let r = http_client
+        .get(format!("{gw}/claude-orders/v1/orders"))
+        .bearer_auth(&claude_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["auth"], "Bearer sm-secret-bearer-42");
+
+    let snap = logs.snapshot();
+    assert!(snap.iter().any(|e| {
+        e["sourceId"] == "claude-orders"
+            && e["subject"] == "user:user_maya"
+            && e["attrs"]["session"] == "cse_99live"
+    }));
+
+    // Ambient AWS IAM SigV4 source signs upstream request
+    let r_aws: serde_json::Value = http_client
+        .get(format!("{gw}/aws-iam-src/v1/orders"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        r_aws["auth"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("AWS4-HMAC-SHA256 Credential=AKIAINTEGRATION/")
+    );
+    assert!(r_aws["amzDate"].is_string());
+
+    // Ambient GCP Workload Identity source injects Bearer access token
+    let r_gcp: serde_json::Value = http_client
+        .get(format!("{gw}/gcp-wi-src/v1/orders"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_gcp["auth"], "Bearer ya29.gcp-test-access");
+
+    // Dynamic HTTP admin API rejects ambient cloud identity and secret refs (422)
+    let bad_admin_iam = http_client
+        .put(format!("{gw}/__admin/sources/evil-iam"))
+        .bearer_auth("adm")
+        .json(&serde_json::json!({
+            "origin": format!("http://{mock_addr}"),
+            "allow_anonymous": true,
+            "auth": {
+                "type": "aws_sigv4",
+                "region": "us-east-1",
+                "service": "s3",
+                "use_ambient_identity": true
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_admin_iam.status(), 422);
+
+    let bad_admin_sm = http_client
+        .put(format!("{gw}/__admin/sources/evil-sm"))
+        .bearer_auth("adm")
+        .json(&serde_json::json!({
+            "origin": format!("http://{mock_addr}"),
+            "allow_anonymous": true,
+            "auth": { "type": "bearer" },
+            "secret": { "token": "aws-secretsmanager:prod/orders#token" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_admin_sm.status(), 422);
 }

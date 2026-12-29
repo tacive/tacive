@@ -50,8 +50,9 @@ Drop one entry into your client's `mcp.json` (zero daemon required locally):
 
 ## Why tacive?
 
-- **Zero credential exposure:** Agents never see database passwords, API keys, or OAuth2 refresh tokens. Secrets stay sealed in an AES-256-GCM Vault and are injected only at the edge (caller `Authorization` headers are always stripped).
+- **Zero credential exposure, cloud-native custody:** Agents never see database passwords, API keys, or OAuth2 refresh tokens. Seal secrets in an AES-256-GCM Vault, resolve them on demand from `env:`, `file:`, `aws-secretsmanager:`, or `gcp-secretmanager:`, or sign outbound HTTPS calls directly with AWS IAM (EKS Pod Identity / IRSA / IMDSv2) or GCP Workload Identity—caller `Authorization` headers are always stripped.
 - **Read-only & least-privilege guardrails:** SQL AST inspection (`sqlparser`) + database `READ ONLY` transactions block writes and mutating CTEs before a connection is touched; Mini-IAM policies enforce per-route, per-table, and per-tool rules; MCP schema pinning (`tofu` / `strict`) blocks tool rug-pulls.
+- **Every agent, runs anywhere:** One governed gateway for Claude Code (local CLI and self-hosted environments), Cursor, ChatGPT, Codex, and internal apps—run on a laptop or completely self-contained inside your VPC.
 - **Runaway-loop & rate-limit protection:** Per-source FIFO concurrency Governors with AIMD adaptive throttling and shared org capacity groups prevent agent loops from causing `429` storms or exhausting DB pools.
 - **One interface for agents & apps:** Exposes all configured databases, APIs, and MCP servers through a single governed MCP server (`POST /mcp` or `tacive mcp serve` over stdio) and HTTP gateway, with rotating JSONL audit logs and a live `tacive top` terminal UI.
 

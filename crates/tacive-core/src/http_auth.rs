@@ -2,6 +2,7 @@
 //! shared across both plain `handler = "http"` sources and declarative `.toml` connectors.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -13,6 +14,8 @@ use ring::digest::{SHA256, digest};
 use ring::hmac::{HMAC_SHA256, Key, sign};
 use serde::{Deserialize, Serialize};
 use tacive_sdk::{HandlerError, HttpHooks, OutboundHttp, RequestCtx};
+
+use crate::cloud_identity::{CloudIdentityRuntime, ensure_tls_for_cloud_identity};
 
 /// Standard outbound HTTP authentication modes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,11 +52,48 @@ pub enum HttpOutboundAuth {
         service: String,
         #[serde(default)]
         unsigned_payload: bool,
+        /// When `true`, sign requests using the host/pod's ambient AWS IAM identity
+        /// (EKS Pod Identity, IRSA, ECS task role, EC2 IMDSv2) instead of static Vault keys.
+        #[serde(default)]
+        use_ambient_identity: bool,
+    },
+    /// Attach a Google Cloud OAuth 2.0 access token from the host/pod's Workload Identity
+    /// or `GOOGLE_APPLICATION_CREDENTIALS` service account.
+    #[serde(rename = "gcp_access_token")]
+    GcpAccessToken {
+        #[serde(default)]
+        scopes: Vec<String>,
+        #[serde(default)]
+        header: Option<String>,
+        #[serde(default)]
+        prefix: Option<String>,
+    },
+    /// Attach a Google Cloud OIDC ID token (for Cloud Run, IAP, or audience-verified services).
+    #[serde(rename = "gcp_id_token")]
+    GcpIdToken {
+        #[serde(default)]
+        audience: Option<String>,
+        #[serde(default)]
+        header: Option<String>,
+        #[serde(default)]
+        prefix: Option<String>,
     },
 }
 
 impl HttpOutboundAuth {
-    /// Validate configured header names, placement options, and SigV4 parameters.
+    /// Returns `true` if this auth mode draws credentials from the host's ambient cloud IAM identity.
+    pub const fn uses_ambient_cloud_identity(&self) -> bool {
+        matches!(
+            self,
+            HttpOutboundAuth::AwsSigV4 {
+                use_ambient_identity: true,
+                ..
+            } | HttpOutboundAuth::GcpAccessToken { .. }
+                | HttpOutboundAuth::GcpIdToken { .. }
+        )
+    }
+
+    /// Validate configured header names, placement options, and cloud auth parameters.
     pub fn validate(&self) -> Result<(), String> {
         match self {
             HttpOutboundAuth::None | HttpOutboundAuth::Basic => Ok(()),
@@ -104,6 +144,42 @@ impl HttpOutboundAuth {
                 }
                 Ok(())
             }
+            HttpOutboundAuth::GcpAccessToken { header, scopes, .. } => {
+                if let Some(h) = header {
+                    parse_valid_header_name(h)?;
+                }
+                for scope in scopes {
+                    let s = scope.trim();
+                    if s.is_empty()
+                        || s.bytes()
+                            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                    {
+                        return Err("gcp_access_token `scopes` entries must be non-empty without whitespace".to_owned());
+                    }
+                }
+                Ok(())
+            }
+            HttpOutboundAuth::GcpIdToken {
+                audience, header, ..
+            } => {
+                if let Some(h) = header {
+                    parse_valid_header_name(h)?;
+                }
+                if let Some(aud) = audience {
+                    let trimmed = aud.trim();
+                    if trimmed.is_empty()
+                        || trimmed
+                            .bytes()
+                            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                    {
+                        return Err(
+                            "gcp_id_token `audience` must be non-empty without whitespace"
+                                .to_owned(),
+                        );
+                    }
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -131,6 +207,7 @@ struct AwsSigV4Secret {
 pub struct HttpAuthHooks {
     auth: HttpOutboundAuth,
     default_headers: Vec<(HeaderName, HeaderValue)>,
+    cloud_identity: Option<Arc<CloudIdentityRuntime>>,
 }
 
 impl HttpAuthHooks {
@@ -149,7 +226,16 @@ impl HttpAuthHooks {
         Ok(Self {
             auth,
             default_headers: parsed_headers,
+            cloud_identity: None,
         })
+    }
+
+    /// Opt in to ambient AWS/GCP workload identity resolution for this source.
+    ///
+    /// Multi-tenant servers MUST NOT attach a host cloud identity runtime here.
+    pub fn with_cloud_identity(mut self, cloud_identity: Arc<CloudIdentityRuntime>) -> Self {
+        self.cloud_identity = Some(cloud_identity);
+        self
     }
 }
 
@@ -251,32 +337,116 @@ impl HttpHooks for HttpAuthHooks {
                 region,
                 service,
                 unsigned_payload,
+                use_ambient_identity,
             } => {
-                let secret: AwsSigV4Secret = ctx.secret().await?;
-                if secret.access_key_id.trim().is_empty()
-                    || secret.secret_access_key.trim().is_empty()
-                {
-                    return Err(HandlerError::new(
-                        StatusCode::BAD_GATEWAY,
-                        "credential_missing",
-                        "aws_sigv4 credential missing `access_key_id` or `secret_access_key`",
-                    ));
-                }
+                let (access_key_id, secret_access_key, session_token) = if *use_ambient_identity {
+                    ensure_tls_for_cloud_identity(&req.url)?;
+                    let Some(cloud) = &self.cloud_identity else {
+                        return Err(HandlerError::new(
+                            StatusCode::FORBIDDEN,
+                            "cloud_identity_disabled",
+                            "ambient AWS cloud identity is not enabled on this runtime",
+                        ));
+                    };
+                    let creds = cloud.aws_credentials().await?;
+                    (
+                        creds.access_key_id,
+                        creds.secret_access_key,
+                        creds.session_token,
+                    )
+                } else {
+                    let secret: AwsSigV4Secret = ctx.secret().await?;
+                    if secret.access_key_id.trim().is_empty()
+                        || secret.secret_access_key.trim().is_empty()
+                    {
+                        return Err(HandlerError::new(
+                            StatusCode::BAD_GATEWAY,
+                            "credential_missing",
+                            "aws_sigv4 credential missing `access_key_id` or `secret_access_key`",
+                        ));
+                    }
+                    (
+                        secret.access_key_id.trim().to_owned(),
+                        secret.secret_access_key.trim().to_owned(),
+                        secret
+                            .session_token
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                    )
+                };
                 let (date_stamp, amz_date) = now_utc_stamps();
                 sign_aws_sigv4_at(
                     req,
-                    secret.access_key_id.trim(),
-                    secret.secret_access_key.trim(),
-                    secret
-                        .session_token
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty()),
+                    &access_key_id,
+                    &secret_access_key,
+                    session_token.as_deref(),
                     region.trim(),
                     service.trim(),
                     *unsigned_payload,
                     &date_stamp,
                     &amz_date,
+                )?;
+            }
+            HttpOutboundAuth::GcpAccessToken {
+                scopes,
+                header,
+                prefix,
+            } => {
+                ensure_tls_for_cloud_identity(&req.url)?;
+                let Some(cloud) = &self.cloud_identity else {
+                    return Err(HandlerError::new(
+                        StatusCode::FORBIDDEN,
+                        "cloud_identity_disabled",
+                        "ambient GCP cloud identity is not enabled on this runtime",
+                    ));
+                };
+                let tok = cloud.gcp_access_token(scopes).await?;
+                inject_prefixed_header(
+                    &mut req.headers,
+                    header.as_deref(),
+                    prefix.as_deref(),
+                    &tok,
+                    true,
+                )?;
+            }
+            HttpOutboundAuth::GcpIdToken {
+                audience,
+                header,
+                prefix,
+            } => {
+                ensure_tls_for_cloud_identity(&req.url)?;
+                let Some(cloud) = &self.cloud_identity else {
+                    return Err(HandlerError::new(
+                        StatusCode::FORBIDDEN,
+                        "cloud_identity_disabled",
+                        "ambient GCP cloud identity is not enabled on this runtime",
+                    ));
+                };
+                let effective_aud =
+                    match audience.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(aud) => aud.to_owned(),
+                        None => {
+                            let parsed = url::Url::parse(&req.url).map_err(|e| {
+                                HandlerError::new(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "invalid_upstream_url",
+                                    format!(
+                                        "failed parsing upstream URL for GCP ID token audience: {e}"
+                                    ),
+                                )
+                            })?;
+                            parsed.origin().ascii_serialization()
+                        }
+                    };
+                let tok = cloud.gcp_id_token(&effective_aud).await?;
+                inject_prefixed_header(
+                    &mut req.headers,
+                    header.as_deref(),
+                    prefix.as_deref(),
+                    &tok,
+                    true,
                 )?;
             }
         }
@@ -339,6 +509,30 @@ fn inject_sensitive_header(
     hdr_val.set_sensitive(true);
     headers.insert(name, hdr_val);
     Ok(())
+}
+
+/// Compute and inject AWS Signature Version 4 headers onto `req` using the current UTC time.
+pub fn sign_aws_sigv4_now(
+    req: &mut OutboundHttp,
+    access_key_id: &str,
+    secret_access_key: &str,
+    session_token: Option<&str>,
+    region: &str,
+    service: &str,
+    unsigned_payload: bool,
+) -> Result<(), HandlerError> {
+    let (date_stamp, amz_date) = now_utc_stamps();
+    sign_aws_sigv4_at(
+        req,
+        access_key_id,
+        secret_access_key,
+        session_token,
+        region,
+        service,
+        unsigned_payload,
+        &date_stamp,
+        &amz_date,
+    )
 }
 
 /// Compute and inject AWS Signature Version 4 headers onto `req`.
@@ -626,8 +820,46 @@ mod tests {
             region: " ".into(),
             service: "s3".into(),
             unsigned_payload: false,
+            use_ambient_identity: false,
         };
         assert!(sig_missing.validate().is_err());
+
+        assert!(
+            HttpOutboundAuth::AwsSigV4 {
+                region: "us-east-1".into(),
+                service: "s3".into(),
+                unsigned_payload: false,
+                use_ambient_identity: true,
+            }
+            .uses_ambient_cloud_identity()
+        );
+        assert!(
+            HttpOutboundAuth::GcpAccessToken {
+                scopes: vec!["https://www.googleapis.com/auth/bigquery.readonly".into()],
+                header: None,
+                prefix: None,
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            HttpOutboundAuth::GcpIdToken {
+                audience: Some("https://internal.example.com".into()),
+                header: None,
+                prefix: None,
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            HttpOutboundAuth::GcpIdToken {
+                audience: Some("https://bad audience".into()),
+                header: None,
+                prefix: None,
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]

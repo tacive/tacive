@@ -183,6 +183,8 @@ pub struct TunnelGuardrails {
     pub allow_cidrs: Vec<IpNet>,
     pub allow_loopback: bool,
     pub read_only: bool,
+    pub allow_cloud_secrets: bool,
+    pub allow_cloud_identity: bool,
     pub capabilities: Vec<String>,
     pub ca_cert_file: Option<PathBuf>,
     pub max_in_flight: u32,
@@ -195,6 +197,8 @@ impl Default for TunnelGuardrails {
             allow_cidrs: Vec::new(),
             allow_loopback: false,
             read_only: false,
+            allow_cloud_secrets: false,
+            allow_cloud_identity: false,
             capabilities: vec![
                 "postgres".to_owned(),
                 "mysql".to_owned(),

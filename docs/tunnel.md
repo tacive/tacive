@@ -32,12 +32,16 @@ Tunnel guardrails are configured on your host/container and cannot be weakened f
 | `--allow-cidrs` / `TACIVE_ALLOW_CIDRS` | Empty | Comma-separated CIDR allowlist (`10.0.0.0/8,172.16.0.0/12`). |
 | `--allow-loopback` / `TACIVE_ALLOW_LOOPBACK` | `false` | Allow loopback targets (`127.0.0.1`, `::1`, `localhost`). Or allow a single port via `--allow-hosts 127.0.0.1:11434`. |
 | `--read-only` / `TACIVE_READ_ONLY` | `false` | Hard read-only ceiling enforced locally regardless of cloud source settings. |
+| `--allow-cloud-secrets` / `TACIVE_ALLOW_CLOUD_SECRETS` | `false` | Opt in to resolving `aws-secretsmanager:` and `gcp-secretmanager:` secret refs via this replica's cloud identity (cached 5 min). |
+| `--allow-cloud-identity` / `TACIVE_ALLOW_CLOUD_IDENTITY` | `false` | Opt in to signing outbound HTTPS requests with this replica's AWS IAM role or GCP Workload Identity. Requires an explicit `--allow-hosts` list. |
 | `--ca-cert-file` / `TACIVE_CA_CERT_FILE` | None | PEM CA certificate bundle trusted for internal HTTPS/MCP targets. |
 | `--capabilities` / `TACIVE_CAPABILITIES` | `postgres,mysql,http,mcp` | Enabled handlers advertised to `tacive-cloud`. |
 | `--max-in-flight` / `TACIVE_MAX_IN_FLIGHT` | `64` | Maximum concurrent requests per replica. |
 
-Cloud metadata addresses (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, `metadata.google.internal`) are **always blocked** regardless of allowlist configuration.
+Cloud metadata addresses (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, `metadata.google.internal`) are **always blocked** for upstream agent traffic regardless of allowlist configuration.
 
-## Zero-Custody Secret References
+## Zero-Custody Secret References & Cloud Workload Identity
 
-When a source is attached to a private tunnel, secret fields may store `env:VAR_NAME` or `file:/path/to/secret`. Those references are resolved strictly inside your tunnel process and never leave your network.
+When a source is attached to a private tunnel, secret fields may store `env:VAR_NAME`, `file:/path/to/secret`, or (with `--allow-cloud-secrets`) `aws-secretsmanager:<arn-or-name>[#<json-key>]` and `gcp-secretmanager:projects/<project>/secrets/<secret>/versions/<version>[#<json-key>]`. Those references are resolved strictly inside your tunnel process and never leave your network.
+
+With `--allow-cloud-identity` and a narrow `--allow-hosts` allowlist, the tunnel can also sign outbound HTTPS requests directly as its own AWS IAM identity (EKS Pod Identity, IRSA, ECS task role, EC2 IMDSv2) or Google Cloud Workload Identity (OAuth2 access token or OIDC ID token) without storing static keys anywhere.

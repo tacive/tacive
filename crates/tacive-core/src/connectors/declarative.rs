@@ -164,6 +164,7 @@ impl Connector for DeclarativeConnector {
                         region,
                         service,
                         unsigned_payload: self.spec.aws_unsigned_payload,
+                        use_ambient_identity: false,
                     }
                 }
             }

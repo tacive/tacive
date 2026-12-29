@@ -20,6 +20,7 @@ use crate::auth::{AccessTokenKey, AuthConfig, IpPolicy};
 use crate::auth_providers::AuthProviderRegistry;
 use crate::cache::MemoryResponseCache;
 use crate::capacity::MemoryCapacityCoordinator;
+use crate::cloud_identity::CloudIdentityRuntime;
 use crate::connectors::ConnectorRegistry;
 use crate::envelope::ResolverMode;
 use crate::governor::GovernorHandle;
@@ -247,7 +248,9 @@ impl SourceConfig {
             .unwrap_or_default()
     }
 
-    /// Reject host environment-variable indirection (`*_env` fields) on dynamic HTTP admin mutations.
+    /// Reject host environment-variable indirection (`*_env` fields), host/cloud secret
+    /// references (`env:`, `file:`, `aws-secretsmanager:`, `gcp-secretmanager:`), and ambient
+    /// cloud IAM identity auth on dynamic HTTP admin mutations.
     pub fn reject_env_indirection(&self) -> Result<(), String> {
         if self
             .api_keys_env
@@ -255,6 +258,15 @@ impl SourceConfig {
             .is_some_and(|s| !s.trim().is_empty())
         {
             return Err("`api_keys_env` cannot be set via runtime HTTP API".to_owned());
+        }
+        if self
+            .auth
+            .as_ref()
+            .is_some_and(HttpOutboundAuth::uses_ambient_cloud_identity)
+        {
+            return Err(
+                "ambient cloud identity auth cannot be configured via runtime HTTP API".to_owned(),
+            );
         }
         if let Some(sec) = &self.secret {
             for (field, val) in [
@@ -269,6 +281,24 @@ impl SourceConfig {
             ] {
                 if val.as_deref().is_some_and(|s| !s.trim().is_empty()) {
                     return Err(format!("`{field}` cannot be set via runtime HTTP API"));
+                }
+            }
+            for (field, val) in [
+                ("secret.token", &sec.token),
+                ("secret.username", &sec.username),
+                ("secret.password", &sec.password),
+                ("secret.access_key_id", &sec.access_key_id),
+                ("secret.secret_access_key", &sec.secret_access_key),
+                ("secret.session_token", &sec.session_token),
+                ("secret.private_key", &sec.private_key),
+                ("secret.passphrase", &sec.passphrase),
+            ] {
+                if let Some(raw) = val.as_deref()
+                    && matches!(crate::tunnel::SecretRef::parse(raw), Ok(Some(_)) | Err(_))
+                {
+                    return Err(format!(
+                        "`{field}` cannot use host or cloud secret references via runtime HTTP API"
+                    ));
                 }
             }
         }
@@ -546,7 +576,14 @@ impl TaciveConfig {
         };
 
         let http_client = hardened_http_client(self.block_private_upstreams)?;
-        let vault = Arc::new(Vault::new(sealer, store, http_client.clone()));
+        let cloud_identity = Arc::new(CloudIdentityRuntime::new()?);
+        let secret_ref_resolver = Arc::new(crate::tunnel::SecretRefResolver::new(Some(
+            Arc::clone(&cloud_identity),
+        )));
+        let vault = Arc::new(
+            Vault::new(sealer, store, http_client.clone())
+                .with_secret_ref_resolver(secret_ref_resolver),
+        );
         let auth_providers = AuthProviderRegistry::with_official();
         let response_cache: Arc<dyn ResponseCache> = Arc::new(MemoryResponseCache::new());
         let capacity: Arc<dyn CapacityCoordinator> = Arc::new(MemoryCapacityCoordinator::new());
@@ -603,7 +640,7 @@ impl TaciveConfig {
                     "invalid source id `{id}`: must contain only ASCII alphanumeric characters, `-`, `_`, or `.` and cannot start with `__`"
                 );
             }
-            let entry = build_source_entry_with_policy(
+            let entry = build_source_entry_with_cloud_identity(
                 id,
                 src_cfg,
                 &connectors,
@@ -615,6 +652,7 @@ impl TaciveConfig {
                 Arc::clone(&capacity),
                 None,
                 self.block_private_upstreams,
+                Some(&cloud_identity),
             )
             .await
             .with_context(|| format!("configuring source `{id}`"))?;
@@ -701,6 +739,38 @@ pub async fn build_source_entry_with_policy(
     existing_governor: Option<GovernorHandle>,
     block_private_upstreams: bool,
 ) -> Result<SourceEntry, SourceBuildError> {
+    build_source_entry_with_cloud_identity(
+        id,
+        cfg,
+        connectors,
+        auth_providers,
+        sidecars,
+        http_client,
+        vault,
+        response_cache,
+        capacity_coordinator,
+        existing_governor,
+        block_private_upstreams,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn build_source_entry_with_cloud_identity(
+    id: &str,
+    cfg: &SourceConfig,
+    connectors: &ConnectorRegistry,
+    auth_providers: &AuthProviderRegistry,
+    sidecars: &SidecarRegistry,
+    http_client: &reqwest::Client,
+    vault: &Arc<Vault>,
+    response_cache: Arc<dyn ResponseCache>,
+    capacity_coordinator: Arc<dyn CapacityCoordinator>,
+    existing_governor: Option<GovernorHandle>,
+    block_private_upstreams: bool,
+    cloud_identity: Option<&Arc<CloudIdentityRuntime>>,
+) -> Result<SourceEntry, SourceBuildError> {
     cfg.limits
         .validate()
         .map_err(SourceBuildError::Validation)?;
@@ -784,8 +854,16 @@ pub async fn build_source_entry_with_policy(
                 "`auth` is only supported on `http` handler sources".to_owned(),
             ));
         }
-        let hooks = HttpAuthHooks::new(auth.clone(), BTreeMap::new())
+        if auth.uses_ambient_cloud_identity() && cloud_identity.is_none() {
+            return Err(SourceBuildError::Validation(
+                "ambient cloud identity auth is not enabled on this runtime".to_owned(),
+            ));
+        }
+        let mut hooks = HttpAuthHooks::new(auth.clone(), BTreeMap::new())
             .map_err(SourceBuildError::Validation)?;
+        if let Some(cloud) = cloud_identity {
+            hooks = hooks.with_cloud_identity(Arc::clone(cloud));
+        }
         http_hooks = Some(Arc::new(hooks));
     }
 
@@ -1096,9 +1174,10 @@ pub async fn build_source_entry_with_policy(
             obj.insert("passphrase".to_owned(), serde_json::Value::String(pp));
         }
         if !obj.is_empty() {
-            vault
-                .put_secret(id, &serde_json::Value::Object(obj))
-                .await?;
+            let val = serde_json::Value::Object(obj);
+            crate::tunnel::validate_secret_refs_value(&val)
+                .map_err(|err| SourceBuildError::Validation(err.safe_message()))?;
+            vault.put_secret(id, &val).await?;
         }
     }
 

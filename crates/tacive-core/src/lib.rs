@@ -5,6 +5,7 @@ pub mod auth;
 pub mod auth_providers;
 pub mod cache;
 pub mod capacity;
+pub mod cloud_identity;
 pub mod config;
 pub mod connectors;
 #[cfg(feature = "datasets")]
@@ -27,10 +28,12 @@ pub mod vault;
 pub use auth_providers::{AuthProviderFactory, AuthProviderRegistry};
 pub use cache::MemoryResponseCache;
 pub use capacity::MemoryCapacityCoordinator;
+pub use cloud_identity::{AwsCredentials, CloudIdentityRuntime};
 
 pub use config::{
     CacheConfig, SourceBuildError, SourceConfig, TaciveConfig, build_source_entry,
-    build_source_entry_with_policy, default_http_client, hardened_http_client,
+    build_source_entry_with_cloud_identity, build_source_entry_with_policy, default_http_client,
+    hardened_http_client,
 };
 pub use connectors::ConnectorRegistry;
 #[cfg(feature = "files")]
@@ -78,9 +81,9 @@ pub use tacive_sdk::QueryCancelForwarder;
 pub use tunnel::{
     HostPattern, IpNet, OutboundByteStream, OutboundHttpRequest, OutboundHttpResponse,
     OutboundHttpTransport, OutboundRequestBody, ReqwestOutboundTransport, SecretRef,
-    SecretRefError, TunnelDnsResolver, TunnelFrame, TunnelGuardrails, decode_frame, encode_frame,
-    has_secret_refs, load_ca_certificates, read_stream_bytes_limited, resolve_secret_value,
-    validate_secret_refs_value,
+    SecretRefError, SecretRefResolver, TunnelDnsResolver, TunnelFrame, TunnelGuardrails,
+    decode_frame, encode_frame, has_cloud_secret_refs, has_secret_refs, load_ca_certificates,
+    read_stream_bytes_limited, resolve_secret_value, validate_secret_refs_value,
 };
 pub use vault::{
     FileVaultStore, MemoryVaultStore, OAuth2Grant, SealedBlob, SecretSealer, Vault, VaultLockGuard,

@@ -143,7 +143,7 @@ Every source requires either `connector = "<slug>"` or `handler = "http" | "post
 | `connector` | Slug of a built-in Rust connector (`postgres`, `mysql`, `mcp`, `sidecar`) or bundled/declarative `.toml` connector (`stripe`, `github`, `openai`, `anthropic`, `slack`, `linear`, `notion`, `hubspot`, `shopify`, `twilio`, `discord`, `jira`, `cloudflare`, `resend`). |
 | `handler` | Explicit handler kind (`http`, `postgres`, `mysql`, `mcp`, `sidecar`) when not using a connector. |
 | `origin` | Upstream HTTP base URL (required for plain `handler = "http"`; optional override when using a connector). |
-| `auth` | Outbound [`HttpOutboundAuth`](auth-and-policies.md) configuration for plain `handler = "http"` sources (`{ type = "bearer" }`, `{ type = "basic" }`, `{ type = "api_key", ... }`, `{ type = "oauth2", ... }`, `{ type = "aws_sigv4", ... }`). |
+| `auth` | Outbound [`HttpOutboundAuth`](auth-and-policies.md) configuration for plain `handler = "http"` sources (`{ type = "bearer" }`, `{ type = "basic" }`, `{ type = "api_key", ... }`, `{ type = "oauth2", ... }`, `{ type = "aws_sigv4", ... }`, `{ type = "gcp_access_token", ... }`, `{ type = "gcp_id_token", ... }`). |
 | `retry_max` | Max `429` retry attempts (`0..=3`, backed off up to `1s`/`2s` with upstream `Retry-After` honored). |
 | `allow_anonymous` | Boolean (`false` default). When `false`, callers must satisfy API keys, `tc_at_` tokens, or a configured `auth_providers` entry. |
 | `api_keys` / `api_keys_env` | Accepted static caller keys (literal list or comma-separated env var), checked in constant time via `x-tacive-key` or `Authorization: Bearer`. |
@@ -183,16 +183,23 @@ enabled = true        # Default: true (caller opt-in still controlled cleanly vi
 max_ttl_secs = 60     # Ceiling clamped globally to 300s; set enabled = false or max_ttl_secs = 0 to disable
 ```
 
-### Vault Secrets (`[sources.<id>.secret]` & `[sources.<id>.oauth2]`)
+### Vault Secrets & Cloud Secret References (`[sources.<id>.secret]` & `[sources.<id>.oauth2]`)
 
-All credential fields support literal values or `*_env` environment variable references:
+All credential fields support literal values, `*_env` environment variable lookups at startup, or dynamic **secret references** resolved on demand inside self-hosted `tacive serve`:
+
+| Reference Syntax | Source & Rotation Behavior |
+|---|---|
+| `env:<VAR_NAME>` | Process environment variable (blocks reserved `TACIVE_*` names). |
+| `file:/path/to/secret` | Regular non-symlink file read on each access (hot-rotates with Kubernetes Secret volume updates without restart). |
+| `aws-secretsmanager:<arn-or-name>[#<json-key>]` | AWS Secrets Manager fetched with host AWS IAM identity (EKS Pod Identity, IRSA, ECS task role, EC2 IMDSv2); cached 5 minutes. |
+| `gcp-secretmanager:projects/<project>/secrets/<secret>/versions/<version>[#<json-key>]` | Google Cloud Secret Manager fetched with host GCP Workload Identity or `GOOGLE_APPLICATION_CREDENTIALS`; cached 5 minutes. |
 
 | Block | Supported Fields |
 |---|---|
-| `[sources.<id>.secret]` | `token` / `token_env`, `username` / `username_env`, `password` / `password_env`, `access_key_id` / `access_key_id_env`, `secret_access_key` / `secret_access_key_env`, `session_token` / `session_token_env` |
+| `[sources.<id>.secret]` | `token` / `token_env`, `username` / `username_env`, `password` / `password_env`, `access_key_id` / `access_key_id_env`, `secret_access_key` / `secret_access_key_env`, `session_token` / `session_token_env`, `private_key` / `private_key_env`, `passphrase` / `passphrase_env` |
 | `[sources.<id>.oauth2]` | `token_url`, `grant_type`, `scope`, `expires_at_sec`, `extra_params`, `client_id` / `client_id_env`, `client_secret` / `client_secret_env`, `refresh_token` / `refresh_token_env`, `access_token` / `access_token_env` |
 
-Secrets seeded into Vault are sealed immediately with AES-256-GCM before traffic starts.
+Secrets seeded into Vault are sealed immediately with AES-256-GCM before traffic starts. Host and cloud secret references (`env:`, `file:`, `aws-secretsmanager:`, `gcp-secretmanager:`) are permitted only in static `tacive.toml` (rejected on dynamic `/__admin/*` HTTP API mutations).
 
 ---
 

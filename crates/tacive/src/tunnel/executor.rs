@@ -13,11 +13,11 @@ use axum::body::{Body, to_bytes};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use ring::digest::SHA256;
-#[cfg(test)]
-use tacive_core::tunnel::resolve_secret_value_with;
+use tacive_core::cloud_identity::{CloudIdentityRuntime, ensure_tls_for_cloud_identity};
+use tacive_core::http_auth::sign_aws_sigv4_now;
 use tacive_core::tunnel::{
-    DispatchHead, MAX_CHUNK_BYTES, TunnelDnsResolver, TunnelGuardrails, load_ca_certificates,
-    resolve_secret_value,
+    DispatchHead, MAX_CHUNK_BYTES, SecretRefResolver, TunnelDnsResolver, TunnelGuardrails,
+    load_ca_certificates,
 };
 use tacive_core::{MemoryVaultStore, SecretSealer, Vault, parse_json_strict_no_dup_keys};
 #[cfg(feature = "mysql")]
@@ -27,8 +27,8 @@ use tacive_core::{PostgresHandler, PostgresSourceConfig};
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 use tacive_sdk::Handler;
 use tacive_sdk::{
-    AdmitOptions, CachedResponse, CallerIdentity, ControlCtx, HandlerError, PolicyDecision,
-    PolicyInput, RateHint, RequestCtx, RuntimeHandle, SlotGuard, SlotReleaser,
+    AdmitOptions, CachedResponse, CallerIdentity, ControlCtx, HandlerError, OutboundHttp,
+    PolicyDecision, PolicyInput, RateHint, RequestCtx, RuntimeHandle, SlotGuard, SlotReleaser,
 };
 use tokio::sync::{Mutex as TokioMutex, mpsc, watch};
 use uuid::Uuid;
@@ -97,6 +97,8 @@ pub struct TunnelExecutor {
     guardrails: Arc<TunnelGuardrails>,
     dns_resolver: Arc<TunnelDnsResolver>,
     http_client: reqwest::Client,
+    cloud_identity: Arc<CloudIdentityRuntime>,
+    secret_resolver: SecretRefResolver,
     db_pools: TokioMutex<HashMap<String, CachedPoolEntry>>,
     #[cfg(feature = "files")]
     files_handlers: TokioMutex<HashMap<String, CachedFilesHandlerEntry>>,
@@ -121,10 +123,18 @@ impl TunnelExecutor {
         }
 
         let http_client = builder.build()?;
+        let cloud_identity = Arc::new(CloudIdentityRuntime::new()?);
+        let secret_resolver = if guardrails.allow_cloud_secrets {
+            SecretRefResolver::new(Some(Arc::clone(&cloud_identity)))
+        } else {
+            SecretRefResolver::local_only()
+        };
         Ok(Self {
             guardrails,
             dns_resolver,
             http_client,
+            cloud_identity,
+            secret_resolver,
             db_pools: TokioMutex::new(HashMap::new()),
             #[cfg(feature = "files")]
             files_handlers: TokioMutex::new(HashMap::new()),
@@ -136,7 +146,24 @@ impl TunnelExecutor {
 
     #[cfg(test)]
     pub fn with_env_overrides(mut self, envs: HashMap<String, String>) -> Self {
-        self.env_overrides = Some(Arc::new(envs));
+        let envs_arc = Arc::new(envs);
+        let envs_for_cloud = Arc::clone(&envs_arc);
+        let cloud_identity = Arc::new(
+            CloudIdentityRuntime::with_env_lookup(Arc::new(move |k| {
+                envs_for_cloud
+                    .get(k)
+                    .cloned()
+                    .or_else(|| std::env::var(k).ok())
+            }))
+            .expect("test cloud identity runtime"),
+        );
+        self.secret_resolver = if self.guardrails.allow_cloud_secrets {
+            SecretRefResolver::new(Some(Arc::clone(&cloud_identity)))
+        } else {
+            SecretRefResolver::local_only()
+        };
+        self.cloud_identity = cloud_identity;
+        self.env_overrides = Some(envs_arc);
         self
     }
 
@@ -280,20 +307,28 @@ impl TunnelExecutor {
             Some(val) => {
                 #[cfg(test)]
                 let res = if let Some(overrides) = &self.env_overrides {
-                    resolve_secret_value_with(val, |k| {
-                        overrides.get(k).cloned().or_else(|| std::env::var(k).ok())
-                    })
+                    self.secret_resolver
+                        .resolve_value_with(val, |k| {
+                            overrides.get(k).cloned().or_else(|| std::env::var(k).ok())
+                        })
+                        .await
                 } else {
-                    resolve_secret_value(val)
+                    self.secret_resolver.resolve_value(val).await
                 };
                 #[cfg(not(test))]
-                let res = resolve_secret_value(val);
+                let res = self.secret_resolver.resolve_value(val).await;
                 match res {
                     Ok(v) => Some(v),
                     Err(err) => {
+                        let status =
+                            if matches!(err, tacive_core::SecretRefError::CloudSecretsDisabled) {
+                                403
+                            } else {
+                                500
+                            };
                         let _ = out_tx
                             .send(StreamItem::Error {
-                                status: 500,
+                                status,
                                 code: "tunnel_secret_error".to_owned(),
                                 message: err.safe_message(),
                                 retryable: false,
@@ -417,7 +452,27 @@ impl TunnelExecutor {
         }
 
         let mut headers = sanitize_tunnel_http_headers(&head.headers);
-        apply_local_http_secrets(&head.config, resolved_secrets.as_ref(), &mut headers);
+        if let Err(err) = self
+            .apply_local_http_auth(
+                &head.config,
+                &method,
+                &target_url,
+                &req_body,
+                resolved_secrets.as_ref(),
+                &mut headers,
+            )
+            .await
+        {
+            let _ = out_tx
+                .send(StreamItem::Error {
+                    status: err.status.as_u16(),
+                    code: err.code.to_owned(),
+                    message: err.message,
+                    retryable: false,
+                })
+                .await;
+            return;
+        }
 
         let timeout = Duration::from_millis(head.timeout_ms.clamp(100, 300_000));
         let deadline = tokio::time::Instant::now() + timeout;
@@ -1706,6 +1761,233 @@ fn enforce_local_http_read_only(
     Ok(())
 }
 
+impl TunnelExecutor {
+    async fn apply_local_http_auth(
+        &self,
+        config: &serde_json::Value,
+        method: &Method,
+        target_url: &str,
+        req_body: &Bytes,
+        secrets: Option<&serde_json::Value>,
+        headers: &mut HeaderMap,
+    ) -> Result<(), HandlerError> {
+        let auth_type = config
+            .get("auth_type")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .map(str::to_ascii_lowercase);
+
+        match auth_type.as_deref() {
+            Some("aws_iam") => {
+                self.require_tunnel_cloud_identity()?;
+                ensure_tls_for_cloud_identity(target_url)?;
+                let creds = self.cloud_identity.aws_credentials().await?;
+                sign_tunnel_aws_sigv4(
+                    config,
+                    method,
+                    target_url,
+                    req_body,
+                    headers,
+                    &creds.access_key_id,
+                    &creds.secret_access_key,
+                    creds.session_token.as_deref(),
+                )?;
+                return Ok(());
+            }
+            Some("aws_sigv4") => {
+                let use_ambient = config
+                    .get("use_ambient_identity")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if use_ambient {
+                    self.require_tunnel_cloud_identity()?;
+                    ensure_tls_for_cloud_identity(target_url)?;
+                    let creds = self.cloud_identity.aws_credentials().await?;
+                    sign_tunnel_aws_sigv4(
+                        config,
+                        method,
+                        target_url,
+                        req_body,
+                        headers,
+                        &creds.access_key_id,
+                        &creds.secret_access_key,
+                        creds.session_token.as_deref(),
+                    )?;
+                    return Ok(());
+                }
+                if let Some(sec) = secrets.and_then(|v| v.as_object())
+                    && let (Some(akid), Some(sak)) = (
+                        sec.get("access_key_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
+                        sec.get("secret_access_key")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
+                    )
+                {
+                    let st = sec
+                        .get("session_token")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    sign_tunnel_aws_sigv4(
+                        config, method, target_url, req_body, headers, akid, sak, st,
+                    )?;
+                    return Ok(());
+                }
+            }
+            Some("gcp_access_token") => {
+                self.require_tunnel_cloud_identity()?;
+                ensure_tls_for_cloud_identity(target_url)?;
+                let scopes: Vec<String> = config
+                    .get("scopes")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let tok = self.cloud_identity.gcp_access_token(&scopes).await?;
+                inject_tunnel_token_header(config, &tok, headers);
+                return Ok(());
+            }
+            Some("gcp_id_token") => {
+                self.require_tunnel_cloud_identity()?;
+                ensure_tls_for_cloud_identity(target_url)?;
+                let audience = config
+                    .get("audience")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        reqwest::Url::parse(target_url)
+                            .map(|u| u.origin().ascii_serialization())
+                            .unwrap_or_else(|_| target_url.to_owned())
+                    });
+                let tok = self.cloud_identity.gcp_id_token(&audience).await?;
+                inject_tunnel_token_header(config, &tok, headers);
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        apply_local_http_secrets(config, secrets, headers);
+        Ok(())
+    }
+
+    fn require_tunnel_cloud_identity(&self) -> Result<(), HandlerError> {
+        if !self.guardrails.allow_cloud_identity {
+            return Err(HandlerError::new(
+                StatusCode::FORBIDDEN,
+                "cloud_identity_disabled",
+                "tunnel cloud identity signing requires `--allow-cloud-identity` (`TACIVE_ALLOW_CLOUD_IDENTITY=true`)",
+            ));
+        }
+        if self.guardrails.allow_hosts.is_empty() {
+            return Err(HandlerError::new(
+                StatusCode::FORBIDDEN,
+                "cloud_identity_host_list_required",
+                "tunnel cloud identity signing requires an explicit `--allow-hosts` allowlist",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_tunnel_aws_sigv4(
+    config: &serde_json::Value,
+    method: &Method,
+    target_url: &str,
+    req_body: &Bytes,
+    headers: &mut HeaderMap,
+    access_key_id: &str,
+    secret_access_key: &str,
+    session_token: Option<&str>,
+) -> Result<(), HandlerError> {
+    let region = config
+        .get("aws_region")
+        .or_else(|| config.get("region"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            HandlerError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_auth_config",
+                "tunnel aws_sigv4 config missing `region`",
+            )
+        })?;
+    let service = config
+        .get("aws_service")
+        .or_else(|| config.get("service"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            HandlerError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_auth_config",
+                "tunnel aws_sigv4 config missing `service`",
+            )
+        })?;
+    let unsigned_payload = config
+        .get("unsigned_payload")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let mut outbound = OutboundHttp {
+        method: method.clone(),
+        url: target_url.to_owned(),
+        headers: headers.clone(),
+        body: if req_body.is_empty() {
+            None
+        } else {
+            Some(req_body.clone())
+        },
+    };
+    sign_aws_sigv4_now(
+        &mut outbound,
+        access_key_id,
+        secret_access_key,
+        session_token,
+        region,
+        service,
+        unsigned_payload,
+    )?;
+    *headers = outbound.headers;
+    Ok(())
+}
+
+fn inject_tunnel_token_header(config: &serde_json::Value, token: &str, headers: &mut HeaderMap) {
+    let header_name = config
+        .get("auth_header")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("authorization");
+    let default_prefix = if header_name.eq_ignore_ascii_case("authorization") {
+        "Bearer "
+    } else {
+        ""
+    };
+    let prefix = config
+        .get("auth_prefix")
+        .and_then(|v| v.as_str())
+        .unwrap_or(default_prefix);
+    if let (Ok(name), Ok(mut val)) = (
+        HeaderName::from_str(header_name),
+        HeaderValue::from_str(&format!("{prefix}{token}")),
+    ) {
+        val.set_sensitive(true);
+        headers.insert(name, val);
+    }
+}
+
 fn apply_local_http_secrets(
     config: &serde_json::Value,
     secrets: Option<&serde_json::Value>,
@@ -1722,27 +2004,7 @@ fn apply_local_http_secrets(
         .filter(|s| !s.is_empty());
 
     if let Some(tok) = token_val {
-        let header_name = config
-            .get("auth_header")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("authorization");
-        let default_prefix = if header_name.eq_ignore_ascii_case("authorization") {
-            "Bearer "
-        } else {
-            ""
-        };
-        let prefix = config
-            .get("auth_prefix")
-            .and_then(|v| v.as_str())
-            .unwrap_or(default_prefix);
-        if let (Ok(name), Ok(val)) = (
-            HeaderName::from_str(header_name),
-            HeaderValue::from_str(&format!("{prefix}{tok}")),
-        ) {
-            headers.insert(name, val);
-        }
+        inject_tunnel_token_header(config, tok, headers);
         return;
     }
 
@@ -1752,7 +2014,8 @@ fn apply_local_http_secrets(
     ) {
         use base64::Engine as _;
         let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
-        if let Ok(val) = HeaderValue::from_str(&format!("Basic {encoded}")) {
+        if let Ok(mut val) = HeaderValue::from_str(&format!("Basic {encoded}")) {
+            val.set_sensitive(true);
             headers.insert(http::header::AUTHORIZATION, val);
         }
     }

@@ -47,6 +47,14 @@ pub struct TunnelArgs {
     #[arg(long)]
     pub read_only: bool,
 
+    /// Opt in to resolving `aws-secretsmanager:` and `gcp-secretmanager:` secret references using this replica's cloud identity (or `TACIVE_ALLOW_CLOUD_SECRETS=true`).
+    #[arg(long)]
+    pub allow_cloud_secrets: bool,
+
+    /// Opt in to signing outbound HTTP requests using this replica's ambient AWS IAM / GCP Workload Identity; requires `--allow-hosts` (or `TACIVE_ALLOW_CLOUD_IDENTITY=true`).
+    #[arg(long)]
+    pub allow_cloud_identity: bool,
+
     /// Optional PEM CA certificate bundle trusted for internal HTTPS/MCP targets (or `TACIVE_CA_CERT_FILE`).
     #[arg(long)]
     pub ca_cert_file: Option<PathBuf>,
@@ -107,6 +115,14 @@ impl TunnelArgs {
 
     fn resolved_read_only(&self) -> bool {
         self.read_only || env_bool("TACIVE_READ_ONLY")
+    }
+
+    fn resolved_allow_cloud_secrets(&self) -> bool {
+        self.allow_cloud_secrets || env_bool("TACIVE_ALLOW_CLOUD_SECRETS")
+    }
+
+    fn resolved_allow_cloud_identity(&self) -> bool {
+        self.allow_cloud_identity || env_bool("TACIVE_ALLOW_CLOUD_IDENTITY")
     }
 
     fn resolved_ca_cert_file(&self) -> Option<PathBuf> {
@@ -186,6 +202,11 @@ impl fmt::Debug for TunnelArgs {
             .field("allow_cidrs", &self.resolved_allow_cidrs())
             .field("allow_loopback", &self.resolved_allow_loopback())
             .field("read_only", &self.resolved_read_only())
+            .field("allow_cloud_secrets", &self.resolved_allow_cloud_secrets())
+            .field(
+                "allow_cloud_identity",
+                &self.resolved_allow_cloud_identity(),
+            )
             .field("ca_cert_file", &self.resolved_ca_cert_file())
             .field("capabilities", &self.resolved_capabilities())
             .field("max_in_flight", &self.resolved_max_in_flight())
@@ -217,6 +238,14 @@ pub fn build_guardrails(args: &TunnelArgs) -> anyhow::Result<TunnelGuardrails> {
         }
     }
 
+    let allow_cloud_secrets = args.resolved_allow_cloud_secrets();
+    let allow_cloud_identity = args.resolved_allow_cloud_identity();
+    if allow_cloud_identity && allow_hosts.is_empty() {
+        anyhow::bail!(
+            "`--allow-cloud-identity` (`TACIVE_ALLOW_CLOUD_IDENTITY=true`) requires an explicit `--allow-hosts` (`TACIVE_ALLOW_HOSTS`) allowlist"
+        );
+    }
+
     let capabilities = args.resolved_capabilities();
     anyhow::ensure!(
         !capabilities.is_empty(),
@@ -233,6 +262,8 @@ pub fn build_guardrails(args: &TunnelArgs) -> anyhow::Result<TunnelGuardrails> {
         allow_cidrs,
         allow_loopback: args.resolved_allow_loopback(),
         read_only: args.resolved_read_only(),
+        allow_cloud_secrets,
+        allow_cloud_identity,
         capabilities,
         ca_cert_file,
         max_in_flight: args.resolved_max_in_flight(),
@@ -354,16 +385,28 @@ pub async fn run_tunnel(args: TunnelArgs) -> anyhow::Result<()> {
             "{}",
             s.kv("Capabilities", &cfg.guardrails.capabilities.join(", "))
         );
+        if cfg.guardrails.allow_cloud_secrets || cfg.guardrails.allow_cloud_identity {
+            let mut cloud_opts = Vec::new();
+            if cfg.guardrails.allow_cloud_secrets {
+                cloud_opts.push("cloud secrets");
+            }
+            if cfg.guardrails.allow_cloud_identity {
+                cloud_opts.push("cloud identity");
+            }
+            eprintln!("{}", s.kv("Cloud", &s.cyan(&cloud_opts.join(", "))));
+        }
         eprintln!();
         eprintln!("  {} Stop: {}", s.arrow(), s.dim("Ctrl+C"));
         eprintln!();
     } else {
         eprintln!(
-            "[tacive-tunnel] Starting v{} (replica={}, capabilities={}, read_only={}, url={})",
+            "[tacive-tunnel] Starting v{} (replica={}, capabilities={}, read_only={}, cloud_secrets={}, cloud_identity={}, url={})",
             cfg.tunnel_version,
             cfg.replica_id,
             cfg.guardrails.capabilities.join(","),
             cfg.guardrails.read_only,
+            cfg.guardrails.allow_cloud_secrets,
+            cfg.guardrails.allow_cloud_identity,
             cfg.url
         );
     }
