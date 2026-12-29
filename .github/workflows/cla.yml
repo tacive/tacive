@@ -1,7 +1,7 @@
 name: CLA
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize]
   issue_comment:
     types: [created]
@@ -12,14 +12,17 @@ concurrency:
 
 permissions:
   contents: read
-  pull-requests: write
-  statuses: write
 
 jobs:
   cla:
     name: Contributor License Agreement
-    if: github.event_name == 'pull_request_target' || github.event.issue.pull_request != null
-    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.event.issue.pull_request != null
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+      statuses: write
     steps:
       - name: Check CLA signatures
         uses: actions/github-script@v8
@@ -45,6 +48,20 @@ jobs:
               core.info(`PR #${prNumber} is ${pr.state}; skipping CLA check.`);
               return;
             }
+
+            // Fork PRs run with a read-only GITHUB_TOKEN on `pull_request`;
+            // degrade status/comment writes gracefully while still enforcing the check.
+            const tryWrite = async (label, fn) => {
+              try {
+                await fn();
+              } catch (err) {
+                if (err.status === 403) {
+                  core.info(`Skipping ${label} (read-only token on fork PR).`);
+                  return;
+                }
+                throw err;
+              }
+            };
 
             let config = {
               allowlist: ["mmccall10", "dependabot[bot]", "renovate[bot]"],
@@ -119,25 +136,29 @@ jobs:
             }
 
             if (unsigned.length === 0) {
-              await github.rest.repos.createCommitStatus({
-                owner,
-                repo,
-                sha: pr.head.sha,
-                state: "success",
-                context: "CLA",
-                description: "All contributors have signed the CLA.",
-                target_url: CLA_URL,
-              });
+              await tryWrite("commit status", () =>
+                github.rest.repos.createCommitStatus({
+                  owner,
+                  repo,
+                  sha: pr.head.sha,
+                  state: "success",
+                  context: "CLA",
+                  description: "All contributors have signed the CLA.",
+                  target_url: CLA_URL,
+                }),
+              );
 
               if (botComment) {
                 const body = `${BOT_MARKER}\nAll contributors have signed the [Contributor License Agreement](${CLA_URL}). Thank you!`;
                 if (botComment.body !== body) {
-                  await github.rest.issues.updateComment({
-                    owner,
-                    repo,
-                    comment_id: botComment.id,
-                    body,
-                  });
+                  await tryWrite("CLA comment update", () =>
+                    github.rest.issues.updateComment({
+                      owner,
+                      repo,
+                      comment_id: botComment.id,
+                      body,
+                    }),
+                  );
                 }
               }
               return;
@@ -145,15 +166,17 @@ jobs:
 
             const mentions = unsigned.map((u) => `@${u}`).join(", ");
             const statusDesc = `CLA signature required for: ${unsigned.join(", ")}`.slice(0, 140);
-            await github.rest.repos.createCommitStatus({
-              owner,
-              repo,
-              sha: pr.head.sha,
-              state: "failure",
-              context: "CLA",
-              description: statusDesc,
-              target_url: CLA_URL,
-            });
+            await tryWrite("commit status", () =>
+              github.rest.repos.createCommitStatus({
+                owner,
+                repo,
+                sha: pr.head.sha,
+                state: "failure",
+                context: "CLA",
+                description: statusDesc,
+                target_url: CLA_URL,
+              }),
+            );
 
             const body = [
               BOT_MARKER,
@@ -168,20 +191,32 @@ jobs:
 
             if (botComment) {
               if (botComment.body !== body) {
-                await github.rest.issues.updateComment({
-                  owner,
-                  repo,
-                  comment_id: botComment.id,
-                  body,
-                });
+                await tryWrite("CLA comment update", () =>
+                  github.rest.issues.updateComment({
+                    owner,
+                    repo,
+                    comment_id: botComment.id,
+                    body,
+                  }),
+                );
               }
             } else {
-              await github.rest.issues.createComment({
-                owner,
-                repo,
-                issue_number: prNumber,
-                body,
-              });
+              await tryWrite("CLA comment creation", () =>
+                github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: prNumber,
+                  body,
+                }),
+              );
             }
+
+            await core.summary
+              .addHeading("Contributor License Agreement Required", 3)
+              .addRaw(
+                `Please review [CLA.md](${CLA_URL}) and comment the exact line below on PR #${prNumber} to sign:\n\n` +
+                  "```text\nI have read the CLA Document and I hereby sign the CLA\n```\n",
+              )
+              .write();
 
             core.setFailed(`Waiting for CLA signature from: ${unsigned.join(", ")}`);
