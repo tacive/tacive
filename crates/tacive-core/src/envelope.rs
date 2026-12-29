@@ -334,6 +334,13 @@ pub(crate) fn attach_caller_session_attr(
         .claims
         .get("ses")
         .or_else(|| caller.claims.get("session"))
+        .or_else(|| {
+            caller
+                .claims
+                .iter()
+                .find(|(k, _)| k.ends_with(".ccr:session_id"))
+                .map(|(_, v)| v)
+        })
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())

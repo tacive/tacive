@@ -1,6 +1,8 @@
 //! Registry of pluggable inbound caller authentication providers
-//! ([`AuthVerifier`]), plus official built-ins (`oidc-jwks`, `cloudflare-access`).
+//! ([`AuthVerifier`]), plus official built-ins (`oidc-jwks`, `cloudflare-access`,
+//! `claude-self-hosted`).
 
+pub mod claude_self_hosted;
 pub mod cloudflare_access;
 pub mod oidc_jwks;
 
@@ -9,6 +11,7 @@ use std::sync::Arc;
 
 use tacive_sdk::{AuthProviderManifest, AuthVerifier, ValidationError};
 
+use self::claude_self_hosted::ClaudeSelfHostedProvider;
 use self::cloudflare_access::CloudflareAccessProvider;
 use self::oidc_jwks::OidcJwksProvider;
 
@@ -34,6 +37,7 @@ impl AuthProviderRegistry {
         let mut reg = Self::default();
         reg.register(Arc::new(OidcJwksProvider));
         reg.register(Arc::new(CloudflareAccessProvider));
+        reg.register(Arc::new(ClaudeSelfHostedProvider));
         reg
     }
 

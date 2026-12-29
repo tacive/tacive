@@ -1024,3 +1024,282 @@ async fn collect_until_end(socket: &mut WebSocket, target_req_id: &str) -> Vec<T
     }
     out
 }
+
+#[test]
+fn build_guardrails_requires_allow_hosts_for_cloud_identity() {
+    let args = super::TunnelArgs {
+        token: Some("ttn_live_test".to_owned()),
+        url: None,
+        replica_id: None,
+        allow_hosts: Vec::new(),
+        allow_cidrs: Vec::new(),
+        allow_loopback: false,
+        read_only: false,
+        allow_cloud_secrets: false,
+        allow_cloud_identity: true,
+        ca_cert_file: None,
+        capabilities: vec!["http".to_owned()],
+        max_in_flight: None,
+    };
+    let err = super::build_guardrails(&args).unwrap_err();
+    assert!(err.to_string().contains("allow-hosts"));
+
+    let ok_args = super::TunnelArgs {
+        allow_hosts: vec!["s3.us-east-1.amazonaws.com".to_owned()],
+        ..args
+    };
+    let g = super::build_guardrails(&ok_args).unwrap();
+    assert!(g.allow_cloud_identity);
+    assert!(!g.allow_cloud_secrets);
+}
+
+#[tokio::test]
+async fn tunnel_enforces_opt_in_and_resolves_cloud_secrets_and_cloud_identity() {
+    super::init_rustls_provider();
+
+    let mock_app = Router::new()
+        .route(
+            "/echo",
+            get(|headers: axum::http::HeaderMap| async move {
+                axum::Json(serde_json::json!({
+                    "auth": headers.get("authorization").and_then(|v| v.to_str().ok()),
+                    "amzDate": headers.get("x-amz-date").and_then(|v| v.to_str().ok()),
+                }))
+            }),
+        )
+        .route(
+            "/aws-sm",
+            axum::routing::post(|| async {
+                axum::Json(serde_json::json!({
+                    "SecretString": r#"{"token":"from-vpc-aws-sm"}"#
+                }))
+            }),
+        )
+        .route(
+            "/computeMetadata/v1/instance/service-accounts/default/token",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "access_token": "ya29.tunnel-gcp-wi",
+                    "expires_in": 3600
+                }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+    let origin = format!("http://{addr}");
+    let allow_target = format!("127.0.0.1:{}", addr.port());
+
+    let cloud_envs = std::collections::HashMap::from([
+        ("AWS_ACCESS_KEY_ID".to_owned(), "AKIATUNNEL123".to_owned()),
+        (
+            "AWS_SECRET_ACCESS_KEY".to_owned(),
+            "tunnel-secret-key".to_owned(),
+        ),
+        ("AWS_REGION".to_owned(), "us-east-1".to_owned()),
+        (
+            "AWS_SECRETSMANAGER_ENDPOINT_URL".to_owned(),
+            format!("{origin}/aws-sm"),
+        ),
+        ("GCE_METADATA_HOST".to_owned(), addr.to_string()),
+    ]);
+
+    // 1. Default-off guardrails refuse both cloud secrets and cloud identity signing with 403
+    let restricted_exec = Arc::new(
+        TunnelExecutor::new(Arc::new(TunnelGuardrails {
+            allow_hosts: vec![HostPattern::parse(&allow_target).unwrap()],
+            allow_loopback: true,
+            ..Default::default()
+        }))
+        .unwrap()
+        .with_env_overrides(cloud_envs.clone()),
+    );
+
+    let err_secret = run_single_dispatch(
+        &restricted_exec,
+        DispatchHead {
+            req_id: "req-sm-blocked".to_owned(),
+            source_id: "src-1".to_owned(),
+            handler: "http".to_owned(),
+            origin: origin.clone(),
+            config: serde_json::json!({}),
+            secrets_or_refs: Some(serde_json::json!({
+                "token": "aws-secretsmanager:prod/api#token"
+            })),
+            timeout_ms: 5_000,
+            max_rows: None,
+            max_body_bytes: 65_536,
+            read_only: true,
+            method: Some("GET".to_owned()),
+            path: Some("/echo".to_owned()),
+            headers: Vec::new(),
+            query_id: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        err_secret.last(),
+        Some(super::executor::StreamItem::Error { status: 403, .. })
+    ));
+
+    let err_iam = run_single_dispatch(
+        &restricted_exec,
+        DispatchHead {
+            req_id: "req-iam-blocked".to_owned(),
+            source_id: "src-2".to_owned(),
+            handler: "http".to_owned(),
+            origin: origin.clone(),
+            config: serde_json::json!({
+                "auth_type": "aws_iam",
+                "region": "us-east-1",
+                "service": "s3"
+            }),
+            secrets_or_refs: None,
+            timeout_ms: 5_000,
+            max_rows: None,
+            max_body_bytes: 65_536,
+            read_only: true,
+            method: Some("GET".to_owned()),
+            path: Some("/echo".to_owned()),
+            headers: Vec::new(),
+            query_id: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        err_iam.last(),
+        Some(super::executor::StreamItem::Error { status: 403, .. })
+    ));
+
+    // 2. Opted-in guardrails resolve AWS Secrets Manager, AWS IAM SigV4, and GCP access tokens
+    let enabled_exec = Arc::new(
+        TunnelExecutor::new(Arc::new(TunnelGuardrails {
+            allow_hosts: vec![HostPattern::parse(&allow_target).unwrap()],
+            allow_loopback: true,
+            allow_cloud_secrets: true,
+            allow_cloud_identity: true,
+            ..Default::default()
+        }))
+        .unwrap()
+        .with_env_overrides(cloud_envs),
+    );
+
+    let ok_sm = run_single_dispatch_json(
+        &enabled_exec,
+        DispatchHead {
+            req_id: "req-sm-ok".to_owned(),
+            source_id: "src-1".to_owned(),
+            handler: "http".to_owned(),
+            origin: origin.clone(),
+            config: serde_json::json!({}),
+            secrets_or_refs: Some(serde_json::json!({
+                "token": "aws-secretsmanager:prod/api#token"
+            })),
+            timeout_ms: 5_000,
+            max_rows: None,
+            max_body_bytes: 65_536,
+            read_only: true,
+            method: Some("GET".to_owned()),
+            path: Some("/echo".to_owned()),
+            headers: Vec::new(),
+            query_id: None,
+        },
+    )
+    .await;
+    assert_eq!(ok_sm["auth"], "Bearer from-vpc-aws-sm");
+
+    let ok_aws = run_single_dispatch_json(
+        &enabled_exec,
+        DispatchHead {
+            req_id: "req-aws-ok".to_owned(),
+            source_id: "src-2".to_owned(),
+            handler: "http".to_owned(),
+            origin: origin.clone(),
+            config: serde_json::json!({
+                "auth_type": "aws_iam",
+                "region": "us-east-1",
+                "service": "s3"
+            }),
+            secrets_or_refs: None,
+            timeout_ms: 5_000,
+            max_rows: None,
+            max_body_bytes: 65_536,
+            read_only: true,
+            method: Some("GET".to_owned()),
+            path: Some("/echo".to_owned()),
+            headers: Vec::new(),
+            query_id: None,
+        },
+    )
+    .await;
+    assert!(
+        ok_aws["auth"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("AWS4-HMAC-SHA256 Credential=AKIATUNNEL123/")
+    );
+
+    let ok_gcp = run_single_dispatch_json(
+        &enabled_exec,
+        DispatchHead {
+            req_id: "req-gcp-ok".to_owned(),
+            source_id: "src-3".to_owned(),
+            handler: "http".to_owned(),
+            origin,
+            config: serde_json::json!({
+                "auth_type": "gcp_access_token",
+                "scopes": ["https://www.googleapis.com/auth/cloud-platform"]
+            }),
+            secrets_or_refs: None,
+            timeout_ms: 5_000,
+            max_rows: None,
+            max_body_bytes: 65_536,
+            read_only: true,
+            method: Some("GET".to_owned()),
+            path: Some("/echo".to_owned()),
+            headers: Vec::new(),
+            query_id: None,
+        },
+    )
+    .await;
+    assert_eq!(ok_gcp["auth"], "Bearer ya29.tunnel-gcp-wi");
+}
+
+async fn run_single_dispatch(
+    exec: &Arc<TunnelExecutor>,
+    head: DispatchHead,
+) -> Vec<super::executor::StreamItem> {
+    let cancel_rx = exec.register_active(&head);
+    let (body_tx, body_rx) = tokio::sync::mpsc::channel(4);
+    drop(body_tx);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(16);
+    exec.execute(head, body_rx, out_tx, cancel_rx).await;
+    let mut items = Vec::new();
+    while let Some(item) = out_rx.recv().await {
+        items.push(item);
+    }
+    items
+}
+
+async fn run_single_dispatch_json(
+    exec: &Arc<TunnelExecutor>,
+    head: DispatchHead,
+) -> serde_json::Value {
+    let items = run_single_dispatch(exec, head).await;
+    let mut buf = Vec::new();
+    for item in items {
+        match item {
+            super::executor::StreamItem::Chunk(c) => buf.extend_from_slice(&c),
+            super::executor::StreamItem::Error {
+                status,
+                code,
+                message,
+                ..
+            } => panic!("unexpected tunnel error {status} ({code}): {message}"),
+            _ => {}
+        }
+    }
+    serde_json::from_slice(&buf).expect("valid JSON response")
+}

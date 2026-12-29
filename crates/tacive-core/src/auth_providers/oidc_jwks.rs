@@ -47,7 +47,7 @@ pub struct OidcJwksConfig {
     pub refresh_cooldown_secs: Option<u64>,
 }
 
-fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+pub(crate) fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -73,6 +73,77 @@ where
             .filter(|s| !s.is_empty())
             .collect()),
     }
+}
+
+pub(crate) fn parse_optional_header(
+    raw: Option<&str>,
+) -> Result<Option<HeaderName>, ValidationError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => Ok(Some(HeaderName::from_bytes(name.as_bytes()).map_err(
+            |e| ValidationError::new(format!("invalid header `{name}`: {e}")),
+        )?)),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn validate_claim_prefix(raw: Option<&str>) -> Result<String, ValidationError> {
+    let claim_prefix = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("jwt")
+        .to_owned();
+    if !claim_prefix
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(ValidationError::new(
+            "claim_prefix may only contain ASCII alphanumeric characters, `-`, or `_`",
+        ));
+    }
+    let lower_prefix = claim_prefix.to_ascii_lowercase();
+    if matches!(
+        lower_prefix.as_str(),
+        "caller" | "http" | "sql" | "mcp" | "request" | "file"
+    ) {
+        return Err(ValidationError::new(format!(
+            "claim_prefix `{claim_prefix}` collides with reserved Mini-IAM attribute namespace"
+        )));
+    }
+    Ok(claim_prefix)
+}
+
+pub(crate) fn extract_jwt_from_headers<'a>(
+    custom_header: Option<&HeaderName>,
+    headers: &'a HeaderMap,
+) -> Option<(&'a str, Vec<HeaderName>)> {
+    if let Some(hdr) = custom_header {
+        let val = headers.get(hdr).and_then(|v| v.to_str().ok())?.trim();
+        if val.is_empty() {
+            return None;
+        }
+        return Some((val, vec![hdr.clone()]));
+    }
+
+    if let Some(val) = headers.get("x-tacive-jwt").and_then(|v| v.to_str().ok()) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some((trimmed, vec![HeaderName::from_static("x-tacive-jwt")]));
+        }
+    }
+
+    if let Some(auth) = headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        && let Some(token) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+    {
+        let trimmed = token.trim();
+        if !trimmed.is_empty() {
+            return Some((trimmed, vec![http::header::AUTHORIZATION]));
+        }
+    }
+    None
 }
 
 impl AuthProviderFactory for OidcJwksProvider {
@@ -142,14 +213,9 @@ struct CachedJwks {
     last_refresh_attempt: Instant,
 }
 
-/// Caching asymmetric JWKS verifier with single-flight key rotation refresh.
-pub struct OidcJwksVerifier {
+/// Shared single-flight JWKS fetcher and asymmetric key resolver.
+pub(crate) struct JwksKeyCache {
     jwks_url: String,
-    issuer: Option<String>,
-    audience: Vec<String>,
-    custom_header: Option<HeaderName>,
-    subject_claim: Option<String>,
-    claim_prefix: String,
     cache_ttl: Duration,
     refresh_cooldown: Duration,
     http: reqwest::Client,
@@ -158,79 +224,24 @@ pub struct OidcJwksVerifier {
     refresh_lock: Mutex<()>,
 }
 
-impl OidcJwksVerifier {
-    pub fn from_config(
-        cfg: OidcJwksConfig,
+impl JwksKeyCache {
+    pub(crate) fn new(
+        jwks_url: String,
+        cache_ttl_secs: Option<u64>,
+        refresh_cooldown_secs: Option<u64>,
         http: reqwest::Client,
     ) -> Result<Self, ValidationError> {
-        let jwks_url = cfg.jwks_url.trim().to_owned();
-        crate::net_guard::validate_outbound_url(&jwks_url, true, false)
+        let trimmed = jwks_url.trim().to_owned();
+        crate::net_guard::validate_secure_outbound_url(&trimmed, true, false)
             .map_err(|e| ValidationError::new(format!("invalid jwks_url: {e}")))?;
-
-        let custom_header = match cfg
-            .header
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(name) => Some(
-                HeaderName::from_bytes(name.as_bytes())
-                    .map_err(|e| ValidationError::new(format!("invalid header `{name}`: {e}")))?,
-            ),
-            None => None,
-        };
-
-        let claim_prefix = cfg
-            .claim_prefix
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("jwt")
-            .to_owned();
-        if !claim_prefix
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        {
-            return Err(ValidationError::new(
-                "claim_prefix may only contain ASCII alphanumeric characters, `-`, or `_`",
-            ));
-        }
-        let lower_prefix = claim_prefix.to_ascii_lowercase();
-        if matches!(
-            lower_prefix.as_str(),
-            "caller" | "http" | "sql" | "mcp" | "request"
-        ) {
-            return Err(ValidationError::new(format!(
-                "claim_prefix `{claim_prefix}` collides with reserved Mini-IAM attribute namespace"
-            )));
-        }
-
-        let ttl_secs = cfg
-            .cache_ttl_secs
+        let ttl_secs = cache_ttl_secs
             .unwrap_or(DEFAULT_CACHE_TTL_SECS)
             .clamp(MIN_CACHE_TTL_SECS, MAX_CACHE_TTL_SECS);
-        let cooldown_secs = cfg
-            .refresh_cooldown_secs
+        let cooldown_secs = refresh_cooldown_secs
             .unwrap_or(DEFAULT_REFRESH_COOLDOWN_SECS)
             .min(300);
-
         Ok(Self {
-            jwks_url,
-            issuer: cfg
-                .issuer
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            audience: cfg.audience,
-            custom_header,
-            subject_claim: cfg
-                .subject_claim
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            claim_prefix,
+            jwks_url: trimmed,
             cache_ttl: Duration::from_secs(ttl_secs),
             refresh_cooldown: Duration::from_secs(cooldown_secs),
             http,
@@ -240,7 +251,7 @@ impl OidcJwksVerifier {
         })
     }
 
-    async fn resolve_key(
+    pub(crate) async fn resolve_key(
         &self,
         kid: Option<&str>,
         header_alg: Algorithm,
@@ -365,36 +376,54 @@ impl OidcJwksVerifier {
             )
         })
     }
+}
+
+/// Caching asymmetric JWKS verifier with single-flight key rotation refresh.
+pub struct OidcJwksVerifier {
+    jwks: JwksKeyCache,
+    issuer: Option<String>,
+    audience: Vec<String>,
+    custom_header: Option<HeaderName>,
+    subject_claim: Option<String>,
+    claim_prefix: String,
+}
+
+impl OidcJwksVerifier {
+    pub fn from_config(
+        cfg: OidcJwksConfig,
+        http: reqwest::Client,
+    ) -> Result<Self, ValidationError> {
+        let jwks = JwksKeyCache::new(
+            cfg.jwks_url,
+            cfg.cache_ttl_secs,
+            cfg.refresh_cooldown_secs,
+            http,
+        )?;
+        let custom_header = parse_optional_header(cfg.header.as_deref())?;
+        let claim_prefix = validate_claim_prefix(cfg.claim_prefix.as_deref())?;
+
+        Ok(Self {
+            jwks,
+            issuer: cfg
+                .issuer
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            audience: cfg.audience,
+            custom_header,
+            subject_claim: cfg
+                .subject_claim
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            claim_prefix,
+        })
+    }
 
     fn extract_token<'a>(&self, headers: &'a HeaderMap) -> Option<(&'a str, Vec<HeaderName>)> {
-        if let Some(hdr) = &self.custom_header {
-            let val = headers.get(hdr).and_then(|v| v.to_str().ok())?.trim();
-            if val.is_empty() {
-                return None;
-            }
-            return Some((val, vec![hdr.clone()]));
-        }
-
-        if let Some(val) = headers.get("x-tacive-jwt").and_then(|v| v.to_str().ok()) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some((trimmed, vec![HeaderName::from_static("x-tacive-jwt")]));
-            }
-        }
-
-        if let Some(auth) = headers
-            .get(http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            && let Some(token) = auth
-                .strip_prefix("Bearer ")
-                .or_else(|| auth.strip_prefix("bearer "))
-        {
-            let trimmed = token.trim();
-            if !trimmed.is_empty() {
-                return Some((trimmed, vec![http::header::AUTHORIZATION]));
-            }
-        }
-        None
+        extract_jwt_from_headers(self.custom_header.as_ref(), headers)
     }
 }
 
@@ -418,7 +447,10 @@ impl AuthVerifier for OidcJwksVerifier {
             return Err(jwt_rejected("unsupported JWT signing algorithm"));
         }
 
-        let key = self.resolve_key(header.kid.as_deref(), header.alg).await?;
+        let key = self
+            .jwks
+            .resolve_key(header.kid.as_deref(), header.alg)
+            .await?;
 
         let mut validation = Validation::new(header.alg);
         validation.validate_exp = true;
@@ -518,7 +550,7 @@ fn key_alg_matches(jwk_alg: KeyAlgorithm, jwt_alg: Algorithm) -> bool {
     )
 }
 
-fn jwt_rejected(msg: impl Into<String>) -> HandlerError {
+pub(crate) fn jwt_rejected(msg: impl Into<String>) -> HandlerError {
     HandlerError::new(StatusCode::UNAUTHORIZED, "unauthorized", msg)
 }
 
